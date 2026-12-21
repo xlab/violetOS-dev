@@ -34,7 +34,9 @@ export function Composer({onSend, onType}: ComposerProps) {
     if (command && !draft.forAgent) onSend(command);
   };
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.nativeEvent.isComposing || draft.forAgent) return;
+    // 229: in Safari the Return that accepts an input method's word comes after the composition
+    const composing = event.nativeEvent.isComposing || event.keyCode === 229;
+    if (event.key !== 'Enter' || event.shiftKey || event.altKey || composing || draft.forAgent) return;
     event.preventDefault();
     send();
   };
@@ -105,7 +107,7 @@ function AnsweredBy() {
             <span>
               Phone shell <small>on the phone</small>
             </span>
-            <small>Runs what you type as a command line</small>
+            <small>Runs each message on its own, from the home folder</small>
             <Check aria-hidden="true" />
           </button>
           <button type="button" role="menuitemradio" aria-checked="false" aria-disabled="true">

@@ -1,4 +1,5 @@
 import {MessageCircle, PanelLeft, Smartphone, SquarePen, SquareTerminal} from 'lucide-react';
+import {isMac} from '../state/browser';
 import {go, HOME, isChat, type Place} from '../state/place';
 import {useWindow} from '../state/window';
 
@@ -12,7 +13,7 @@ export function TopBar({place}: {place: Place}) {
     <header className="app-bar">
       {(compact || !layout.sidebar) && (
         <div className="app-bar-pair">
-          <button type="button" className="app-round s30" aria-label="Show the sidebar" title="Show the sidebar  ⌃⌘S" onClick={() => act('sidebar')}>
+          <button type="button" className="app-round s30" aria-label="Show the sidebar" title={`Show the sidebar${isMac ? '  ⌃⌘S' : ''}`} onClick={() => act('sidebar')}>
             <PanelLeft aria-hidden="true" />
           </button>
           <button
@@ -22,7 +23,7 @@ export function TopBar({place}: {place: Place}) {
             title="New chat"
             onClick={() => {
               go(HOME);
-              if (alone) act('chat');
+              act('show-chat');
             }}
           >
             <SquarePen aria-hidden="true" />
@@ -30,7 +31,7 @@ export function TopBar({place}: {place: Place}) {
         </div>
       )}
       {!compact && isChat(place) && (
-        <button type="button" className="app-glass" title={`${alone ? 'Show' : 'Hide'} chat  ⌃⌘C`} onClick={() => act('chat')}>
+        <button type="button" className="app-glass" title={`${alone ? 'Show' : 'Hide'} chat${isMac ? '  ⌃⌘C' : ''}`} onClick={() => act('chat')}>
           <MessageCircle aria-hidden="true" />
           {alone ? 'Show chat' : 'Hide chat'}
         </button>

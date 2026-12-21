@@ -76,6 +76,7 @@ function Phone() {
 function Erase() {
   const machine = useMachine();
   const off = useMachineState(state => state.phase === 'off' || state.phase === 'failed');
+  const kept = useMachineState(state => state.kept);
   const [asking, setAsking] = useState(false);
   const [said, setSaid] = useState('');
   const erase = async () => {
@@ -90,7 +91,7 @@ function Erase() {
     }
   };
   return (
-    <Setting title="Erase this phone" note={said || 'Forgets the apps, files and settings on its disk in this browser.'}>
+    <Setting title="Erase this phone" note={said || (kept ? 'Forgets the apps, files and settings on its disk in this browser.' : 'This browser keeps no files for the page, so the phone forgets everything when you close it.')}>
       <button type="button" className="app-pill h32" onClick={() => setAsking(true)}>
         Erase…
       </button>

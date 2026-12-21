@@ -76,6 +76,7 @@ export class PaneSession {
   input(text: string): void {
     if (this.status === 'live') this.transport.sendInput(text);
     else if (this.status === 'ended' && text === '\r') this.renew();
+    else if (text === '\f') void this.host.write('\x1b[H\x1b[2J'); // the shell clears its screen itself
   }
 
   /** Types a command line, as soon as a shell is there. */

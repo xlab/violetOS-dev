@@ -10,6 +10,9 @@ const EVERY_MS = 60;
 /** The commands that have not ended, by the id of their run. */
 const open = new Map<string, AbortController>();
 
+/** Whether a command has not ended. */
+export const isRunning = () => open.size > 0;
+
 /** Ends a command and the programs it started. Nothing when it has ended. */
 export function stopRun(runId: string) {
   open.get(runId)?.abort();
@@ -38,7 +41,13 @@ export function shellReady(machine: Machine, signal?: AbortSignal): Promise<void
     const {phase} = machine.getState();
     if (phase === 'off' || phase === 'failed') {
       starting = true;
-      machine.start().catch((error: unknown) => settle(() => reject(error)));
+      machine.start().then(
+        () => {
+          starting = false;
+          look(); // it may have come to nothing
+        },
+        (error: unknown) => settle(() => reject(error)),
+      );
     }
     look();
   });

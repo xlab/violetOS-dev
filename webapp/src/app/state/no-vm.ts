@@ -15,6 +15,7 @@ export function machineWithoutVm(why: string): Machine {
     volume: null,
     muted: false,
     apps: [],
+    kept: true,
     fps: 0,
     readyAt: null,
     shell: 'waiting',

@@ -1,5 +1,5 @@
 import {Cpu} from 'lucide-react';
-import {useState} from 'react';
+import {useRef, useState} from 'react';
 import type {PhoneApp} from '../../machine/types';
 import {useMachine, useMachineState} from '../../machine/use-machine';
 import {useWindow} from '../state/window';
@@ -44,15 +44,17 @@ function Gallery({title, apps, featured, heading, verb}: GalleryProps) {
   const machine = useMachine();
   const {act} = useWindow();
   const [problem, setProblem] = useState('');
+  const page = useRef<HTMLDivElement>(null);
   const open = async (app: PhoneApp) => {
     setProblem('');
     act('show-phone');
     await machine.launch(app.name).catch((error: unknown) => {
       setProblem(`Couldn’t open ${app.title}. ${error instanceof Error ? error.message : ''}`.trim());
+      if (page.current) act({tab: 'chat'}); // in a small window the phone took this page's place
     });
   };
   return (
-    <div className="app-scroll">
+    <div ref={page} className="app-scroll">
       <div className="app-column">
         <h1>{title}</h1>
         {problem && (

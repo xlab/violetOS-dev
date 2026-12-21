@@ -85,6 +85,84 @@ describe('ChatStore', () => {
   });
 });
 
+describe('two tabs', () => {
+  let other: ChatStore;
+  const titles = (of: ChatStore) => of.list().map(chat => chat.title);
+  beforeEach(() => {
+    const {chatId, runId} = store.ask(null, 'old', 1);
+    store.update(chatId, runId, {state: 'done', code: 0});
+    store.save();
+    other = new ChatStore(memory);
+  });
+
+  it('leaves alone what the other wrote when it has nothing to write', () => {
+    other.ask(null, 'theirs', 2);
+    other.save();
+    store.save();
+    expect(titles(new ChatStore(memory))).toEqual(['theirs', 'old']);
+  });
+
+  it('keeps the chats of both when both have something to write', () => {
+    other.ask(null, 'theirs', 2);
+    other.save();
+    store.ask(null, 'mine', 3);
+    store.save();
+    expect(titles(new ChatStore(memory))).toEqual(['mine', 'theirs', 'old']);
+    expect(titles(store)).toEqual(['mine', 'theirs', 'old']);
+  });
+
+  it('shows what the other changed and deleted, and does not bring it back', () => {
+    const {chatId} = other.ask(null, 'theirs', 2);
+    other.remove(other.list()[1].id);
+    other.save();
+    const told = vi.fn();
+    store.subscribe(told);
+    store.sync();
+    expect(titles(store)).toEqual(['theirs']);
+    expect(told).toHaveBeenCalledOnce();
+    store.sync();
+    expect(told).toHaveBeenCalledOnce();
+    other.rename(chatId, 'renamed');
+    other.save();
+    store.ask(null, 'mine', 3);
+    store.save();
+    expect(titles(new ChatStore(memory))).toEqual(['mine', 'renamed']);
+  });
+
+  it('keeps a command that runs here, and says that one there runs elsewhere', () => {
+    const {chatId, runId} = store.ask(null, 'yes', 2);
+    store.save();
+    other.sync();
+    expect(other.get(chatId)?.runs[0]).toMatchObject({state: 'failed', problem: expect.stringContaining('another tab')});
+    other.rename(chatId, 'renamed');
+    other.save();
+    store.sync();
+    expect(store.get(chatId)?.runs[0].state).toBe('waiting');
+    store.update(chatId, runId, {state: 'done', code: 0, output: 'y'});
+    store.save();
+    other.sync();
+    expect(other.get(chatId)?.runs[0]).toMatchObject({state: 'done', output: 'y'});
+  });
+
+  it('keeps the whole of a long output that the storage has only the end of', () => {
+    const {chatId, runId} = store.ask(null, 'cat big', 2);
+    store.update(chatId, runId, {state: 'done', output: 'line\n'.repeat(9_000)});
+    store.save();
+    other.sync();
+    other.ask(null, 'theirs', 3);
+    other.save();
+    store.sync();
+    expect(titles(store)).toEqual(['theirs', 'cat big', 'old']);
+    expect(store.get(chatId)?.runs[0].output).toHaveLength(45_000);
+  });
+
+  it('keeps its chats when the storage was cleared', () => {
+    memory.data.clear();
+    store.sync();
+    expect(titles(store)).toEqual(['old']);
+  });
+});
+
 /** A phone whose state the test sets. */
 function phone(start: Partial<MachineState>) {
   const listeners = new Set<() => void>();
@@ -123,6 +201,11 @@ describe('shellReady', () => {
     set({phase: 'starting', detail: ''});
     set({phase: 'failed', detail: 'No room for the disk.'});
     await expect(ready).rejects.toThrow('No room for the disk.');
+  });
+
+  it('says why when the start comes to nothing', async () => {
+    const {machine} = phone({phase: 'failed', detail: 'Reload the page.'});
+    await expect(shellReady(machine)).rejects.toThrow('Reload the page.');
   });
 
   it('does not start a phone that is on its way', async () => {

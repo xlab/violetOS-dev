@@ -7,10 +7,12 @@ export function useCopy(shownMs = 1500): {copied: boolean | null; copy(text: str
   useEffect(() => () => clearTimeout(timer.current), []);
   const copy = useCallback(
     async (text: string) => {
-      const done = await navigator.clipboard.writeText(text).then(
-        () => true,
-        () => false,
-      );
+      let done = true;
+      try {
+        await navigator.clipboard.writeText(text); // no clipboard on a page that is not from HTTPS or localhost
+      } catch {
+        done = false;
+      }
       setCopied(done);
       clearTimeout(timer.current);
       timer.current = setTimeout(() => setCopied(null), shownMs);

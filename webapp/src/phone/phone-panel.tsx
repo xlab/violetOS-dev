@@ -24,13 +24,15 @@ function pressPower(machine: Machine) {
   setTimeout(() => machine.sideKey('power', false), POWER_PRESS_MS);
 }
 
-function subtitle({phase, detail, screen, locked}: MachineState): string {
+function subtitle({phase, detail, screen, locked, kept}: MachineState): string {
   if (phase === 'off') return 'Off';
   if (phase === 'failed') return 'Couldn’t start';
+  if (phase === 'booting' && detail) return detail; // why Home does not come up
   if (phase !== 'running') return 'Starting…';
   if (detail) return `${detail}…`; // it runs, but not for long: "Turning off"
   if (screen === 'asleep') return 'Screen asleep';
-  return locked ? 'Screen locked' : 'In this browser';
+  if (locked) return 'Screen locked';
+  return kept ? 'In this browser' : 'In this browser until you close it';
 }
 
 export function PhonePanel({onClose}: PhonePanelProps) {
@@ -100,7 +102,9 @@ export function PhonePanel({onClose}: PhonePanelProps) {
       <header className="phone-header">
         <div className="phone-title">
           <h2>Preview</h2>
-          <p role="status">{stopping ? 'Turning off…' : status}</p>
+          <p role="status" title={status}>
+            {stopping ? 'Turning off…' : status}
+          </p>
         </div>
         {(stopping || booting) && <span className="phone-spinner" aria-hidden="true" />}
         {running && asleep && !stopping && (

@@ -3,7 +3,8 @@ import {useEffect, useState, type FormEvent, type MouseEvent, type ReactNode} fr
 import {useMachineState} from '../../machine/use-machine';
 import {ago, chats, useChats, type Chat} from '../chat/chats';
 import {stopRun} from '../chat/run';
-import {go, HOME, type Page, type Place} from '../state/place';
+import {isMac} from '../state/browser';
+import {go, HOME, isChat, type Page, type Place} from '../state/place';
 import {useWindow} from '../state/window';
 import {Dialog} from '../ui/dialog';
 import {Popover, type Anchor} from '../ui/popover';
@@ -15,7 +16,7 @@ export function Sidebar({place}: {place: Place}) {
   const now = useMinute();
   const visit = (to: Place) => {
     go(to);
-    act({tab: 'chat'});
+    act(isChat(to) ? 'show-chat' : {tab: 'chat'});
   };
   const row = (page: Page, label: string, icon: LucideIcon, trailing?: ReactNode) => (
     <Row icon={icon} selected={place.page === page} onClick={() => visit({page})}>
@@ -26,7 +27,7 @@ export function Sidebar({place}: {place: Place}) {
   return (
     <nav className="app-sidebar" aria-label="Violet">
       <div className="app-sidebar-top">
-        <button type="button" className="app-round s28" aria-label="Hide the sidebar" title="Hide the sidebar  ⌃⌘S" onClick={() => act('sidebar')}>
+        <button type="button" className="app-round s28" aria-label="Hide the sidebar" title={`Hide the sidebar${isMac ? '  ⌃⌘S' : ''}`} onClick={() => act('sidebar')}>
           <PanelLeft aria-hidden="true" />
         </button>
       </div>

@@ -93,12 +93,17 @@ class ModelVm {
   failWith = '';
   delayMs = 0;
   bootHome = true;
+  canGiveUp = false;
   #timer: ReturnType<typeof setInterval> | undefined;
 
   readonly start = async (options: VmOptions) => {
     this.log.push('start');
     options.onProgress({text: 'Downloading VioletOS', fraction: 0.5});
-    await new Promise(resolve => setTimeout(resolve, this.delayMs));
+    await new Promise(resolve => {
+      setTimeout(resolve, this.delayMs);
+      if (this.canGiveUp) options.signal.onabort = resolve;
+    });
+    if (options.signal.aborted && this.canGiveUp) throw new Error('given up');
     if (this.failWith) throw new Error(this.failWith);
     const all = new Uint8Array(memory);
     all.fill(0, 0x0900_0000, 0x0931_0000);
@@ -227,6 +232,24 @@ describe('a boot', () => {
     await started;
     expect(vm.log).toEqual(['start', 'stop']);
     expect(machine.getState().phase).toBe('off');
+  });
+
+  test('stopping while it downloads does not wait for the rest', async () => {
+    const machine = make();
+    vm.delayMs = 10 * PATIENCE;
+    vm.canGiveUp = true;
+    const started = machine.start();
+    await machine.stop();
+    await started;
+    expect(vm.log).toEqual(['start']);
+    expect(machine.getState()).toMatchObject({phase: 'off', detail: ''});
+    vm.delayMs = 0;
+    await machine.start();
+    await until(machine, ({phase}) => phase === 'running');
+    vm.boots[0].options.onUnkept('no place');
+    expect(machine.getState().kept).toBe(false);
+    await machine.stop();
+    expect(machine.getState().kept).toBe(true);
   });
 
   test('two calls of start are one boot', async () => {

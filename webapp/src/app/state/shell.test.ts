@@ -22,6 +22,12 @@ describe('a window wide enough for all', () => {
     expect(layoutOf(state, {width: 1440, atChat: false, phoneAllowed: false}).phone).toBe(false);
   });
 
+  it('brings a hidden chat back when one is opened', () => {
+    expect(shown(1440, 'chat', 'show-chat')).toMatchObject({page: true, terminal: 'dock', phone: true});
+    expect(shown(1440, 'show-chat')).toEqual(shown(1440));
+    expect(shown(390, 'terminal', 'sidebar', 'show-chat')).toMatchObject({page: true, sidebar: false});
+  });
+
   it('leaves the terminal alone when it is all there is', () => {
     expect(shown(1440, 'chat', 'terminal', 'chat').terminal).toBe('dock');
   });

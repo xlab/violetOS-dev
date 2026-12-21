@@ -64,6 +64,7 @@ function Key({label, children, repeat, press}: KeyProps) {
       onPointerUp={stop}
       onPointerCancel={stop}
       onPointerLeave={stop}
+      onClick={event => event.detail === 0 && act.current()} // from a keyboard or a screen reader
     >
       {children}
     </button>
@@ -107,6 +108,11 @@ export function KeyPanel({modifiers, keyboardShown, onKey, onText, onCopy, onPas
         }}
         onPointerUp={release}
         onPointerCancel={release}
+        onClick={event => {
+          if (event.detail) return;
+          modifiers.press(name);
+          modifiers.release(name);
+        }}
       >
         {face}
       </button>

@@ -48,6 +48,7 @@ export function createMockMachine({startDelayMs = 900} = {}): Machine {
     apps: [],
     fps: 0,
     readyAt: null,
+    kept: true,
     shell: 'waiting',
   };
   const set = (next: Partial<MachineState>) => {

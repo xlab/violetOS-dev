@@ -1,5 +1,6 @@
 import '@fontsource-variable/nunito/wght.css';
-import {lazy, Suspense, useCallback, useEffect, useState} from 'react';
+import {useCallback, useEffect, useState} from 'react';
+import type {Machine} from '../machine/types';
 import {useMachine} from '../machine/use-machine';
 import {PhonePanel} from '../phone/phone-panel';
 import {TerminalPanes} from '../terminal/terminal-panes';
@@ -8,10 +9,11 @@ import './app.css';
 import {chats, useChats} from './chat/chats';
 import {clearDraft} from './chat/draft';
 import {Home} from './chat/home';
-import {runInChat} from './chat/run';
+import {isRunning, runInChat} from './chat/run';
 import {Thread} from './chat/thread';
 import {ShopPage, VioletPage} from './pages/about';
 import {AppsPage, GamesPage} from './pages/apps';
+import {MissionsPage} from './pages/missions';
 import {SettingsPage} from './pages/settings';
 import {DockEdge} from './shell/dock-edge';
 import {Sidebar} from './shell/sidebar';
@@ -25,10 +27,9 @@ import {followAppearance} from './state/theme';
 import {useKeyboardRoom, useViewport} from './state/viewport';
 import {useShell, WindowProvider} from './state/window';
 
-const MissionsPage = lazy(() => import('./pages/missions'));
-
 followAppearance();
 addEventListener('pagehide', chats.save);
+addEventListener('storage', chats.sync);
 
 /** The window. The phone and the terminal stay mounted however it is arranged. */
 export function App() {
@@ -42,6 +43,7 @@ export function App() {
   const [dragging, setDragging] = useState(false);
   useKeyboardRoom();
   useShortcuts(act);
+  useLeaveQuestion(machine);
 
   useEffect(() => {
     // a failure shows in the machine's state
@@ -107,11 +109,7 @@ function PageOf({place, onSend}: {place: Place; onSend(command: string): void}) 
       return chat ? <Thread key={chat.id} chat={chat} onSend={onSend} /> : <Home onSend={onSend} />;
     }
     case 'missions':
-      return (
-        <Suspense>
-          <MissionsPage />
-        </Suspense>
-      );
+      return <MissionsPage />;
     case 'apps':
       return <AppsPage />;
     case 'games':
@@ -125,6 +123,21 @@ function PageOf({place, onSend}: {place: Place; onSend(command: string): void}) 
     default:
       return <Home onSend={onSend} />;
   }
+}
+
+/** Closing the page ends the phone and its programs. Outside a Mac that is one Ctrl+W away,
+ *  the shell's key for erasing a word, and no page can take that key from the browser. */
+function useLeaveQuestion(machine: Machine) {
+  useEffect(() => {
+    if (import.meta.env.DEV) return; // the page reloads itself after a change
+    const onLeave = (event: BeforeUnloadEvent) => {
+      const {phase} = machine.getState();
+      if (phase === 'off' || phase === 'failed') return;
+      if (isRunning() || document.activeElement?.closest('.app-terminal')) event.preventDefault();
+    };
+    addEventListener('beforeunload', onLeave);
+    return () => removeEventListener('beforeunload', onLeave);
+  }, [machine]);
 }
 
 /** The Mac app's keys, and Ctrl+` for the terminal. They come before the terminal

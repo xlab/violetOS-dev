@@ -11,7 +11,7 @@ const STOP_WITHIN_MS = 3000;
 
 type FromWorker =
   | {type: 'progress'; text: string; fraction: number | null}
-  | {type: 'notice'; message: string}
+  | {type: 'unkept'; message: string}
   | {type: 'machine'; memory: WebAssembly.Memory; info: number}
   | {type: 'serial'; bytes: Uint8Array}
   | {type: 'stderr'; text: string}
@@ -36,6 +36,8 @@ export const startVm: StartVm = async options => {
     worker.terminate();
     end(exit);
   };
+  const giveUp = () => finish({reason: 'stopped', message: ''});
+  options.signal.addEventListener('abort', giveUp);
 
   const machine = new Promise<{memory: WebAssembly.Memory; info: number}>(resolve => {
     worker.onmessage = ({data}: MessageEvent<FromWorker>) => {
@@ -52,8 +54,8 @@ export const startVm: StartVm = async options => {
         case 'stderr':
           console.warn('tinyarm:', data.text.trimEnd());
           break;
-        case 'notice':
-          console.warn(data.message);
+        case 'unkept':
+          options.onUnkept(data.message);
           break;
         case 'exit':
           finish(
@@ -88,6 +90,7 @@ export const startVm: StartVm = async options => {
   ended.catch(() => {});
   const {memory, info} = await Promise.race([machine, ended]);
   const place = await Promise.race([whenRunning(memory, info), ended]);
+  options.signal.removeEventListener('abort', giveUp);
 
   const handle: VmHandle = {
     ram: {buffer: place.buffer, offset: place.ramOffset, base: place.ramBase, size: place.ramSize},

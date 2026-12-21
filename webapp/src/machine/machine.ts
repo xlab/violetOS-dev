@@ -37,6 +37,7 @@ const OFF: MachineState = {
   volume: null,
   muted: false,
   apps: [],
+  kept: true,
   fps: 0,
   readyAt: null,
   shell: 'waiting',
@@ -64,6 +65,8 @@ interface Boot {
   /** Null until startVm() was called. */
   vm: Promise<VmHandle> | null;
   frames: FrameSource | null;
+  /** Aborted when the boot ends: nobody waits for the rest of a download. */
+  start: AbortController;
   ending: Promise<void> | null;
 }
 
@@ -112,7 +115,7 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
     if (boot?.ending) await boot.ending;
     if (boot) return;
     if (brokenHost) return set({phase: 'failed', detail: brokenHost});
-    const current: Boot = {session: newSession(), vm: null, frames: null, ending: null};
+    const current: Boot = {session: newSession(), vm: null, frames: null, start: new AbortController(), ending: null};
     boot = current;
     set({...OFF, muted: state.muted, phase: 'starting', detail: 'Starting VioletOS'});
     const serial = new TextDecoder();
@@ -123,6 +126,11 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
         onProgress({text, fraction}) {
           if (!current.ending && !current.frames) set({detail: text, progress: fraction});
         },
+        onUnkept(why) {
+          note(why);
+          if (!current.ending) set({kept: false});
+        },
+        signal: current.start.signal,
         onSerial(bytes) {
           const text = serial.decode(bytes, {stream: true});
           logs.serial.append(text);
@@ -154,6 +162,7 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
       set(phase === 'failed' ? after : {detail: 'Turning off', progress: null, touchReady: false, commandsReady: false});
       if (!brokenHost) await host.detach();
       current.frames = null;
+      current.start.abort();
       const vm = await current.vm?.catch(() => null);
       await vm?.stop().catch(error => note(`stopping the VM: ${error}`));
       boot = null;

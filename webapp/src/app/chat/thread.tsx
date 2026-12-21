@@ -5,12 +5,10 @@ import {ringPlace, usePref} from '../state/prefs';
 import {useWindow} from '../state/window';
 import {useCopy} from '../ui/copy';
 import {Ring} from '../ui/ring';
-import type {Chat, Run} from './chats';
+import {isOpen, type Chat, type Run} from './chats';
 import {Composer} from './composer';
 import {PhoneNote} from './home';
 import {stopRun} from './run';
-
-const isOpen = (run: Run) => run.state === 'waiting' || run.state === 'running';
 
 export function Thread({chat, onSend}: {chat: Chat; onSend(command: string): void}) {
   const stick = useStick<HTMLDivElement>(chat.runs, chat.runs.length);
@@ -56,19 +54,21 @@ const RunView = memo(function RunView({run}: {run: Run}) {
           </pre>
         )}
         <Ending run={run} />
+        {/* Apart by their keys: Stop must not turn into a button that runs the command again. */}
         {open ? (
-          <div className="app-run-keys">
+          <div key="open" className="app-run-keys">
             <button type="button" className="app-quiet" onClick={() => stopRun(run.id)}>
               <Square aria-hidden="true" />
               Stop
             </button>
           </div>
         ) : (
-          <div className="app-run-keys">
+          <div key="ended" className="app-run-keys">
             <button
               type="button"
               className="app-quiet"
-              onClick={() => {
+              onClick={event => {
+                if (event.detail > 1) return; // the second half of a double click on Stop
                 act('show-terminal');
                 runInTerminal(run.command);
               }}

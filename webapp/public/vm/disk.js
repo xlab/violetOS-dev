@@ -58,13 +58,13 @@ class MemoryFile {
 
 class SparseDisk {
   /** Opens the kept disk, or one in memory when the browser has no place for it. */
-  static async open(onNotice) {
+  static async open(onUnkept) {
     let files;
     try {
       files = await SparseDisk.openFiles();
     } catch (error) {
       if (error.name === 'NoModificationAllowedError') throw new Error('VioletOS already runs in another tab.');
-      onNotice(`The phone's data is not kept: ${error.message}`);
+      onUnkept(`The phone's data is not kept: ${error.message}`);
       files = {data: new MemoryFile(), map: new MemoryFile()};
     }
     const disk = new SparseDisk(files);

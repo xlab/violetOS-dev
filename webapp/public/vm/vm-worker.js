@@ -152,7 +152,7 @@ async function boot({manifestUrl, wasmUrl, words, ring, jit, env}) {
   const [images, module, disk] = await Promise.all([
     download(files, fraction => say('progress', {text: 'Downloading VioletOS', fraction})),
     WebAssembly.compileStreaming(fetch(wasmUrl, {cache: 'no-cache'})),
-    SparseDisk.open(message => say('notice', {message})),
+    SparseDisk.open(message => say('unkept', {message})),
   ]);
   say('progress', {text: 'Starting VioletOS', fraction: null});
 

@@ -1,4 +1,4 @@
-import {useEffect, useId, useRef, type FormEvent, type ReactNode} from 'react';
+import {useId, useLayoutEffect, useRef, type FormEvent, type ReactNode} from 'react';
 
 interface DialogProps {
   title: string;
@@ -9,11 +9,15 @@ interface DialogProps {
   children: ReactNode;
 }
 
-/** A question over the page. Return answers it, Escape cancels. */
+/** A question over the page. Return answers it, Escape cancels, and the focus goes back. */
 export function Dialog({title, action, danger, onDone, onCancel, children}: DialogProps) {
   const element = useRef<HTMLDialogElement>(null);
   const heading = useId();
-  useEffect(() => element.current!.showModal(), []);
+  useLayoutEffect(() => {
+    const dialog = element.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
   const submit = (event: FormEvent) => {
     event.preventDefault();
     onDone();
@@ -23,7 +27,10 @@ export function Dialog({title, action, danger, onDone, onCancel, children}: Dial
       ref={element}
       className="app-dialog"
       aria-labelledby={heading}
-      onClose={onCancel}
+      onCancel={event => {
+        event.preventDefault();
+        onCancel();
+      }}
       onKeyDown={event => event.stopPropagation()}
       onPointerDown={event => event.target === element.current && onCancel()}
     >

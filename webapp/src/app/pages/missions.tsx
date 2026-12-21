@@ -16,7 +16,7 @@ const FILTERS: readonly [StarterKind | null, string][] = [
 
 const bundledOn = new Date(bundled.generated_at).toLocaleDateString('en', {day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'});
 
-export default function MissionsPage() {
+export function MissionsPage() {
   const [missions, setMissions] = useState(() => missionsIn(bundled.issues));
   const [source, setSource] = useState(`Bundled missions · ${bundledOn}`);
   const [asking, setAsking] = useState(false);

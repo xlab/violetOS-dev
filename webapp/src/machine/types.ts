@@ -25,6 +25,10 @@ export interface VmOptions {
   onProgress(progress: VmProgress): void;
   /** Bytes the guest wrote to UART0: kernel, supervisor and services. */
   onSerial(bytes: Uint8Array): void;
+  /** The browser has no place for the disk: it is in memory and goes with the VM. */
+  onUnkept(why: string): void;
+  /** Gives up a start that has not finished. Afterwards stop() is the way. */
+  signal: AbortSignal;
 }
 
 export interface VmProgress {
@@ -111,6 +115,8 @@ export interface MachineState {
   volume: number | null;
   muted: boolean;
   apps: readonly PhoneApp[];
+  /** This browser keeps the phone's disk. Not so in most private windows. */
+  kept: boolean;
   /** Frames the phone committed in the last second. */
   fps: number;
   /** performance.now() when Home came up, or null. */

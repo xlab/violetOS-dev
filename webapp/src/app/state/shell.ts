@@ -59,7 +59,7 @@ export function layoutOf(state: ShellState, {width, atChat, phoneAllowed}: Surro
   };
 }
 
-export type ShellAction = 'sidebar' | 'phone' | 'show-phone' | 'chat' | 'terminal' | 'show-terminal' | {tab: Tab} | 'close-drawer';
+export type ShellAction = 'sidebar' | 'phone' | 'show-phone' | 'chat' | 'show-chat' | 'terminal' | 'show-terminal' | {tab: Tab} | 'close-drawer';
 
 export function shellAfter(state: ShellState, action: ShellAction, around: Surroundings): ShellState {
   const now = layoutOf(state, around);
@@ -79,6 +79,8 @@ export function shellAfter(state: ShellState, action: ShellAction, around: Surro
     case 'chat':
       if (compact) return {...state, tab: state.tab === 'chat' ? 'terminal' : 'chat'};
       return state.chatHidden ? {...state, chatHidden: false} : {...state, chatHidden: true, phone: true, phoneAsked: true};
+    case 'show-chat':
+      return {...state, chatHidden: false, tab: 'chat', drawer: false};
     case 'terminal':
       if (compact) return {...state, tab: state.tab === 'terminal' ? 'chat' : 'terminal'};
       // with the chat hidden the terminal is all there is

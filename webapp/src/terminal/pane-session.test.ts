@@ -158,6 +158,17 @@ describe('PaneSession', () => {
     expect(pane.sent).toEqual(['\r']);
   });
 
+  it('leaves clearing the screen to the shell, and does it when there is none', () => {
+    const pane = live();
+    pane.session.input('\f');
+    expect(pane.sent).toEqual(['\f']);
+    pane.exit(0);
+    pane.session.input('\f');
+    expect(pane.sent).toEqual(['\f']);
+    expect(pane.screen).toMatch(/\x1b\[H\x1b\[2J$/);
+    expect(pane.status).toBe('ended');
+  });
+
   it('types commands when a shell is there, in order, over a half-typed line', async () => {
     const pane = setup();
     pane.session.run('ps');
