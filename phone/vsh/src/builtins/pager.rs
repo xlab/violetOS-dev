@@ -43,6 +43,15 @@ fn rows_of(line: &str, cols: usize) -> Vec<&str> {
     rows
 }
 
+/// Bytes of the first key: a character, or what an arrow or Alt sends.
+fn key_length(keys: &[u8]) -> usize {
+    match keys {
+        [0x1b, b'[' | b'O', rest @ ..] => rest.iter().position(|byte| (0x40..0x7f).contains(byte)).map_or(keys.len(), |end| end + 3),
+        [0x1b, next, ..] if *next != 0x1b => 2,
+        _ => 1 + keys.iter().skip(1).take_while(|&byte| byte & 0xc0 == 0x80).count(),
+    }
+}
+
 fn page(tty: &Arc<Tty>, lines: &[String]) -> io::Result<()> {
     let mut top = 0;
     let mut wanted = String::new();
@@ -72,39 +81,43 @@ fn page(tty: &Arc<Tty>, lines: &[String]) -> io::Result<()> {
             Keys::Closed => return Ok(()),
         };
         let find = |from: usize, wanted: &str| (from..rows.len()).find(|&i| rows[i].1.contains(wanted));
-        if asking {
-            for key in String::from_utf8_lossy(&keys).chars() {
-                match key {
-                    '\r' => {
-                        asking = false;
-                        top = find(top, &wanted).unwrap_or(top);
-                    }
-                    '\x7f' => drop(wanted.pop()),
-                    '\x03' | '\x1b' => {
-                        asking = false;
-                        wanted.clear();
-                    }
-                    _ => wanted.push(key),
+        // The wheel and a key held down send many at once: all of them, then one drawing.
+        let mut rest = keys.as_slice();
+        while !rest.is_empty() {
+            let (key, after) = rest.split_at(key_length(rest));
+            rest = after;
+            match key {
+                b"\r" if asking => {
+                    asking = false;
+                    top = find(top, &wanted).unwrap_or(top);
                 }
+                b"\x7f" if asking => drop(wanted.pop()),
+                b"\x03" | b"\x1b" if asking => {
+                    asking = false;
+                    wanted.clear();
+                }
+                _ if asking && key[0] < b' ' => {}
+                _ if asking => wanted += &String::from_utf8_lossy(key),
+                b"q" | b"\x03" | b"\x1b" => {
+                    tty.put_back(rest);
+                    return Ok(());
+                }
+                b" " | b"f" | b"\x1b[6~" | b"\x06" => top += page,
+                b"b" | b"\x1b[5~" | b"\x02" => top = top.saturating_sub(page),
+                b"d" | b"\x04" => top += page / 2,
+                b"u" | b"\x15" => top = top.saturating_sub(page / 2),
+                b"j" | b"\r" | b"\x1b[B" | b"\x1bOB" => top += 1,
+                b"k" | b"\x1b[A" | b"\x1bOA" => top = top.saturating_sub(1),
+                b"g" | b"\x1b[H" => top = 0,
+                b"G" | b"\x1b[F" => top = last,
+                b"n" if !wanted.is_empty() => top = find(top + 1, &wanted).unwrap_or(top),
+                b"/" => {
+                    asking = true;
+                    wanted.clear();
+                }
+                _ => {}
             }
-            continue;
-        }
-        match keys.as_slice() {
-            b"q" | b"\x03" | b"\x1b" => return Ok(()),
-            b" " | b"f" | b"\x1b[6~" | b"\x06" => top += page,
-            b"b" | b"\x1b[5~" | b"\x02" => top = top.saturating_sub(page),
-            b"d" | b"\x04" => top += page / 2,
-            b"u" | b"\x15" => top = top.saturating_sub(page / 2),
-            b"j" | b"\r" | b"\x1b[B" | b"\x1bOB" => top += 1,
-            b"k" | b"\x1b[A" | b"\x1bOA" => top = top.saturating_sub(1),
-            b"g" | b"\x1b[H" => top = 0,
-            b"G" | b"\x1b[F" => top = last,
-            b"n" if !wanted.is_empty() => top = find(top + 1, &wanted).unwrap_or(top),
-            b"/" => {
-                asking = true;
-                wanted.clear();
-            }
-            _ => {}
+            top = top.min(last);
         }
     }
 }

@@ -52,12 +52,12 @@ pub fn start(number: u16, open: Open, outbox: &Arc<Outbox>, panes: &Panes) {
 fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
     static HISTORY: OnceLock<Arc<History>> = OnceLock::new();
     let home = phone::home();
-    // /data may be closed until the phone was unlocked once, so this is tried for every pane.
+    // Before the first unlock this does not last, so it is done for every pane.
     let _ = std::fs::create_dir_all(&home);
-    let history = HISTORY.get_or_init(|| Arc::new(History::load(Path::new(&home).join("history")))).clone();
+    let history = HISTORY.get_or_init(|| Arc::new(History::new(Path::new(&home).join("history")))).clone();
     let mut shell = Shell::new(tty.clone(), history, &home, std::env::vars());
-    if let Some(zone) = phone::time_zone() {
-        shell.export("TZ", zone.into());
+    if phone::is_phone() {
+        shell.export("TZ", phone::FIRST_ZONE.into());
     }
     // /lib/python3.12 has no compiled modules: without a place to keep them
     // every start compiles them again, for several seconds.
@@ -70,7 +70,18 @@ fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
     for background in shell.background.lock().unwrap().iter() {
         background.job.signal(libc::SIGKILL);
     }
+    // Wakes a job that waits for the page to draw: nothing is drawn after EXIT.
+    tty.close();
     status
+}
+
+/// Settings may name the city only later, after the first unlock. A zone that was typed stays.
+fn set_zone(shell: &mut Shell) {
+    if shell.get("TZ") == Some(phone::FIRST_ZONE)
+        && let Some(zone) = phone::time_zone()
+    {
+        shell.export("TZ", zone.into());
+    }
 }
 
 fn streams(shell: &Shell, input: Input, job: &Arc<Job>) -> Streams {
@@ -82,6 +93,7 @@ fn streams(shell: &Shell, input: Input, job: &Arc<Job>) -> Streams {
 fn run_one(shell: &mut Shell, line: &str) -> i32 {
     let job = Job::new();
     shell.tty.begin(&job);
+    set_zone(shell);
     let io = streams(shell, Input::Empty, &job);
     let status = shell.run_text(line, &io);
     if let Some(Leave::Exit(status)) = shell.leave { status } else { status }
@@ -110,6 +122,7 @@ fn converse(shell: &mut Shell) -> i32 {
         let job = Job::new();
         let io = streams(shell, Input::Tty(tty.clone()), &job);
         tty.begin(&job);
+        set_zone(shell);
         shell.run(&list, &io);
         tty.end();
         let edge = if tty.at_line_start() { "" } else { "\n" };
@@ -242,4 +255,22 @@ fn percent(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_pane_that_ended_leaves_no_job_behind() {
+        let tty = Arc::new(Tty::new(1, Arc::default(), 80, 24, "dumb", true));
+        // They write until the page does not draw any more.
+        assert_eq!(serve(&tty, Some("yes & yes | /bin/cat & sleep 0.2; exit 3")), 3);
+        let started = Instant::now();
+        while Arc::strong_count(&tty) > 1 {
+            assert!(started.elapsed() < Duration::from_secs(5), "a job still has the terminal");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }

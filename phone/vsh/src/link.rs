@@ -168,6 +168,7 @@ fn take(frame: Frame, outbox: &Arc<Outbox>, panes: &Panes) {
 mod tests {
     use super::*;
     use crate::frame::*;
+    use crate::tty::RESET_MODES;
     use std::io::Read;
     use std::net::TcpListener;
 
@@ -302,7 +303,47 @@ mod tests {
         page.send(DATA, 1, b"ls\r\x03");
         assert_eq!(page.until(1, "it\r\n"), "ls\r\n^C\r\n/bin/sh still runs; ^C again ends it\r\n");
         page.send(DATA, 1, b"\x03");
-        assert!(page.until(1, PROMPT).starts_with("^C\r\n\x1b]133;D;137\x07"));
+        assert!(page.until(1, PROMPT).starts_with(&format!("^C{RESET_MODES}\r\n\x1b]133;D;137\x07")));
+    }
+
+    #[test]
+    fn a_killed_program_leaves_the_terminal_in_order() {
+        let mut page = Page::new();
+        page.open(1, "");
+        page.until(1, PROMPT);
+        let full_screen = |end: &str| format!("/bin/sh -c 'printf \"\\033[?1049h\\033[?25l\"; {end}'\r");
+        page.send(DATA, 1, full_screen("kill -9 $$").as_bytes());
+        let shown = page.until(1, PROMPT);
+        assert!(shown.contains(&format!("\x1b[?25l{RESET_MODES}/bin/sh: closed by the phone")), "{shown:?}");
+        page.send(DATA, 1, full_screen("exit 3").as_bytes());
+        assert!(!page.until(1, PROMPT).contains(RESET_MODES));
+        // Another command may be in front of a job in the background.
+        page.send(DATA, 1, b"/bin/sleep 60 & kill %1; wait; reset\r");
+        let shown = page.until(1, PROMPT);
+        assert_eq!(shown.matches(RESET_MODES).count(), 1, "{shown:?}");
+    }
+
+    #[test]
+    fn less_takes_every_key_that_comes() {
+        let mut page = Page::new();
+        page.open(1, "");
+        page.until(1, PROMPT);
+        page.send(DATA, 1, b"seq 100 | less\r");
+        page.until(1, "\x1b[7m23%\x1b[0m\x1b[K");
+        for (keys, first, last) in [
+            ("\x1b[B\x1b[B\x1bOB", "4", "26%"),
+            ("jjk\x1b[Aj", "5", "27%"),
+            ("Gjjk", "77", "99%"),
+            ("g\x1b[6~j\x1bx\u{65e5}", "25", "47%"),
+            ("/421\x7f\r", "\x1b[7m42\x1b[27m", "64%"),
+        ] {
+            page.send(DATA, 1, keys.as_bytes());
+            let shown = page.until(1, "%\x1b[0m\x1b[K");
+            assert!(shown.starts_with(&format!("\x1b[H{first}\x1b[K")) && shown.contains(last), "{keys:?}: {shown:?}");
+        }
+        page.send(DATA, 1, b"jqecho left\r");
+        assert!(page.until(1, PROMPT).contains("\x1b]133;D;0\x07"));
+        assert!(page.until(1, PROMPT).contains("\x07left\r\n"), "what follows the q is typed for the shell");
     }
 
     #[test]

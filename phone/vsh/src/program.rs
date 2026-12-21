@@ -161,6 +161,9 @@ impl Shell {
         }
         let status = status?;
         let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+        if status.signal().is_some() {
+            self.tty.reset_modes(&io.job);
+        }
         if status.signal() == Some(libc::SIGKILL) && !io.job.is_cancelled() {
             self.complain(io, &format!("{name}: closed by the phone, which needed its app slot or its memory"));
         }

@@ -76,6 +76,18 @@ def the_phone(machine):
 
 
 @step
+def the_phones_city(machine):
+    machine.ask("set", "time.city 0")
+    pane = session(machine)
+    contains(command(pane, "date +%Z")[1], "P")
+    machine.ask("set", "time.city 16")
+    equal(command(pane, "date +%Z"), (0, "JST\r\n"))
+    equal(command(pane, "TZ=UTC0; date +%Z"), (0, "UTC\r\n"))
+    machine.ask("set", "time.city 0")
+    pane.close()
+
+
+@step
 def files(machine):
     equal(run(machine, "cd /data/vsh && mkdir -p t && echo one > t/a && cp t/a t/b && mv t/b t/c && cat t/a t/c && ls t && rm -r t && ls -d t"),
           (1, "one\none\na\nc\nls: t: No such file or directory\n"))
@@ -147,6 +159,17 @@ def interrupting(machine):
     equal(command(pane, "echo still here"), (0, "still here\r\n"))
     pane.close()
     pane.wait(lambda pane: pane.status is not None, 10)
+
+
+@step
+def terminal_modes(machine):
+    pane = session(machine)
+    pane.type("python3 -c 'import os; print(\"\\33[?1049h\\33[?25lon\", flush=True); print([input()]); os.kill(os.getpid(), 9)'\r")
+    pane.expect("on\r\n", 60)
+    pane.type("ha\x0clf\r")
+    pane.expect("ha\x1b[H\x1b[2Jhalf\r\n['half']\r\n")
+    contains(pane.expect(PROMPT), "\x1b[?1049l", "\x1b[?25h", "closed by the phone", "\x1b]133;D;137\x07")
+    pane.close()
 
 
 @step

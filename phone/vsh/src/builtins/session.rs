@@ -5,6 +5,7 @@ use crate::phone;
 use crate::pane::ending;
 use crate::program::signal;
 use crate::shell::{Leave, Variable, why};
+use crate::tty::RESET_MODES;
 use std::ffi::CString;
 use std::io::{self, Read, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,6 +44,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "continue", usage: "[N]", run: |call| leave(call, Leave::Continue) },
     Builtin { name: "exit", usage: "[STATUS]", run: exit },
     Builtin { name: "clear", usage: "", run: clear },
+    Builtin { name: "reset", usage: " clear, and undo what a program left on: no cursor, mouse reports, colours", run: reset },
 ];
 
 fn cd(call: &mut Call) -> io::Result<i32> {
@@ -507,4 +509,9 @@ fn clear(call: &mut Call) -> io::Result<i32> {
     // With the lines that scrolled away.
     call.out.write_all(b"\x1b[H\x1b[2J\x1b[3J")?;
     Ok(0)
+}
+
+fn reset(call: &mut Call) -> io::Result<i32> {
+    call.out.write_all(RESET_MODES.as_bytes())?;
+    clear(call)
 }

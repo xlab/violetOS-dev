@@ -19,7 +19,7 @@ pub fn folder(name: &str) -> PathBuf {
 
 pub fn shell(home: &Path) -> Shell {
     let tty = Arc::new(Tty::new(1, Arc::new(Outbox::default()), 80, 24, "xterm", true));
-    let history = Arc::new(History::load(home.join("history")));
+    let history = Arc::new(History::new(home.join("history")));
     Shell::new(tty, history, home.to_str().unwrap(), [("PATH".to_string(), "/bin:/usr/bin".to_string())])
 }
 

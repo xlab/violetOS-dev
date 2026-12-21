@@ -60,11 +60,11 @@ const ZONES: [&str; 20] = [
 ];
 
 /// As the status bar shows the time: San Francisco until Settings names another city.
+pub const FIRST_ZONE: &str = ZONES[0];
+
+/// None: Settings names no city, or cannot be read before the phone was unlocked once.
 pub fn time_zone() -> Option<&'static str> {
-    if !is_phone() {
-        return None;
-    }
-    let city = sys("get time.city").ok().and_then(|answer| answer.trim().parse::<usize>().ok()).unwrap_or(0);
+    let city = sys("get time.city").ok()?.trim().parse::<usize>().ok()?;
     ZONES.get(city).copied()
 }
 

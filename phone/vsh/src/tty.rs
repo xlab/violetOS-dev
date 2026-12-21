@@ -18,6 +18,12 @@ use std::time::{Duration, Instant};
 /// Typed bytes kept for a command that does not read them.
 const TYPED_LIMIT: usize = 1 << 20;
 
+/// Undoes what a program may leave on: the other screen, margins, reports of the
+/// mouse and of focus, its own kinds of keys, a hidden cursor, colours. The page
+/// writes the same when a pane connects again (webapp/src/terminal/pane-session.ts).
+pub const RESET_MODES: &str = "\x1b7\x1b[?1049l\x1b7\x1b[r\x1b8\x1b[?7h\
+    \x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\x1b[=0u\x1b[?25h\x1b[0m";
+
 pub struct Tty {
     pane: u16,
     outbox: Arc<Outbox>,
@@ -270,6 +276,14 @@ impl Tty {
         Ok(())
     }
 
+    /// After a program of `job` that a signal ended: it had no chance to tidy up.
+    pub fn reset_modes(&self, job: &Arc<Job>) {
+        let in_front = self.lock().front.as_ref().is_some_and(|front| Arc::ptr_eq(front, job));
+        if in_front && !self.unattended {
+            let _ = self.write(RESET_MODES.as_bytes(), None);
+        }
+    }
+
     /// Whether the next character comes at the left edge.
     pub fn at_line_start(&self) -> bool {
         self.lock().column.start
@@ -328,13 +342,14 @@ impl State {
                 self.erase(echo, |c| c == ' ', usize::MAX);
                 self.erase(echo, |c| c != ' ', usize::MAX);
             }
+            // ^L, and Clear in the pane's menu: not for the program.
+            0x0c => {
+                echo.extend_from_slice(b"\x1b[H\x1b[2J");
+                self.line.iter().for_each(|&byte| show(byte, echo));
+            }
             _ if self.line.len() + self.ready.len() >= TYPED_LIMIT => echo.push(7),
             _ => {
-                if byte < b' ' && byte != b'\t' {
-                    echo.extend_from_slice(&[b'^', byte + b'@']);
-                } else {
-                    echo.push(byte);
-                }
+                show(byte, echo);
                 self.line.push(byte);
             }
         }
@@ -354,6 +369,15 @@ impl State {
                 echo.extend_from_slice(b"\x08 \x08");
             }
         }
+    }
+}
+
+/// A typed byte as it is echoed.
+fn show(byte: u8, echo: &mut Vec<u8>) {
+    if byte < b' ' && byte != b'\t' {
+        echo.extend_from_slice(&[b'^', byte + b'@']);
+    } else {
+        echo.push(byte);
     }
 }
 
@@ -467,6 +491,15 @@ mod tests {
         assert!(job.is_cancelled());
         assert_eq!(shown(&outbox), "yes\r\nno^C");
         assert!(tty.read(&mut [0; 9], || job.is_cancelled()).is_err());
+    }
+
+    #[test]
+    fn clearing_the_screen_keeps_the_line() {
+        let (tty, outbox) = tty();
+        tty.begin(&Job::new());
+        tty.typed(b"he\x01l\x0clo\r");
+        assert_eq!(shown(&outbox), "he^Al\x1b[H\x1b[2Jhe^Allo\r\n");
+        assert_eq!(line(&tty), "he\x01llo\n");
     }
 
     #[test]

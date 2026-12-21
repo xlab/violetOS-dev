@@ -40,7 +40,7 @@ VSHM = 0x4d48_5356
 TOUCH_HEADER, TOUCH_RING, DISPLAY_ACK = 0x4912_0000, 0x4912_1000, 0x4912_2000
 COMMAND_HEADER, GUEST_HEADER, EVENTS = 0x4912_4000, 0x4912_8000, 0x4912_9000
 LARGE, COMMANDS = 0x4913_8000, 0x4914_0000
-OP = {"launch": 5, "home": 6, "apps": 7, "power": 15, "sys": 19}
+OP = {"launch": 5, "home": 6, "apps": 7, "power": 15, "set": 18, "sys": 19}
 DOWN, MOVE, UP = 1, 2, 3
 HOME_RUNS = 256
 

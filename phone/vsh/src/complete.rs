@@ -9,21 +9,22 @@ use std::path::Path;
 /// Extends the word before the cursor. When it cannot, returns the choices to show.
 pub fn complete(shell: &Shell, editor: &mut Editor) -> Option<String> {
     let before = editor.before();
-    let (start, word) = last_word(&before);
+    let Last { start, word, quote } = last_word(&before);
     let first = before[..start].trim_end().chars().last().is_none_or(|c| "|;&(".contains(c));
     let (typed, mut choices) = if first && !word.contains('/') {
         (word.clone(), commands(shell))
     } else if before[..start].trim_end().ends_with("open") {
         (word.clone(), names(Path::new("/apps")))
     } else {
-        files(shell, &word)
+        files(shell, &word, before[start..].starts_with('~'))
     };
     choices.retain(|choice| choice.starts_with(&typed) && (typed.starts_with('.') || !choice.starts_with('.')));
     choices.sort();
     choices.dedup();
     let common = common_start(&choices)?;
-    let mut more = escape(&common[typed.len()..]);
+    let mut more = escape(&common[typed.len()..], quote);
     if choices.len() == 1 && !common.ends_with('/') {
+        more.extend(quote);
         more.push(' ');
     }
     if !more.is_empty() {
@@ -33,22 +34,47 @@ pub fn complete(shell: &Shell, editor: &mut Editor) -> Option<String> {
     Some(columns(&choices, shell.tty.size().0))
 }
 
-/// Where the last word begins, and what it says without its backslashes.
-fn last_word(text: &str) -> (usize, String) {
-    let (mut start, mut word, mut escaped) = (0, String::new(), false);
+/// The last word of a line that is still being typed.
+#[derive(Debug, Default, PartialEq)]
+struct Last {
+    /// Where it begins, with its quote.
+    start: usize,
+    /// What it says, without quotes and backslashes.
+    word: String,
+    /// The quote that is still open.
+    quote: Option<char>,
+}
+
+fn last_word(text: &str) -> Last {
+    let (mut last, mut escaped) = (Last::default(), false);
+    // Commands in quotes, `"$(`, that are still open.
+    let mut commands = 0;
     for (at, c) in text.char_indices() {
-        if escaped {
-            word.push(c);
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true;
-        } else if " \t\n|;&()<>=".contains(c) {
-            (start, word) = (at + 1, String::new());
-        } else {
-            word.push(c);
+        let begun = Last { start: at + 1, ..Last::default() };
+        match last.quote {
+            _ if escaped => {
+                if last.quote.is_some() && !"$`\\\"".contains(c) {
+                    last.word.push('\\');
+                }
+                last.word.push(c);
+                escaped = false;
+            }
+            Some('"') if c == '(' && text[..at].ends_with('$') => {
+                last = begun;
+                commands += 1;
+            }
+            None if c == ')' && commands > 0 => {
+                last = Last { quote: Some('"'), ..begun };
+                commands -= 1;
+            }
+            Some(quote) if c == quote => last.quote = None,
+            None | Some('"') if c == '\\' => escaped = true,
+            None if matches!(c, '\'' | '"') => last.quote = Some(c),
+            None if " \t\n|;&()<>=".contains(c) => last = begun,
+            _ => last.word.push(c),
         }
     }
-    (start, word)
+    last
 }
 
 fn commands(shell: &Shell) -> Vec<String> {
@@ -65,9 +91,10 @@ fn names(folder: &Path) -> Vec<String> {
     entries.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()
 }
 
-fn files(shell: &Shell, word: &str) -> (String, Vec<String>) {
+/// `home`: the word begins with a `~` that is not quoted.
+fn files(shell: &Shell, word: &str, home: bool) -> (String, Vec<String>) {
     let (folder, typed) = word.rsplit_once('/').map_or(("", word), |(folder, name)| (if folder.is_empty() { "/" } else { folder }, name));
-    let folder = match folder.strip_prefix('~') {
+    let folder = match folder.strip_prefix('~').filter(|_| home) {
         Some(rest) => format!("{}{rest}", shell.get("HOME").unwrap_or("/")),
         None => folder.into(),
     };
@@ -88,10 +115,15 @@ fn common_start(choices: &[String]) -> Option<String> {
     Some(first[..length].into())
 }
 
-fn escape(text: &str) -> String {
+/// `text` as the shell reads it back, after an open quote or none.
+fn escape(text: &str, quote: Option<char>) -> String {
+    if quote == Some('\'') {
+        return text.replace('\'', "'\\''");
+    }
+    let special = if quote.is_some() { "$`\\\"" } else { " \t\\'\"$`|;&()<>*?[#" };
     let mut out = String::new();
     for c in text.chars() {
-        if " \t\\'\"$`|;&()<>*?[#".contains(c) {
+        if special.contains(c) {
             out.push('\\');
         }
         out.push(c);
@@ -123,16 +155,26 @@ mod tests {
 
     #[test]
     fn the_word_before_the_cursor() {
-        assert_eq!(last_word("cat a\\ b"), (4, "a b".into()));
-        assert_eq!(last_word("a|b"), (2, "b".into()));
-        assert_eq!(last_word("ls "), (3, "".into()));
+        for (text, start, word, quote) in [
+            ("cat a\\ b", 4, "a b", None),
+            ("a|b", 2, "b", None),
+            ("ls ", 3, "", None),
+            ("ls 'a b' c\"d; e", 9, "cd; e", Some('"')),
+            ("ls 'a\\", 3, "a\\", Some('\'')),
+            ("ls \"a\\$b\\c 'd", 3, "a$b\\c 'd", Some('"')),
+            ("ls 'a b'/c", 3, "a b/c", None),
+            ("echo \"in $(cat a", 15, "a", None),
+            ("echo \"$(ls 'a') b", 15, " b", Some('"')),
+        ] {
+            assert_eq!(last_word(text), Last { start, word: word.into(), quote }, "{text}");
+        }
     }
 
     #[test]
     fn completing() {
         let folder = crate::testing::folder("complete");
         std::fs::create_dir(folder.join("sub dir")).unwrap();
-        for name in ["apple.txt", "apricot", ".hidden"] {
+        for name in ["apple.txt", "apricot", ".hidden", "dirty.txt", "sub dir/it's $1"] {
             std::fs::write(folder.join(name), "").unwrap();
         }
         let shell = crate::testing::shell(&folder);
@@ -149,5 +191,13 @@ mod tests {
         assert_eq!(run("ls ./s"), ("ls ./sub\\ dir/".into(), None));
         assert_eq!(run("true | histo"), ("true | history ".into(), None));
         assert_eq!(run("cat zz"), ("cat zz".into(), None));
+        assert_eq!(run("cat \"sub d"), ("cat \"sub dir/".into(), None));
+        assert_eq!(run("cat 'app"), ("cat 'apple.txt' ".into(), None));
+        assert_eq!(run("cat \"sub dir/i"), ("cat \"sub dir/it's \\$1\" ".into(), None));
+        assert_eq!(run("cat 'sub dir/i"), ("cat 'sub dir/it'\\''s $1' ".into(), None));
+        assert_eq!(run("cat 'sub dir'/i"), ("cat 'sub dir'/it\\'s\\ \\$1 ".into(), None));
+        assert_eq!(run("cat ~/ap"), ("cat ~/ap".into(), Some("apple.txt  apricot\n".into())));
+        assert_eq!(run("cat \"~/app"), ("cat \"~/app".into(), None));
+        assert_eq!(run("echo \"$(histo"), ("echo \"$(history ".into(), None));
     }
 }
