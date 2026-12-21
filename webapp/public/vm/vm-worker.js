@@ -3,7 +3,7 @@
  * Runs VioletOS in TinyARM. This worker is the machine's core 0 and its devices;
  * each other core is a worker of its own (tinyarm-cpu-worker.js). _start() does
  * not return while the machine runs, so nothing here can receive messages then:
- * input comes through shared memory, and stopping means terminating the worker.
+ * input, and the wish to stop, come through shared memory.
  */
 importScripts('./browser_wasi_shim/index.js', './tinyarm-jit.js', './disk.js');
 
@@ -219,7 +219,11 @@ async function boot({manifestUrl, wasmUrl, words, ring, jit, env}) {
   });
   jitHost.bind(instance);
   say('machine', {memory, info: instance.exports.tinyarm_machine_info()});
-  return system.start({exports: {...instance.exports, memory}});
+  try {
+    return system.start({exports: {...instance.exports, memory}});
+  } finally {
+    disk.close();
+  }
 }
 
 /** Workers for cores 1 and up, ready and waiting for core 0 to start them. */

@@ -10,8 +10,8 @@
  * The guest encrypts what it stores with a key wrapped by the root key, so the
  * two are made, kept and erased together.
  *
- * A write reaches disk.data before the map names its extent, so stopping the
- * worker at any moment leaves what a power cut would.
+ * A write reaches disk.data before the map names its extent, so a worker that is
+ * terminated leaves what a power cut would.
  */
 const DISK_BYTES = 2 ** 30;
 const EXTENT = 65536;
@@ -53,6 +53,7 @@ class MemoryFile {
     return from.length;
   }
   flush() {}
+  close() {}
 }
 
 class SparseDisk {
@@ -81,7 +82,7 @@ class SparseDisk {
         try {
           return await handle.createSyncAccessHandle();
         } catch (error) {
-          if (error.name !== 'NoModificationAllowedError' || attempt === 40) throw error;
+          if (error.name !== 'NoModificationAllowedError' || attempt === 100) throw error;
           await new Promise(resolve => setTimeout(resolve, 50));
         }
       }
@@ -156,6 +157,13 @@ class SparseDisk {
   flush() {
     this.data.flush();
     this.file.flush();
+  }
+
+  /** Writes everything and lets the next worker have the files. */
+  close() {
+    this.flush();
+    this.data.close();
+    this.file.close();
   }
 }
 

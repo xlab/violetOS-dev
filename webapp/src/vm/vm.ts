@@ -5,6 +5,9 @@ const RING_BYTES = 64 * 1024;
 /** tinyarm's machine_info.zig */
 const INFO_MAGIC = 0x4d524154; // 'TARM'
 const RUNNING = 1;
+/** The status TinyARM ends with when it was asked to stop. */
+const STOPPED = 78;
+const STOP_WITHIN_MS = 3000;
 
 type FromWorker =
   | {type: 'progress'; text: string; fraction: number | null}
@@ -53,7 +56,13 @@ export const startVm: StartVm = async options => {
           console.warn(data.message);
           break;
         case 'exit':
-          finish(data.code === 0 ? {reason: 'halted', message: ''} : {reason: 'failed', message: `The emulator ended with status ${data.code}.`});
+          finish(
+            data.code === STOPPED
+              ? {reason: 'stopped', message: ''}
+              : data.code === 0
+                ? {reason: 'halted', message: ''}
+                : {reason: 'failed', message: `The emulator ended with status ${data.code}.`},
+          );
           break;
         case 'failed':
           console.error(data.stack ?? data.message);
@@ -85,6 +94,12 @@ export const startVm: StartVm = async options => {
     uart0: {ring, wake: {buffer: place.buffer, offset: place.wake}},
     exited,
     async stop() {
+      const wake = new Int32Array(place.buffer, place.wake, 1);
+      Atomics.store(new Uint8Array(place.buffer), place.stop, 1);
+      Atomics.add(wake, 0, 1);
+      Atomics.notify(wake, 0);
+      // The worker flushes the disk and lets go of it. One that hangs is pulled out.
+      await Promise.race([exited, sleep(STOP_WITHIN_MS)]);
       finish({reason: 'stopped', message: ''});
     },
   };
@@ -98,10 +113,10 @@ async function whenRunning(memory: WebAssembly.Memory, info: number) {
     const buffer = memory.buffer as unknown as SharedArrayBuffer;
     const words = new Int32Array(buffer, info, 12);
     if (Atomics.load(words, 2) === RUNNING) {
-      const wide = new BigUint64Array(buffer, info + 16, 4);
-      const [ramBase, ramSize, ramOffset, wake] = [...wide].map(Number);
+      const wide = new BigUint64Array(buffer, info + 16, 5);
+      const [ramBase, ramSize, ramOffset, wake, stop] = [...wide].map(Number);
       if (words[0] !== INFO_MAGIC || words[1] !== 1) throw new Error('The page and its emulator do not match. Run `make tinyarm`.');
-      if (ramOffset + ramSize <= buffer.byteLength) return {buffer, ramBase, ramSize, ramOffset, wake};
+      if (ramOffset + ramSize <= buffer.byteLength) return {buffer, ramBase, ramSize, ramOffset, wake, stop};
     }
     await sleep(10);
   }
@@ -117,7 +132,7 @@ export async function eraseDisk(): Promise<void> {
     } catch (error) {
       const {name} = error as DOMException;
       if (name === 'NotFoundError') return;
-      if (attempt === 40) throw error;
+      if (attempt === 100) throw error;
       await sleep(50);
     }
   }
