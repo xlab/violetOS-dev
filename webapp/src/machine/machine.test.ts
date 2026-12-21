@@ -313,6 +313,24 @@ describe('the rest of the page', () => {
     expect(machine.getState().shell).toBe('waiting');
   });
 
+  test('does what the shell asks for a pane, and writes down what it could not', async () => {
+    const machine = make();
+    let host = '';
+    machine.follow('host', text => (host += text));
+    streams.hub!.onHostRequest!('home');
+    await machine.start();
+    await until(machine, ({phase}) => phase === 'running');
+    streams.hub!.onHostRequest!('open chess');
+    await until(machine, ({frontApp}) => frontApp === 'chess');
+    streams.hub!.onHostRequest!('home');
+    await until(machine, ({frontApp}) => frontApp === 'home');
+    streams.hub!.onHostRequest!('open nothing');
+    streams.hub!.onHostRequest!('reboot');
+    await vi.waitFor(() => expect(host).toContain('shell: open nothing: There is no app named "nothing".'), {timeout: PATIENCE});
+    expect(host).toContain('shell: reboot: this page does not know that request');
+    expect(vm.log).toEqual(['start']);
+  });
+
   test('erases the disk only while off', async () => {
     const eraseDisk = vi.fn(async () => {});
     const machine = make({eraseDisk});

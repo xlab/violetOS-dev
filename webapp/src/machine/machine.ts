@@ -225,7 +225,7 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
       return screenshot(boot.frames);
     },
     openPane: () => createPaneTransport(host.openPane()),
-    run: (command, onOutput) => runCommand(host.openPane(), command, onOutput),
+    run: (command, onOutput, signal) => runCommand(host.openPane(), command, onOutput, signal),
     follow: (stream, listener) => logs[stream].follow(listener),
   };
 }

@@ -40,7 +40,9 @@ export function runCommand(
   port: MessagePort,
   command: string,
   onOutput?: (text: string) => void,
+  signal?: AbortSignal,
 ): Promise<{code: number | null; output: string}> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
   if (!command.trim()) return Promise.resolve({code: 0, output: ''});
   if (new TextEncoder().encode(command).length > MAX_COMMAND_BYTES)
     return Promise.reject(new Error('This command is too long for the phone.'));
@@ -54,6 +56,12 @@ export function runCommand(
     onOutput?.(text);
   };
   return new Promise((resolve, reject) => {
+    const abort = () => {
+      pane.disconnect();
+      port.close();
+      reject(signal?.reason);
+    };
+    signal?.addEventListener('abort', abort, {once: true});
     pane.connect(
       {cols: 80, rows: 24, term: 'dumb', command},
       {
@@ -63,6 +71,7 @@ export function runCommand(
           add(text.slice(0, text.length - heldReturn.length).replaceAll('\r\n', '\n'));
         },
         onExit({code, message}) {
+          signal?.removeEventListener('abort', abort);
           add(heldReturn + decoder.decode());
           port.close();
           if (code === null) reject(new Error(message));

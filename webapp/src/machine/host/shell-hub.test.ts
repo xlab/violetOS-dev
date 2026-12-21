@@ -278,22 +278,31 @@ describe('credit', () => {
 });
 
 describe('the connection', () => {
-  it('is launched when a pane wants it and the phone is ready, at most every 15 s', async () => {
+  it('is launched when the phone is ready, and again every 15 s only while a pane wants it', async () => {
+    const pass = (from: number, to: number) => {
+      for (let now = from; now < to; now += 1000) hub.tick(now);
+    };
     hub.tick(1000);
-    hub.phoneReady();
-    hub.tick(2000);
     expect(launch).not.toHaveBeenCalled();
+    hub.phoneReady();
+    pass(2000, 60_000);
+    expect(launch).toHaveBeenCalledTimes(1);
     openPane();
     await settle();
-    hub.tick(3000);
-    expect(launch).toHaveBeenCalledTimes(1);
-    for (let now = 4000; now < 18_000; now += 1000) hub.tick(now);
-    expect(launch).toHaveBeenCalledTimes(1);
-    hub.tick(18_000);
+    hub.tick(60_000);
     expect(launch).toHaveBeenCalledTimes(2);
-    shell();
-    for (let now = 19_000; now < 30_000; now += 1000) hub.tick(now);
+    pass(61_000, 75_000);
     expect(launch).toHaveBeenCalledTimes(2);
+    hub.tick(75_000);
+    expect(launch).toHaveBeenCalledTimes(3);
+    const phone = shell();
+    pass(76_000, 85_000);
+    expect(launch).toHaveBeenCalledTimes(3);
+    phone.hangUp();
+    pass(85_000, 89_000);
+    expect(launch).toHaveBeenCalledTimes(3);
+    pass(89_000, 120_000);
+    expect(launch).toHaveBeenCalledTimes(4);
   });
 
   it('tells a waiting pane why the last launch failed, once, when it has to try again', async () => {
@@ -416,6 +425,32 @@ describe('runCommand', () => {
     expect(parts).toEqual(['half']);
     await expect(runCommand(newPort(), 'é'.repeat(2001))).rejects.toThrow('too long');
     await expect(runCommand(newPort(), '  ')).resolves.toEqual({code: 0, output: ''});
+  });
+
+  it('closes its pane when it is aborted, on the phone or still waiting for it', async () => {
+    const waiting = new AbortController();
+    const never = runCommand(newPort(), 'ls', undefined, waiting.signal);
+    waiting.abort(new Error('stopped'));
+    await expect(never).rejects.toThrow('stopped');
+    await settle();
+    const phone = shell();
+    expect(phone.of(OPEN)).toHaveLength(0);
+
+    const running = new AbortController();
+    const parts: string[] = [];
+    const run = runCommand(newPort(), 'yes', text => parts.push(text), running.signal);
+    await until(() => expect(phone.of(OPEN)).toHaveLength(1));
+    phone.send(OPENED, 1, u32(0));
+    phone.send(DATA, 1, utf8('y\n'));
+    await until(() => expect(parts).toEqual(['y\n']));
+    running.abort();
+    await expect(run).rejects.toMatchObject({name: 'AbortError'});
+    await until(() => expect(phone.of(CLOSE)).toMatchObject([{pane: 1}]));
+    phone.send(DATA, 1, utf8('y\n'));
+    phone.send(EXIT, 1, u32(137));
+    await settle();
+    expect(parts).toEqual(['y\n']);
+    await expect(runCommand(newPort(), 'ls', undefined, running.signal)).rejects.toMatchObject({name: 'AbortError'});
   });
 });
 

@@ -55,7 +55,7 @@
   --column: 700px;
 
   --font-text: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif;
-  --font-display: ui-rounded, 'SF Pro Rounded', 'Nunito', system-ui, sans-serif;
+  --font-display: ui-rounded, 'SF Pro Rounded', 'Nunito Variable', system-ui, sans-serif;
   --font-mono: ui-monospace, 'SF Mono', Menlo, 'DejaVu Sans Mono', monospace;
 
   --glide: 700ms linear(0, 0.199, 0.504, 0.736, 0.876, 0.949, 0.983, 0.996, 1.001, 1.0015, 1);

@@ -39,6 +39,7 @@ export class Host {
       launch: () => this.#launchShell(),
       onPhase: phase => this.#shellPhase(phase),
       log: line => this.#log(line),
+      onHostRequest: text => void this.#shellAsks(text),
     });
   }
 
@@ -150,6 +151,20 @@ export class Host {
         this.#shellPhase('missing');
       }
       throw error;
+    }
+  }
+
+  /** `home` and `open NAME`, typed in a pane (docs/specs/shell.md 8.3). */
+  async #shellAsks(text: string): Promise<void> {
+    const phone = this.#boot?.phone;
+    if (!phone) return;
+    const [, app] = /^open (.+)$/s.exec(text) ?? [];
+    try {
+      if (app) await phone.launch(app);
+      else if (text === 'home') await phone.goHome();
+      else throw new Error('this page does not know that request');
+    } catch (error) {
+      this.#log(`shell: ${text}: ${error instanceof Error ? error.message : error}`);
     }
   }
 

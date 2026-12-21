@@ -511,7 +511,7 @@ Header fields and session set-up are in `phone-controller.md`; the shell needs:
    op 5 LAUNCH_APP, flags 1 (NO_WAKE), payload `vsh`; then op 6 HOME, flags 1, if the name was `home`, `apps` or empty, else op 5 LAUNCH_APP with that name.
    The runtime runs both in one pass (`shm_drain_cmds`, shm.rs:403-430), so the user sees at most a flash: LAUNCH_APP always puts the app in front and fills
    the screen with the launch colour (shm.rs:884-889). A running `vsh` is only brought forward, never started twice.
-4. Wait up to 10 s for the connection. Retry at most every 15 s, and only while a pane wants it. Works locked and asleep too (`launch` does not check; INFERRED).
+4. Wait up to 10 s for the connection. Launch once when Home is up and once 5 s after a connection was lost; more often, at most every 15 s, only while a pane wants it. Works locked and asleep too (`launch` does not check; INFERRED).
 
 Do this once at boot if panes are open by default, else at the first pane. Never send it while a finger is down.
 

@@ -1,7 +1,5 @@
 /* The parts of the window and how they come and go (docs/specs/mac-ui.md 2). */
 :root {
-  /* the package calls its family "Nunito Variable" */
-  --font-display: ui-rounded, 'SF Pro Rounded', 'Nunito Variable', system-ui, sans-serif;
   --switcher: calc(54px + env(safe-area-inset-bottom));
 }
 

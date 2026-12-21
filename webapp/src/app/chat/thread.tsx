@@ -1,4 +1,4 @@
-import {Check, CircleDashed, Copy, SquareTerminal} from 'lucide-react';
+import {Check, CircleDashed, Copy, Square, SquareTerminal} from 'lucide-react';
 import {memo, useEffect, useLayoutEffect, useRef, type UIEvent} from 'react';
 import {runInTerminal} from '../../terminal/terminal-panes';
 import {ringPlace, usePref} from '../state/prefs';
@@ -8,6 +8,7 @@ import {Ring} from '../ui/ring';
 import type {Chat, Run} from './chats';
 import {Composer} from './composer';
 import {PhoneNote} from './home';
+import {stopRun} from './run';
 
 const isOpen = (run: Run) => run.state === 'waiting' || run.state === 'running';
 
@@ -55,7 +56,14 @@ const RunView = memo(function RunView({run}: {run: Run}) {
           </pre>
         )}
         <Ending run={run} />
-        {!open && (
+        {open ? (
+          <div className="app-run-keys">
+            <button type="button" className="app-quiet" onClick={() => stopRun(run.id)}>
+              <Square aria-hidden="true" />
+              Stop
+            </button>
+          </div>
+        ) : (
           <div className="app-run-keys">
             <button
               type="button"
@@ -83,6 +91,7 @@ const RunView = memo(function RunView({run}: {run: Run}) {
 
 function Ending({run}: {run: Run}) {
   if (run.state === 'waiting') return <p className="app-run-note">Waiting for the phone’s shell…</p>;
+  if (run.state === 'stopped') return <p className="app-run-note">Stopped</p>;
   if (run.state === 'failed') return <p className="app-run-note problem">{run.problem}</p>;
   if (run.state !== 'done') return null;
   if (run.code === null) return <p className="app-run-note">Ended without an exit status</p>;

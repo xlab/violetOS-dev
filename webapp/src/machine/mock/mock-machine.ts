@@ -212,8 +212,9 @@ export function createMockMachine({startDelayMs = 900} = {}): Machine {
       return canvas.convertToBlob({type: 'image/png'});
     },
     openPane,
-    async run(command, onOutput) {
+    async run(command, onOutput, signal) {
       await wait(150);
+      signal?.throwIfAborted();
       const output = reply(command).replaceAll('\r\n', '\n');
       onOutput?.(output);
       return {code: output.endsWith('not found\n') ? 127 : 0, output};

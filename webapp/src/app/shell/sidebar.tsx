@@ -2,6 +2,7 @@ import {Ellipsis, Flag, Gamepad2, LayoutGrid, PanelLeft, Settings, ShoppingBag, 
 import {useEffect, useState, type FormEvent, type MouseEvent, type ReactNode} from 'react';
 import {useMachineState} from '../../machine/use-machine';
 import {ago, chats, useChats, type Chat} from '../chat/chats';
+import {stopRun} from '../chat/run';
 import {go, HOME, type Page, type Place} from '../state/place';
 import {useWindow} from '../state/window';
 import {Dialog} from '../ui/dialog';
@@ -80,6 +81,7 @@ function ChatRow({chat, when, selected, onOpen}: {chat: Chat; when: string; sele
     setMenu({x: event.clientX, y: event.clientY});
   };
   const remove = () => {
+    for (const run of chat.runs) stopRun(run.id);
     chats.remove(chat.id);
     if (selected) go(HOME);
   };

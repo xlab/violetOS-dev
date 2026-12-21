@@ -1,7 +1,7 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import type {Machine, MachineState} from '../../machine/types';
 import {ago, ChatStore} from './chats';
-import {runInChat, shellReady} from './run';
+import {runInChat, shellReady, stopRun} from './run';
 
 class Memory {
   data = new Map<string, string>();
@@ -132,6 +132,15 @@ describe('shellReady', () => {
     await expect(ready).rejects.toThrow('no shell');
     expect(machine.start).not.toHaveBeenCalled();
   });
+
+  it('gives up when it is aborted', async () => {
+    const {machine, listeners} = phone({phase: 'booting'});
+    const stop = new AbortController();
+    const ready = shellReady(machine, stop.signal);
+    stop.abort();
+    await expect(ready).rejects.toMatchObject({name: 'AbortError'});
+    expect(listeners.size).toBe(0);
+  });
 });
 
 describe('runInChat', () => {
@@ -171,6 +180,61 @@ describe('runInChat', () => {
     const {chatId, runId} = store.ask(null, 'cat log');
     await runInChat(machine, store, chatId, runId, 'cat log');
     expect(store.get(chatId)?.runs[0]).toMatchObject({state: 'failed', output: 'half', problem: 'The phone was turned off.'});
+  });
+});
+
+/** What run() does before there is a shell. */
+function waitingRun(machine: ReturnType<typeof phone>['machine']): AbortSignal[] {
+  const signals: AbortSignal[] = [];
+  machine.run = vi.fn((_command: string, _onOutput: unknown, signal: AbortSignal) => {
+    signals.push(signal);
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  }) as never;
+  return signals;
+}
+
+describe('stopRun', () => {
+  it('ends a command that prints and keeps what it printed', async () => {
+    const {machine} = phone({phase: 'running', shell: 'connected'});
+    machine.run = vi.fn((_command: string, onOutput: (text: string) => void, signal: AbortSignal) => {
+      onOutput('y\ny\n');
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    }) as never;
+    const {chatId, runId} = store.ask(null, 'yes');
+    const done = runInChat(machine, store, chatId, runId, 'yes');
+    await vi.waitFor(() => expect(machine.run).toHaveBeenCalled());
+    stopRun(runId);
+    await done;
+    expect(store.get(chatId)?.runs[0]).toMatchObject({state: 'stopped', output: 'y\ny', problem: ''});
+    stopRun(runId);
+  });
+
+  it('ends one that still waits for the phone', async () => {
+    const {machine, listeners} = phone({phase: 'booting'});
+    const signals = waitingRun(machine);
+    const {chatId, runId} = store.ask(null, 'ls');
+    const done = runInChat(machine, store, chatId, runId, 'ls');
+    expect(store.get(chatId)?.runs[0].state).toBe('waiting');
+    stopRun(runId);
+    await done;
+    expect(signals[0].aborted).toBe(true);
+    expect(listeners.size).toBe(0);
+    expect(store.get(chatId)?.runs[0]).toMatchObject({state: 'stopped', output: ''});
+  });
+});
+
+describe('a phone that does not come up', () => {
+  it('has the pane from the start, for the shell, and gives it back', async () => {
+    const {machine, set} = phone({});
+    const signals = waitingRun(machine);
+    const {chatId, runId} = store.ask(null, 'ls');
+    const done = runInChat(machine, store, chatId, runId, 'ls');
+    expect(signals).toHaveLength(1);
+    set({phase: 'starting'});
+    set({phase: 'failed', detail: 'No room for the disk.'});
+    await done;
+    expect(signals[0].aborted).toBe(true);
+    expect(store.get(chatId)?.runs[0]).toMatchObject({state: 'failed', problem: 'No room for the disk.'});
   });
 });
 

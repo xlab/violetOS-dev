@@ -94,7 +94,8 @@ export interface PhoneApp {
 /** An immutable snapshot; a change gives a new object (useSyncExternalStore). */
 export interface MachineState {
   phase: MachinePhase;
-  /** For people. While starting: the step. When failed: why. Else ''. */
+  /** For people. While starting: the step. When failed: why. While it runs: what is
+   *  unusual ('Turning off', a slow start). Else ''. */
   detail: string;
   /** 0..1 while starting, when it can be measured. */
   progress: number | null;
@@ -148,7 +149,8 @@ export type LogStream = 'serial' | 'runtime' | 'host';
 export interface PaneTransport {
   connect(
     callbacks: {
-      onData(bytes: Uint8Array): void;
+      /** A promise says when the bytes are drawn: the phone is held back until then. */
+      onData(bytes: Uint8Array): void | Promise<void>;
       /** The program ended or the phone went away. The pane may connect() again. */
       onExit?(info: {code: number | null; message: string}): void;
       onError?(message: string): void;
@@ -193,8 +195,13 @@ export interface Machine {
 
   /** A new pane. Works before the shell is up: it connects when it can. */
   openPane(): PaneTransport;
-  /** Runs one command line in a pane of its own and collects what it prints. */
-  run(command: string, onOutput?: (text: string) => void): Promise<{code: number | null; output: string}>;
+  /** Runs one command line in a pane of its own and collects what it prints.
+   *  Aborting ends its programs at once and rejects with the signal's reason. */
+  run(
+    command: string,
+    onOutput?: (text: string) => void,
+    signal?: AbortSignal,
+  ): Promise<{code: number | null; output: string}>;
 
   /** Replays what is kept, then follows. Returns the unsubscribe function. */
   follow(stream: LogStream, listener: (text: string) => void): () => void;

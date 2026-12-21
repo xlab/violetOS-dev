@@ -299,14 +299,15 @@ describe('sound player', async () => {
   it.each([1.002, 0.998])('never skips or runs dry when the phone\'s clock runs at %s', speed => {
     const {write, render} = setUp();
     write(TARGET, steady);
-    const out: number[] = [];
+    render(2);
+    let worst = 0;
     let owed = 0;
     for (let i = 0; i < 40_000; i++) {
-      out.push(...render());
       owed += QUANTUM * speed;
       write(Math.floor(owed), steady);
       owed %= 1;
+      for (const value of render()) worst = Math.max(worst, Math.abs(value - 0.5));
     }
-    expect(loudest(out.slice(200).map(value => value - 0.5))).toBeLessThan(0.001);
+    expect(worst).toBeLessThan(0.001);
   });
 });

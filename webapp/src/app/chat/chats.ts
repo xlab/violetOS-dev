@@ -8,8 +8,8 @@ export interface Run {
   output: string;
   /** Only the end of the output was kept. */
   cut: boolean;
-  /** waiting: for the phone's shell. failed: the phone could not, `problem` says why. */
-  state: 'waiting' | 'running' | 'done' | 'failed';
+  /** waiting: for the phone's shell. stopped: by its Stop key. failed: the phone could not, `problem` says why. */
+  state: 'waiting' | 'running' | 'done' | 'stopped' | 'failed';
   code: number | null;
   problem: string;
 }

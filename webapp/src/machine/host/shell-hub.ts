@@ -76,6 +76,8 @@ export function createShellHub({launch, onPhase, log, onHostRequest}: ShellHubOp
   const waiting = new Set<Pane>();
   let phase: ShellPhase = 'waiting';
   let phoneUp = false;
+  /** Launch once without a pane that asks: the first one then opens at once. */
+  let due = false;
   let ticked = 0;
   let launchAt = 0;
   let problem = '';
@@ -91,6 +93,7 @@ export function createShellHub({launch, onPhase, log, onHostRequest}: ShellHubOp
     if (old !== link) return;
     link = null;
     problem = '';
+    due = true;
     launchAt = ticked + REDIAL_MS;
     setPhase('lost');
   }
@@ -157,6 +160,7 @@ export function createShellHub({launch, onPhase, log, onHostRequest}: ShellHubOp
     },
     phoneReady() {
       phoneUp = true;
+      due = true;
       problem = '';
       launchAt = 0;
       if (phase === 'missing') setPhase('waiting');
@@ -165,7 +169,8 @@ export function createShellHub({launch, onPhase, log, onHostRequest}: ShellHubOp
       const slept = now - ticked > SLEPT_MS;
       ticked = now;
       if (link?.silent(now, slept)) link.end('The shell on the phone stopped answering.');
-      if (link || !phoneUp || !waiting.size || now < launchAt) return;
+      if (link || !phoneUp || !(due || waiting.size) || now < launchAt) return;
+      due = false;
       launchAt = now + LAUNCH_EVERY_MS;
       if (problem) for (const pane of waiting) pane.tell(problem);
       void start();
