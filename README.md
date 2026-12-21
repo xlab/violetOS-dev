@@ -35,6 +35,7 @@ Use a current Chrome or Edge. The first load reads 64 MB; the phone reaches Home
 | `webapp/src/machine` | The machine as the page sees it (`types.ts`), its controller, sound output, and a mock |
 | `webapp/src/machine/host` | The host's half of the phone's protocols: touch, commands, power, clock, network, shell |
 | `webapp/src/vm`, `webapp/public/vm` | Starting TinyARM: the machine's config, the disk in OPFS, the VM worker |
+| `webapp/public/licenses.txt` | The licences of the other projects in the site and in the phone's image, served with the site |
 | `phone/vsh` | The shell that runs on the phone, `/apps/vsh`, in Rust |
 | `scripts/pack.mjs` | Puts the shell into the image and writes `packs/violetos` |
 | `scripts/native.py` | The same phone in the native TinyARM, for work without a browser |
@@ -78,8 +79,7 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-`webapp/public/_headers` does that on hosts that read the file. The image is private to VioletOS until its owners
-publish it; nothing here uploads it.
+`webapp/public/_headers` does that on hosts that read the file.
 
 ## Limits
 
@@ -88,3 +88,5 @@ publish it; nothing here uploads it.
 - There is no language model behind the chat. What you type runs in the phone's shell, or goes into a prompt for a coding
   agent of yours.
 - The phone's disk lives in the browser (OPFS). Clearing site data erases it.
+- Not here from the Mac app: building and installing apps, attachments and voice, syncing with a real phone, downloadable
+  games, the leaderboard.
