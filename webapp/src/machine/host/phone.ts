@@ -328,8 +328,13 @@ export class Phone implements HostService {
     if (this.#clockShift) this.#setClock();
   }
 
+  /** The time as the phone should have it, in ms since 1970. */
+  now(): number {
+    return Date.now() + this.#clockShift;
+  }
+
   #setClock(): void {
-    this.#clock = setClock(this.#ram, Date.now() + this.#clockShift);
+    this.#clock = setClock(this.#ram, this.now());
   }
 
   #whyNoHome(): string {

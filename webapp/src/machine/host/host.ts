@@ -119,6 +119,7 @@ export class Host {
             endpoints: new Map([[SHELL_ENDPOINT, this.#shell.endpoint]]),
             tunnelUrl: this.#tunnelUrl,
             log: line => this.#log(line),
+            now: () => phone.now(),
           }),
         ],
         ['sound', createAudioFeed(ram, this.#sound)],

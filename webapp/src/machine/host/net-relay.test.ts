@@ -335,6 +335,14 @@ describe('time', () => {
     return time(40);
   };
 
+  it('gives the time it is told to', () => {
+    start({now: () => 1_000_000_000_500});
+    const socket = phone.open(4, UDP);
+    socket.sendDatagram('pool.ntp.org', 0, 123, request());
+    relay.pass(0);
+    expect(check(socket.receiveDatagram()!.data)).toBeCloseTo(1_000_000_000_500, 0);
+  });
+
   it('answers three servers from three addresses, by name and then by address', () => {
     const socket = phone.open(4, UDP);
     // The phone queues its first requests before the relay takes the command.

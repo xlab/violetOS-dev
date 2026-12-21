@@ -3,6 +3,8 @@ import {NET} from './layout';
 import type {Conn, ConnSink, Endpoint, HostService} from './service';
 
 export interface NetRelayOptions {
+  /** The time to answer when the phone asks for it, in ms since 1970. */
+  now?(): number;
   /** By 'name:port'. */
   endpoints: ReadonlyMap<string, Endpoint>;
   /** WebSocket URL of a TCP tunnel for every other destination, or null for none. */
@@ -55,7 +57,7 @@ const PHONE_ADDRESS = 0x0a00_020f;
 const FIRST_UDP_PORT = 49152;
 
 /** The host's end of the phone's sockets (docs/specs/host-services.md 1). */
-export function createNetRelay(ram: GuestRam, {endpoints, tunnelUrl, log}: NetRelayOptions): HostService {
+export function createNetRelay(ram: GuestRam, {endpoints, tunnelUrl, log, now = Date.now}: NetRelayOptions): HostService {
   const slots = Array.from({length: SLOTS}, (_, index) => new Slot(ram, index));
   const uses = new Map<Slot, Stream | Datagrams>();
   const refused = new Set<string>();
@@ -94,7 +96,7 @@ export function createNetRelay(ram: GuestRam, {endpoints, tunnelUrl, log}: NetRe
         slot.set(LOCAL_PORT, slot.get(PORT) || FIRST_UDP_PORT + slot.index);
         slot.set(LOCAL_ADDRESS, PHONE_ADDRESS);
         slot.set(STATE, OPEN);
-        uses.set(slot, new Datagrams(slot));
+        uses.set(slot, new Datagrams(slot, now));
         break;
       case LISTEN:
         slot.fail(EOPNOTSUPP);
@@ -336,9 +338,11 @@ const DATAGRAM_HEADER = 9;
  *  servers answer; the rest is lost, as on any network. */
 class Datagrams {
   readonly #slot: Slot;
+  readonly #now: () => number;
 
-  constructor(slot: Slot) {
+  constructor(slot: Slot, now: () => number) {
     this.#slot = slot;
+    this.#now = now;
   }
 
   drop(): void {}
@@ -368,7 +372,7 @@ class Datagrams {
     const name = new TextDecoder().decode(frame.subarray(DATAGRAM_HEADER, payload));
     const server = name ? TIME_SERVERS.indexOf(name) : view.getUint32(2, true) - TIME_ADDRESS;
     if (server < 0 || server >= TIME_SERVERS.length) return;
-    const answer = answerTime(frame.subarray(payload), Date.now());
+    const answer = answerTime(frame.subarray(payload), this.#now());
     if (answer) this.#receive(TIME_ADDRESS + server, NTP_PORT, answer);
   }
 
@@ -399,7 +403,7 @@ const NTP_UNIX = 2_208_988_800;
 const TIME_SERVERS = ['time.cloudflare.com', 'time.google.com', 'pool.ntp.org'];
 const TIME_ADDRESS = 0xc000_0201;
 
-/** An SNTP server's answer (RFC 4330) with this computer's time. */
+/** An SNTP server's answer (RFC 4330). */
 function answerTime(request: Uint8Array, unixMs: number): Uint8Array | null {
   if (request.length < NTP_PACKET || (request[0] & 7) !== NTP_CLIENT) return null;
   const answer = new Uint8Array(NTP_PACKET);
