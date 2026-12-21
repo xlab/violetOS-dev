@@ -1,10 +1,10 @@
 # A shell on the phone for a browser terminal, without rebuilding qemu64.bin
 
 Paths without a prefix are in VioletOS at commit 0b23070 (branch `codex/dead-west-121`), the tree that matches the prebuilt image.
-"INFERRED" = not confirmed by reading the code that decides it, or not run. **Nothing here was run in a guest**: there is no
-QEMU on this Mac's PATH and the build target is not installed (section 7). Everything else was read in source or measured in
-the image file. All integers in shared memory and in the protocol are little-endian. PA = guest physical address;
-RAM offset = PA - 0x40000000. NET2 and VSHM details that are not about the shell are in `host-services.md` and `phone-controller.md`.
+"INFERRED" = not confirmed by reading the code that decides it, or not run. **Sections 8.2 to 8.4 run on the phone**: `make test-shell`
+tries them there. The rest was read in source or measured in the image file, not run. All integers in shared memory and in the
+protocol are little-endian. PA = guest physical address; RAM offset = PA - 0x40000000. NET2 and VSHM details that are not about the
+shell are in `host-services.md` and `phone-controller.md`.
 
 ## 0. The design in one page
 
@@ -257,7 +257,9 @@ Use stderr of `vsh` for diagnostics only; panics land there.
 | `/proc/self/{fd,task,status,cgroup,exe}`, `/proc/OWNPID/`, `/proc/sys/vm/overcommit_memory` | read. No list of other processes |
 
 Files are at most 16 MiB. There are no links. Modes are stored for show; chmod/chown succeed and do nothing. Put history in
-`/data/vsh/history`; create `/data/vsh` first.
+`/data/vsh/history`; create `/data/vsh` first. With a passcode, `/data` is an empty folder until the first unlock: reads answer ENOENT, writes
+succeed, and the unlock puts the files of the disk in place of what was written (seen on the phone). Home, and so the shell, starts only after
+that unlock, unless the host sends HOME before it.
 
 ### 3.6 `/dev/violet/sys`
 
@@ -415,7 +417,7 @@ A length over 4096 is a protocol error: close the connection. Unknown types are 
 | Type | Name | From | Payload |
 |---|---|---|---|
 | 0x01 | HELLO | phone, first frame; host answers with the same | u32 magic 0x31485356 (bytes `VSH1`), u16 version 1, u16 0, u32 pid (host: 0), then UTF-8 text (phone: `uname`-like banner; host: empty) |
-| 0x02 | OPEN | host | u16 cols, u16 rows, u16 n, n bytes TERM (UTF-8) |
+| 0x02 | OPEN | host | u16 cols, u16 rows, u16 n, n bytes TERM (UTF-8), and optionally u16 n, n bytes of a command line (UTF-8). With one, the pane runs it without a prompt or input and ends with its status; without one, or with an empty one, the pane is a session |
 | 0x03 | OPENED | phone | u32 0, or a Linux errno |
 | 0x04 | DATA | both | terminal bytes: host to phone what the user typed (xterm key bytes, CR for Enter, 0x7f for Backspace), phone to host what the terminal shows (CR LF) |
 | 0x05 | RESIZE | host | u16 cols, u16 rows |
@@ -438,11 +440,13 @@ Per pane: `cols, rows, term, cwd, env, history, state`.
 | State | Input bytes |
 |---|---|
 | Prompt | line editor: printable UTF-8 inserts; CR runs; 0x7f and 0x08 erase; ^A ^E ^B ^F ^K ^U ^W ^Y; ^L clears; ^C new prompt; ^D on an empty line closes the pane; Tab completes; `ESC [ A/B/C/D/H/F`, `ESC O A..`, `ESC [ 3 ~`, `ESC [ 1 ; 5 C/D` move; `ESC [ 200 ~ .. 201 ~` bracketed paste |
-| External command in front | "cooked": echo each character; collect a line; CR sends the line + LF to the child's stdin and echoes CR LF; 0x7f erases (`\b \b`, twice for a wide character); ^U clears the line; ^D sends the pending line, or closes stdin if there is none; ^C echoes `^C`, drops the line and signals; ^\ sends SIGQUIT |
+| External command in front | "cooked": echo each character; collect a line; CR sends the line + LF to the child's stdin and echoes CR LF; 0x7f erases (`\b \b`, twice for a wide character); ^U clears the line; ^L clears the screen and shows the line again; ^D sends the pending line, or closes stdin if there is none; ^C echoes `^C`, drops the line and signals; ^\ sends SIGQUIT |
 | Built-in in front | ^C sets the pane's cancel flag, which every built-in tests at least once per 64 KiB or per entry; a pager built-in (`less`) reads raw keys |
 
-- **^C on a child**: `kill(pid, SIGINT)` for every process of the foreground pipeline; if one still runs at a second ^C within 1 s, SIGKILL. There is no
-  group to signal, so a grandchild is not reached until its parent dies.
+- **^C on a child**: `kill(pid, SIGINT)` for every process of the foreground pipeline. If they wrote nothing for 500 ms after a ^C, the next ^C sends
+  SIGKILL; two quick ones are both SIGINT, and output in between starts the count again. There is no group to signal, so a grandchild is not
+  reached until its parent dies.
+- **A child that a signal ended** had no chance to undo its terminal modes: `vsh` writes the resets (the other screen, margins, mouse, cursor, colours).
 - Output of children: LF not preceded by CR becomes CR LF. Built-ins write CR LF themselves.
 - Prompt: bracketed paste on (`ESC [ ? 2004 h`) before reading a line, off before running a command.
 - **Window size**: kept in the pane; children get `COLUMNS` and `LINES` at start; a running child cannot learn of a change. The editor and the pager redraw.
@@ -454,7 +458,7 @@ Per pane: `cols, rows, term, cwd, env, history, state`.
   `/bin/busybox` is present, `busybox NAME args`; else "not found".
 - A script in `/data/vsh`: the kernel answers EACCES. For a `#!` file or `sh FILE`, `vsh` interprets it itself.
 
-**Built-ins** (threads in the process, no app slot): `cd pwd echo printf env export unset alias history help exit clear true false test sleep time date uname
+**Built-ins** (threads in the process, no app slot): `cd pwd echo printf env export unset alias history help exit clear reset true false test sleep time date uname
 uptime id hostname ls cat head tail wc grep find sort uniq cut tr tee xxd stat du df touch mkdir rmdir rm cp mv less which sha256sum kill jobs wait`, plus
 `sys LINE` (one /dev/violet/sys line and its answer), `ps` (= `sys running` and the pane's own children), `free` (= `sys memory`), `log`, `notify`, `wifi`, `open NAME`
 and `home` (HOSTREQ). Grammar: words, single and double quotes, `\`, `$VAR`, `${VAR}`, `$?`, `~`, globs, `|`, `<`, `>`, `>>`, `2>&1`, `;`, `&&`, `||`, `&`, `#`. A pipeline of built-ins
