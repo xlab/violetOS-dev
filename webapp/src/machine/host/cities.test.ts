@@ -1,6 +1,6 @@
 // @vitest-environment node
 import {expect, test} from 'vitest';
-import {cityFor} from './cities';
+import {aheadOfCity, cityFor} from './cities';
 
 const JANUARY = Date.UTC(2027, 0, 15);
 const JULY = Date.UTC(2027, 6, 15);
@@ -18,6 +18,11 @@ test.each([
 
 test('prefers the present offset over the one in half a year', () => {
   expect(cityFor('America/Phoenix', JULY)).toBe(0); // -7 is San Francisco's summer time
+});
+
+test('knows how wrong the closest clock is', () => {
+  expect(aheadOfCity('Asia/Dubai', cityFor('Asia/Dubai', JANUARY), JANUARY)).toBe(-90 * 60_000); // Mumbai
+  expect(aheadOfCity('Asia/Seoul', 16, JANUARY)).toBe(0);
 });
 
 test('UTC is a zone too', () => expect(cityFor('UTC', JANUARY)).toBe(13));

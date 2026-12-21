@@ -1,5 +1,5 @@
 // @vitest-environment node
-import {beforeEach, describe, expect, test} from 'vitest';
+import {beforeEach, describe, expect, test, vi} from 'vitest';
 import type {LogStream, MachineState} from '../types';
 import {bootWords} from './boot-words';
 import {GuestRam} from './guest-ram';
@@ -16,8 +16,11 @@ let now: number;
 let state: Partial<MachineState>;
 let logs: Record<LogStream, string>;
 let events: string[];
+let zone: string;
 
 beforeEach(() => {
+  zone = 'Europe/Berlin';
+  vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions').mockImplementation(() => ({timeZone: zone}) as Intl.ResolvedDateTimeFormatOptions);
   const all = new Uint8Array(memory);
   all.fill(0, 0x0900_0000, 0x0931_0000);
   all.fill(0, 0x398b_5000, 0x398b_6000);
@@ -118,7 +121,22 @@ describe('the way up', () => {
   test('sets the time zone only when nobody chose one', async () => {
     await boot();
     await run(200);
-    expect(guest.settings.get('time.city')).toMatch(/^\d+$/);
+    expect(guest.settings.get('time.city')).toBe('15');
+  });
+
+  test('shows the right time where none of its cities is', async () => {
+    zone = 'Asia/Dubai';
+    guest.settings.set('time.city', '18');
+    await boot();
+    await run(200);
+    // Mumbai is an hour and a half ahead.
+    const late = Date.now() - Number(guest.wallClock! / 1_000_000n);
+    expect(late).toBeGreaterThanOrEqual(90 * 60_000);
+    expect(late).toBeLessThan(91 * 60_000);
+    guest.wallClock = null;
+    phone.resumed();
+    await run(50);
+    expect(Date.now() - Number(guest.wallClock! / 1_000_000n)).toBeGreaterThanOrEqual(90 * 60_000);
   });
 
   test('leaves a chosen time zone alone', async () => {
@@ -127,6 +145,7 @@ describe('the way up', () => {
     await run(200);
     expect(guest.settings.get('time.city')).toBe('7');
     expect(guest.commands.some(({op}) => op === 18)).toBe(false);
+    expect(Math.abs(Date.now() - Number(guest.wallClock! / 1_000_000n))).toBeLessThan(60_000);
   });
 
   test('says what is known when Home does not come, and still notices it later', async () => {
@@ -335,6 +354,24 @@ describe('the shell', () => {
   });
 });
 
+describe('Home', () => {
+  test('when it is in front already, a touch closes the Search that may cover it', async () => {
+    await boot();
+    expect(await outcome(phone.launch('chess'))).toBe('done');
+    expect(await outcome(phone.goHome())).toBe('done');
+    expect(guest.touches).toHaveLength(0);
+    // Twice at once: one swipe, and both answer.
+    expect(await outcome(Promise.all([phone.goHome(), phone.goHome()]))).toBe('done');
+    const ys = guest.touches.map(([finger]) => finger.y);
+    expect(ys).toEqual([1590, 1564, 1591, 1591]);
+    guest.asleep = true;
+    await run(100);
+    guest.touches.length = 0;
+    expect(await outcome(phone.goHome())).toBe('done');
+    expect(guest.touches).toHaveLength(0);
+  });
+});
+
 describe('side keys and power', () => {
   test('a click on a volume key is one step however short it is', async () => {
     await boot();
@@ -351,11 +388,56 @@ describe('side keys and power', () => {
     expect(guest.get32(0x4920_4000)).toBe(0);
   });
 
-  test('the power key has its real length', () => {
+  const powerWords = () => [guest.get32(0x4900_2044), guest.get32(0x4900_2048), guest.get32(0x4900_2034)];
+
+  test('a short press of the power key turns the screen off and on at once', async () => {
+    await boot();
+    for (const screen of ['asleep', 'awake', 'asleep']) {
+      phone.sideKey('power', true);
+      await run(120);
+      phone.sideKey('power', false);
+      await run(100);
+      expect(state.screen).toBe(screen);
+    }
+    expect(powerWords()).toEqual([0, 0, 0]);
+  });
+
+  test('a click on it may be shorter than a pass', async () => {
+    await boot();
     phone.sideKey('power', true);
-    expect([guest.get32(0x4900_2044), guest.get32(0x4900_2048), guest.get32(0x4900_2034)]).toEqual([1, 1, 1]);
     phone.sideKey('power', false);
-    expect([guest.get32(0x4900_2044), guest.get32(0x4900_2048)]).toEqual([0, 1]);
+    await run(100);
+    expect(state.screen).toBe('asleep');
+  });
+
+  test('a long press is the key itself, until it is let go', async () => {
+    await boot();
+    phone.sideKey('power', true);
+    await run(390);
+    expect(powerWords()).toEqual([0, 0, 0]);
+    await run(50);
+    expect(powerWords()).toEqual([1, 1, 0]);
+    phone.sideKey('power', false);
+    await run(100);
+    expect(powerWords()).toEqual([0, 1, 0]);
+    expect(state.screen).toBe('awake');
+  });
+
+  test('a long press raises the wake line only for a phone that sleeps', async () => {
+    await boot();
+    guest.asleep = true;
+    await run(100);
+    phone.sideKey('power', true);
+    await run(450);
+    expect(powerWords()).toEqual([1, 1, 1]);
+    phone.sideKey('power', false);
+  });
+
+  test('is the key itself while the phone takes no commands', () => {
+    phone.sideKey('power', true);
+    expect(powerWords()).toEqual([1, 1, 0]);
+    phone.sideKey('power', false);
+    expect(powerWords()).toEqual([0, 1, 0]);
   });
 
   test('tells once that the phone wants to be off or to restart', async () => {

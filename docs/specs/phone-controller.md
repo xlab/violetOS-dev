@@ -281,7 +281,7 @@ The list of apps is always large. A timed-out command may still run later: never
 | 3 | TEXT | payload UTF-8 | whole characters; `\n` `\r` Enter, `\b` 0x7F Backspace, `\t` Tab, others as text. -13 locked or covered, -19 no app |
 | 4 | KEY | arg0 code, arg1 0 up / 1 down / 2 tap | see section 7 |
 | 5 | LAUNCH | payload `chess` or `/apps/chess`; flag bit 0 = do not wake the screen | brings a running one to the front. -2 cannot launch, -5 failed, -22 bad name |
-| 6 | HOME | flag bit 0 as above | wakes the screen first |
+| 6 | HOME | flag bit 0 as above | wakes the screen first. Nothing happens when Home is in front already, also when its Search covers it: only a touch closes that (`webapp/src/machine/host/home-swipe.ts`) |
 | 7 | LIST_APPS | | section 9.4 |
 | 8 | UNINSTALL | payload name | |
 | 9-12 | INSTALL begin, chunk, commit, abort | section 4.5 | |
@@ -334,7 +334,9 @@ an old cmd_head runs the last 128 commands again (`shm.rs:302-304`, `prev == 0`)
 
 (`targets/qemu/power.rs:6-30, 38-92, 149-181`.)
 
-**Power key.** Down: `u32[17]=1`, `u32[18]+=1`, atomic OR `u32[13] |= 1`. Up: `u32[17]=0` (`viewer.c:149-153`). What it means (`runtime/open/lock.rs:17-110`,
+**Power key.** Down: `u32[17]=1`, `u32[18]+=1`, and only while the screen is off atomic OR `u32[13] |= 1`. Up: `u32[17]=0`. (`viewer.c:149-153`
+always sets the wake line. While awake, Power takes that line as the wish to sleep, `services/power/policy.rs:1013-1015`: seen in a run, a long press then opened
+the agent on a screen that went off.) What it means (`runtime/open/lock.rs:17-110`,
 polled every 40 ms): with the screen off, a press wakes it at once. With it on: a short press turns it off **320 ms after release**; two presses within
 320 ms open Home's power sheet, whose red key must be held 3 s to power off (`apps/open/home/src/sheet.rs:1-12`); holding **420 ms** starts the agent's voice call; a press while the agent is on closes the agent.
 `POWER` 2 toggles the screen at once with none of these rules. The Mac sends `POWER` 2 for a press under 400 ms and the words for a longer one
@@ -401,7 +403,8 @@ rows y 1204, 1308, 1412 from x 36, 72, 144, 72 px apart; space (325, 1516).
 - **Time zone:** one of 20 cities, setting `time.city` 0..19, default 0; `time.24h` 1 or 0. `SET_SETTING "time.city 13"`; stored in `/data`.
   0 San Francisco, 1 Oakland, 2 Los Angeles, 3 Seattle, 4 New York, 5 Chicago, 6 Austin, 7 Miami, 8 Denver, 9 Boston, 10 Honolulu, 11 Anchorage, 12 Mexico City,
   13 London, 14 Paris, 15 Berlin, 16 Tokyo, 17 Sydney, 18 Mumbai, 19 Cairo (`runtime/open/tz.rs:7-28`, POSIX rules with summer time). Other zones: choose the city with
-  the same current offset. Set it only if the user did not choose one (`SHELL_SYS "get time.city"` answers an empty line).
+  the same current offset. Where there is none (UTC+3, +4, +8, -3 ...) the page takes the closest city and shifts the time it gives in RSM1 by the
+  difference: the phone then shows the right local time, and its UTC is wrong by as much (`webapp/src/machine/host/phone.ts`). Set it only if the user did not choose one (`SHELL_SYS "get time.city"` answers an empty line).
 
 ## 9. Logs, screenshot, apps
 

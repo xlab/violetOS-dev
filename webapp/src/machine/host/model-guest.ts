@@ -356,6 +356,7 @@ export class ModelGuest {
         ];
       case 15:
         if (arg0 >= 3) this.set32(0x4900_2004, arg0 - 1);
+        else this.asleep = arg0 === 2 ? !this.asleep : arg0 === 1;
         return ok;
       case 18: {
         const [key, value] = text.split(' ');

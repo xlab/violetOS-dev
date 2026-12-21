@@ -32,6 +32,11 @@ export function cityFor(zone: string, now: number): number {
   return distance.indexOf(Math.min(...distance));
 }
 
+/** How far `zone`'s clock is ahead of the city's: 0 for most people. */
+export function aheadOfCity(zone: string, city: number, at: number): number {
+  return (offsetMinutes(zone, at) - offsetMinutes(CITIES[city], at)) * 60_000;
+}
+
 function offsetMinutes(zone: string, at: number): number {
   const parts = new Intl.DateTimeFormat('en-US', {timeZone: zone, timeZoneName: 'longOffset'}).formatToParts(at);
   const name = parts.find(part => part.type === 'timeZoneName')?.value ?? '';

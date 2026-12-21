@@ -1,14 +1,14 @@
 import type {LogStream, MachineState, PhoneApp, SideKey, TouchState, UartPort} from '../types';
-import {cityFor} from './cities';
+import {aheadOfCity, cityFor} from './cities';
 import {clockTaken, setClock} from './clock';
 import {CommandRing, NO_WAKE, OP, textParts, type Answer, type Command} from './command-ring';
 import {Doorbell} from './doorbell';
 import type {GuestRam} from './guest-ram';
-import {HomeSwipe} from './home-swipe';
+import {CLOSE_SEARCH, HomeSwipe, TO_HOME} from './home-swipe';
 import {BOOT_REPORT, DIRT, FRAME_RECORD, POWER} from './layout';
 import {RuntimeLog} from './runtime-log';
 import type {HostService} from './service';
-import {powerKey, VolumeKey, volumeLevel} from './side-keys';
+import {PowerKey, VolumeKey, volumeLevel} from './side-keys';
 import {readTelemetry, type Telemetry} from './telemetry';
 import {TouchRing} from './touch-ring';
 
@@ -18,6 +18,9 @@ const SLOW_BOOT_MS = 180_000;
 const SHELL = 'vsh';
 const POWER_OFF = 2;
 const REBOOT = 3;
+/** What the POWER command takes. */
+const TOGGLE_SCREEN = 2;
+const RESTART = 4;
 
 /** The supervisor's names for its processes, by number (system/supervisor/supervisor.c). */
 const COMPONENTS: Record<number, string> = {
@@ -60,7 +63,7 @@ export class Phone implements HostService {
   readonly #commands: CommandRing;
   readonly #log: RuntimeLog;
   readonly #swipe: HomeSwipe;
-  readonly #volumeKeys: Record<Exclude<SideKey, 'power'>, VolumeKey>;
+  readonly #sideKeys: Record<SideKey, PowerKey | VolumeKey>;
 
   #sent: Partial<MachineState> = {};
   #telemetry: Telemetry | null = null;
@@ -71,6 +74,8 @@ export class Phone implements HostService {
   #home: {since: number; told: boolean} | null = null;
   #apps = {asked: '', at: -Infinity};
   #clock: number | null = null;
+  /** Added to the phone's time where none of its cities has the clock of this place. */
+  #clockShift = 0;
   #zoneAsked = false;
   #shell: Waiter | null = null;
 
@@ -82,7 +87,15 @@ export class Phone implements HostService {
     this.#commands = new CommandRing(ram, this.#bell, session);
     this.#log = new RuntimeLog(ram);
     this.#swipe = new HomeSwipe((slot, x, y, state) => this.#touch.contact(slot, x, y, state));
-    this.#volumeKeys = {'volume-up': new VolumeKey(ram, 'volume-up'), 'volume-down': new VolumeKey(ram, 'volume-down')};
+    this.#sideKeys = {
+      power: new PowerKey(
+        ram,
+        () => this.#telemetry && (this.#telemetry.asleep ? 'asleep' : 'awake'),
+        () => void this.#toggleScreen(),
+      ),
+      'volume-up': new VolumeKey(ram, 'volume-up'),
+      'volume-down': new VolumeKey(ram, 'volume-down'),
+    };
   }
 
   /** The phone may answer within milliseconds. */
@@ -91,7 +104,7 @@ export class Phone implements HostService {
       this.#commands.waiting ||
       this.#touch.fingers > 0 ||
       this.#swipe.active ||
-      Object.values(this.#volumeKeys).some(key => key.waiting)
+      Object.values(this.#sideKeys).some(key => key.waiting)
     );
   }
 
@@ -99,7 +112,7 @@ export class Phone implements HostService {
     this.#startedAt ??= now;
     this.#bell.flush();
     this.#swipe.pass(now);
-    for (const key of Object.values(this.#volumeKeys)) key.pass(now);
+    for (const key of Object.values(this.#sideKeys)) key.pass(now);
     this.#watchPower();
     if (this.#shell && !this.#touch.fingers && !this.#commands.waiting) this.#sendShellLaunch(this.#shell);
     const moved = this.#commands.pass(now);
@@ -128,8 +141,7 @@ export class Phone implements HostService {
   }
 
   sideKey(key: SideKey, down: boolean): void {
-    if (key === 'power') powerKey(this.#ram, down);
-    else this.#volumeKeys[key].set(down);
+    this.#sideKeys[key].set(down);
   }
 
   battery(percent: number): void {
@@ -138,14 +150,18 @@ export class Phone implements HostService {
 
   /** The page was in the background: the computer may have slept, and the phone's clock with it. */
   resumed(): void {
-    if (this.#home) this.#clock = setClock(this.#ram, Date.now());
+    if (this.#home) this.#setClock();
   }
 
   async goHome(): Promise<void> {
+    const free = () => this.#touch.ready && !this.#touch.fingers && !this.#swipe.active;
     if (this.#telemetry) {
+      const {frontApp, asleep, locked} = this.#telemetry;
       this.#accept(await this.#command({op: OP.home}));
-    } else if (this.#touch.ready && !this.#touch.fingers && !this.#swipe.active) {
-      await this.#swipe.start();
+      // To the phone this is Home already, also when its Search covers it.
+      if (free() && frontApp === 'home' && !asleep && !locked) await this.#swipe.start(CLOSE_SEARCH);
+    } else if (free()) {
+      await this.#swipe.start(TO_HOME);
     } else {
       throw new Error('The phone is still starting.');
     }
@@ -171,7 +187,15 @@ export class Phone implements HostService {
 
   /** Resolves when the phone has saved its files and wants the machine to restart. */
   async reboot(): Promise<void> {
-    this.#accept(await this.#command({op: OP.power, arg0: 4}));
+    this.#accept(await this.#command({op: OP.power, arg0: RESTART}));
+  }
+
+  async #toggleScreen(): Promise<void> {
+    try {
+      this.#accept(await this.#command({op: OP.power, arg0: TOGGLE_SCREEN}));
+    } catch (error) {
+      this.#events.log('host', `power key: ${(error as Error).message}\n`);
+    }
   }
 
   /**
@@ -262,7 +286,7 @@ export class Phone implements HostService {
   #withHome(now: number, telemetry: Telemetry): void {
     if (!this.#home) {
       this.#home = {since: now, told: false};
-      this.#clock = setClock(this.#ram, Date.now());
+      this.#setClock();
     }
     // Behind a lock screen Home has nothing to show yet.
     if (!this.#home.told && (telemetry.presents > 0 || telemetry.locked) && now - this.#home.since >= 1000) {
@@ -295,9 +319,17 @@ export class Phone implements HostService {
 
   async #setTimeZone(): Promise<void> {
     const {text: chosen} = await this.#command({op: OP.query, text: 'get time.city'});
-    if (chosen.trim()) return;
     const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    this.#accept(await this.#command({op: OP.setSetting, text: `time.city ${cityFor(zone, Date.now())}`}));
+    const city = cityFor(zone, Date.now());
+    if (!chosen.trim()) this.#accept(await this.#command({op: OP.setSetting, text: `time.city ${city}`}));
+    else if (Number(chosen) !== city) return; // chosen by hand: that city's own time
+    // Its 20 cities leave out half of the world. A clock that is wrong in UTC shows the right time.
+    this.#clockShift = aheadOfCity(zone, city, Date.now());
+    if (this.#clockShift) this.#setClock();
+  }
+
+  #setClock(): void {
+    this.#clock = setClock(this.#ram, Date.now() + this.#clockShift);
   }
 
   #whyNoHome(): string {
