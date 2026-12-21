@@ -1,6 +1,6 @@
 # VioletOS on the web
 #
-#   make init     clone the vendored checkouts and install packages (once)
+#   make init     clone the vendored checkouts, build WraithTerm, install packages (once)
 #   make source   copy the phone's image out of the installed Violet Agent.app
 #   make all      build TinyARM, the phone's shell and the pack
 #   make dev      http://127.0.0.1:7780
@@ -10,7 +10,6 @@ SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := help
 
 TINYARM_DIR    ?= $(CURDIR)/vendor/tinyarm
-WRAITHTERM_DIR ?= $(CURDIR)/vendor/wraithterm
 TINYARM_REF    ?= f/virt
 WRAITHTERM_REF ?= 0fd4617
 VIOLETOS_TREE  ?= $(CURDIR)/VioletOS
@@ -27,11 +26,11 @@ export TINYARM_DIR VIOLETOS_TREE DEV_PORT ZIG
 help: ## Show this list
 	@awk -F':.*## ' '/^[a-z-]+:.*## /{printf "  make %-11s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-init: ## Clone TinyARM, WraithTerm and VioletOS where they are missing, install packages
+init: ## Clone TinyARM, WraithTerm and VioletOS where they are missing, build WraithTerm, install packages
 	@[ -d "$(TINYARM_DIR)" ] || git clone -b $(TINYARM_REF) git@trylle.com:xlab/tinyarm.git "$(TINYARM_DIR)"
-	@[ -d "$(WRAITHTERM_DIR)" ] || { git clone git@trylle.com:trylle/wraithterm-vibeduo.git "$(WRAITHTERM_DIR)" && git -C "$(WRAITHTERM_DIR)" checkout -q $(WRAITHTERM_REF); }
+	@[ -d vendor/wraithterm ] || { git clone git@trylle.com:trylle/wraithterm-vibeduo.git vendor/wraithterm && git -C vendor/wraithterm checkout -q $(WRAITHTERM_REF); }
 	@[ -d VioletOS ] || git clone https://github.com/Immortal-Protocols/VioletOS.git VioletOS
-	@[ -f "$(WRAITHTERM_DIR)/packages/wraith/dist/index.js" ] || echo "WraithTerm is not built: see $(WRAITHTERM_DIR)/README.md"
+	@[ -f vendor/wraithterm/packages/wraith/dist/index.js ] || (cd vendor/wraithterm && npm ci --no-audit --no-fund && npm run build:sdk)  # install copies what is built
 	$(MAKE) install
 
 source: ## Copy the phone's image out of Violet Agent.app (EMULATOR_DIR)
@@ -80,6 +79,8 @@ test-pack:
 test-shell: $(TINYARM_DIR)/zig-out/bin/tinyarm
 	scripts/test-shell.py --state "$(STATE)"
 
+# Always run: make does not know TinyARM's sources, and zig builds only what changed.
+.PHONY: $(TINYARM_DIR)/zig-out/bin/tinyarm
 $(TINYARM_DIR)/zig-out/bin/tinyarm:
 	cd "$(TINYARM_DIR)" && "$(ZIG)" build -Doptimize=ReleaseFast
 

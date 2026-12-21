@@ -14,7 +14,7 @@ Needs Zig 0.17, Node 26 with pnpm, Rust with the musl target, Python 3, and Viol
 
 ```sh
 rustup target add aarch64-unknown-linux-musl --toolchain stable
-make init      # clones vendor/tinyarm, vendor/wraithterm and VioletOS where missing; installs packages
+make init      # clones TinyARM, WraithTerm and VioletOS where missing, builds WraithTerm, installs packages
 make source    # copies the phone's image out of /Applications/Violet Agent.app
 make all       # TinyARM for the browser, the phone's shell, and the pack that holds both
 make dev       # http://127.0.0.1:7780

@@ -393,7 +393,8 @@ def arguments(description=__doc__):
     parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--state", default=str(ROOT / "packs/native"))
     parser.add_argument("--bundle", default=str(packed if (packed / "manifest.json").exists() else ROOT / "packs/source/app-bundle"))
-    parser.add_argument("--tinyarm", default=str(ROOT / "vendor/tinyarm/zig-out/bin/tinyarm"))
+    checkout = Path(os.environ.get("TINYARM_DIR") or ROOT / "vendor/tinyarm")
+    parser.add_argument("--tinyarm", default=str(checkout / "zig-out/bin/tinyarm"))
     parser.add_argument("--tinyarm-arg", action="append", default=[])
     parser.add_argument("--quiet", action="store_true", help="do not print the phone's serial output and log")
     return parser
