@@ -1,6 +1,7 @@
 import {Contrast, Moon, Sun, type LucideIcon} from 'lucide-react';
 import {useEffect, useState, type ReactNode} from 'react';
 import {useMachine, useMachineState} from '../../machine/use-machine';
+import {manifestUrl} from '../../vm/packs';
 import {REPOSITORY} from '../agent/prompts';
 import {appearance, autostart, ringPlace, usePref, type Appearance, type Pref, type RingPlace} from '../state/prefs';
 import {Dialog} from '../ui/dialog';
@@ -105,7 +106,7 @@ function Erase() {
 }
 
 function About() {
-  const pack = useJson<{os?: {version?: string; commit?: string}}>('/packs/violetos/manifest.json');
+  const pack = useJson<{os?: {version?: string; commit?: string}}>(manifestUrl());
   const vm = useJson<{commit?: string}>('/vm/tinyarm-build.json');
   return (
     <>

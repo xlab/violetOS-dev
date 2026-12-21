@@ -1,4 +1,5 @@
 import type {StartVm, VmExit, VmHandle} from '../machine/types';
+import {manifestUrl} from './packs';
 
 const RING_BYTES = 64 * 1024;
 
@@ -87,7 +88,7 @@ export const startVm: StartVm = async options => {
   });
 
   worker.postMessage({
-    manifestUrl: new URL(`/packs/${query('image') ?? 'violetos'}/manifest.json`, location.href).href,
+    manifestUrl: manifestUrl(query('image') ?? undefined),
     wasmUrl: '/vm/tinyarm.wasm',
     words: options.words,
     ring,

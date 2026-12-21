@@ -111,7 +111,7 @@ async function download(files, onProgress) {
   let received = 0;
   return Promise.all(
     files.map(async ({url, size}) => {
-      const response = await fetch(url, {cache: 'no-cache'});
+      const response = await fetch(url);
       if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
       const bytes = new Uint8Array(size);
       let at = 0;
