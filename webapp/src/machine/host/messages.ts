@@ -10,7 +10,7 @@ export type Request =
 
 /** Page -> host worker. After each one the page rings the bell, which ends the worker's sleep. */
 export type ToHost =
-  | {type: 'init'; bell: SharedArrayBuffer; sound: SharedArrayBuffer; tunnelUrl: string | null}
+  | {type: 'init'; bell: SharedArrayBuffer; sound: SharedArrayBuffer; voice: SharedArrayBuffer; tunnelUrl: string | null}
   /** A boot begins. `session` is the one in its boot words, and names the boot in what comes back. */
   | {type: 'attach'; session: number; ram: GuestMemory; uart0: UartPort}
   /** Answered with 'detached': from then on the host leaves that memory alone. */
@@ -29,6 +29,8 @@ export type ToHost =
 export type FromHost =
   | {type: 'state'; session: number; change: Partial<MachineState>}
   | {type: 'power'; session: number; want: 'off' | 'reboot'}
+  /** An app on the phone starts or stops to listen. */
+  | {type: 'microphone'; session: number; wanted: boolean}
   | {type: 'detached'}
   | {type: 'answer'; id: number; error: string | null}
   | {type: 'log'; stream: LogStream; text: string}

@@ -25,6 +25,9 @@ export const AUDIO_CONTROL = 0x491a_0000;
 export const AUDIO_GUEST = 0x491a_4000;
 export const AUDIO_RING = 0x491b_0000;
 export const VOLUME = 0x4920_4000;
+export const MIC_WANTED = 0x4920_4030;
+export const MIC_WRITTEN = 0x4920_4034;
+export const MIC_RING = 0x4920_d000;
 
 export const BOOT_LOG = 0x4922_0000;
 export const NET = 0x4923_0000;

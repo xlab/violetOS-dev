@@ -5,6 +5,7 @@ import {FRAME, FRAME_RECORD} from './host/layout';
 import {HostLink} from './host/link';
 import type {Request} from './host/messages';
 import {screenshot} from './host/screenshot';
+import {createMicrophone} from './microphone';
 import {createPaneTransport, runCommand} from './pane-transport';
 import {
   SCREEN_HEIGHT,
@@ -41,6 +42,7 @@ const OFF: MachineState = {
   fps: 0,
   readyAt: null,
   shell: 'waiting',
+  micProblem: '',
 };
 
 /** Shown when the browser does not tell the battery's level. */
@@ -74,6 +76,7 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
   const listeners = new Set<() => void>();
   const logs: Record<LogStream, KeptLog> = {serial: new KeptLog(), runtime: new KeptLog(), host: new KeptLog()};
   const sound = createAudioOut();
+  const microphone = createMicrophone(micProblem => set({micProblem}), note);
   let state = OFF;
   let boot: Boot | null = null;
   let restarting: Promise<void> | null = null;
@@ -81,7 +84,7 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
   let brokenHost = '';
   let battery = BATTERY;
 
-  const host = new HostLink({sound: sound.ring, tunnelUrl: tunnelUrl ?? null}, event => {
+  const host = new HostLink({sound: sound.ring, voice: microphone.ring, tunnelUrl: tunnelUrl ?? null}, event => {
     switch (event.type) {
       case 'log':
         return logs[event.stream].append(event.text);
@@ -93,6 +96,9 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
       case 'state':
         if (event.session !== boot?.session || boot.ending) return;
         return set(event.change.phase === 'running' ? {...event.change, readyAt: performance.now()} : event.change);
+      case 'microphone':
+        if (event.session === boot?.session && !boot.ending) microphone.listen(event.wanted);
+        return;
       case 'power':
         if (event.session !== boot?.session || boot.ending) return;
         note(event.want === 'off' ? 'the phone was switched off' : 'the phone asks for a restart');
@@ -158,6 +164,7 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
   /** `phase` and `detail` are what the page shows afterwards. The first call for a boot decides. */
   function end(current: Boot, phase: 'off' | 'failed', detail = ''): Promise<void> {
     return (current.ending ??= (async () => {
+      microphone.listen(false);
       const after = {...OFF, muted: state.muted, phase, detail};
       set(phase === 'failed' ? after : {detail: 'Turning off', progress: null, touchReady: false, commandsReady: false});
       if (!brokenHost) await host.detach();

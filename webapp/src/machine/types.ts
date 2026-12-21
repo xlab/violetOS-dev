@@ -122,6 +122,8 @@ export interface MachineState {
   /** performance.now() when Home came up, or null. */
   readyAt: number | null;
   shell: ShellPhase;
+  /** For people, while the phone listens and hears nothing: why, and what to do. Else ''. */
+  micProblem: string;
 }
 
 /** Where to read the screen. The guest writes, the reader copies (docs/specs/phone-controller.md 2). */

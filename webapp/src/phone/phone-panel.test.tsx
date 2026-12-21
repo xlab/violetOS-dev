@@ -21,6 +21,7 @@ const OFF: MachineState = {
   readyAt: null,
   kept: true,
   shell: 'waiting',
+  micProblem: '',
 };
 const RUNNING: MachineState = {...OFF, phase: 'running', touchReady: true, commandsReady: true, volume: 8};
 
@@ -201,6 +202,22 @@ test('what went wrong is a line that goes away', async () => {
   expect(document.querySelector('[role=alert]')!.textContent).toBe('Couldn’t open Home. Try restarting Preview.');
   await act(async () => vi.advanceTimersByTime(6000));
   expect(document.querySelector('[role=alert]')).toBeNull();
+});
+
+test('a phone that hears nothing says what to do, until it stops to listen', async () => {
+  const alert = () => document.querySelector('[role=alert]')?.textContent;
+  await set({...RUNNING, micProblem: 'Allow the microphone.'});
+  expect(alert()).toBe('Allow the microphone.');
+  expect(status()).toBe('No microphone');
+  await act(async () => vi.advanceTimersByTime(6000));
+  expect(alert()).toBeUndefined();
+  expect(status()).toBe('No microphone');
+  await set(RUNNING);
+  await set({...RUNNING, micProblem: 'Allow the microphone.'});
+  expect(alert()).toBe('Allow the microphone.');
+  await set(RUNNING);
+  expect(alert()).toBeUndefined();
+  expect(status()).toBe('In this browser');
 });
 
 test('a failed start is told on the screen, not twice', async () => {

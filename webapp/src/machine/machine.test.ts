@@ -6,13 +6,24 @@ import {createMachine, type MachineOptions} from './machine';
 import type {Machine, MachineState, VmExit, VmOptions} from './types';
 
 /** The other parts of the host have their own tests. These say what the Machine did with them. */
-const streams = vi.hoisted(() => ({calls: [] as string[], hub: null as ShellHubOptions | null, panes: [] as MessagePort[]}));
+const streams = vi.hoisted(() => ({
+  calls: [] as string[],
+  hub: null as ShellHubOptions | null,
+  panes: [] as MessagePort[],
+  micProblem: (_text: string) => {},
+}));
 vi.mock('./audio-out', () => ({
   createAudioOut: () => ({
     ring: new SharedArrayBuffer(16),
     setMuted: (muted: boolean) => streams.calls.push(`muted ${muted}`),
     close() {},
   }),
+}));
+vi.mock('./microphone', () => ({
+  createMicrophone: (onProblem: (text: string) => void) => {
+    streams.micProblem = onProblem;
+    return {ring: new SharedArrayBuffer(1 << 17), listen: (on: boolean) => streams.calls.push(`microphone ${on ? 'on' : 'off'}`)};
+  },
 }));
 vi.mock('./pane-transport', () => ({
   createPaneTransport: (port: MessagePort) => ({
@@ -352,6 +363,30 @@ describe('the rest of the page', () => {
     await vi.waitFor(() => expect(host).toContain('shell: open nothing: There is no app named "nothing".'), {timeout: PATIENCE});
     expect(host).toContain('shell: reboot: this page does not know that request');
     expect(vm.log).toEqual(['start']);
+  });
+
+  test('takes the microphone while the phone listens, and never keeps it after a boot', async () => {
+    const machine = make();
+    await machine.start();
+    await until(machine, ({phase}) => phase === 'running');
+    expect(streams.calls.filter(call => call.startsWith('microphone'))).toEqual([]);
+    const heard = async (call: string) => {
+      await vi.waitFor(() => expect(streams.calls).toContain(call), {timeout: PATIENCE});
+      streams.calls.length = 0;
+    };
+    vm.guest.set32(0x4920_4030, 1);
+    await heard('microphone on');
+    streams.micProblem('Connect one.');
+    expect(machine.getState().micProblem).toBe('Connect one.');
+    vm.guest.set32(0x4920_4030, 0);
+    await heard('microphone off');
+    vm.guest.set32(0x4920_4030, 1);
+    await heard('microphone on');
+    const stopped = machine.stop();
+    expect(streams.calls).toEqual(['microphone off']);
+    await stopped;
+    expect(streams.calls).not.toContain('microphone on');
+    expect(machine.getState().micProblem).toBe('');
   });
 
   test('erases the disk only while off', async () => {

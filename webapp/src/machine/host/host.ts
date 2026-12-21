@@ -2,6 +2,7 @@ import type {MachineState, ShellPhase} from '../types';
 import {createAudioFeed} from './audio-feed';
 import {GuestRam} from './guest-ram';
 import type {FromHost, Request, ToHost} from './messages';
+import {createMicFeed} from './mic-feed';
 import {createNetRelay} from './net-relay';
 import {Phone, ShellLaunchError} from './phone';
 import type {HostService} from './service';
@@ -24,6 +25,7 @@ interface Boot {
 export class Host {
   readonly #post: (message: FromHost) => void;
   readonly #sound: SharedArrayBuffer;
+  readonly #voice: SharedArrayBuffer;
   readonly #tunnelUrl: string | null;
   /** Outlives a boot: panes stay open while the phone restarts. */
   readonly #shell: ShellHub;
@@ -31,9 +33,10 @@ export class Host {
   #boot: Boot | null = null;
   #movedAt = -Infinity;
 
-  constructor({sound, tunnelUrl}: Extract<ToHost, {type: 'init'}>, post: (message: FromHost) => void) {
+  constructor({sound, voice, tunnelUrl}: Extract<ToHost, {type: 'init'}>, post: (message: FromHost) => void) {
     this.#post = post;
     this.#sound = sound;
+    this.#voice = voice;
     this.#tunnelUrl = tunnelUrl;
     this.#shell = createShellHub({
       launch: () => this.#launchShell(),
@@ -123,6 +126,7 @@ export class Host {
           }),
         ],
         ['sound', createAudioFeed(ram, this.#sound)],
+        ['microphone', createMicFeed(ram, this.#voice, wanted => this.#post({type: 'microphone', session, wanted}))],
         // The hub knows nothing of boots, and would ask this one for a shell too early.
         ['shell', everySecond(now => homeUp && this.#shell.tick(now))],
       ]),

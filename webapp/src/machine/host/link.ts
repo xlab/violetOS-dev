@@ -1,6 +1,6 @@
 import type {FromHost, Request, ToHost} from './messages';
 
-type Event = Extract<FromHost, {type: 'state' | 'power' | 'log' | 'broken'}>;
+type Event = Extract<FromHost, {type: 'state' | 'power' | 'microphone' | 'log' | 'broken'}>;
 
 /** The page's end of the host worker. */
 export class HostLink {
@@ -10,7 +10,7 @@ export class HostLink {
   #nextId = 1;
   #detached: (() => void) | null = null;
 
-  constructor(options: {sound: SharedArrayBuffer; tunnelUrl: string | null}, onEvent: (event: Event) => void) {
+  constructor(options: {sound: SharedArrayBuffer; voice: SharedArrayBuffer; tunnelUrl: string | null}, onEvent: (event: Event) => void) {
     this.#worker = new Worker(new URL('../host-worker.ts', import.meta.url), {type: 'module', name: 'violet-host'});
     const broken = (message: string) => {
       onEvent({type: 'broken', message});

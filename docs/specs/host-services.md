@@ -1,6 +1,6 @@
 # Host-side services of the VioletOS emulator, for a JavaScript re-implementation
 
-Status: all sections written, from reading the sources. Nothing here was run against a booting guest. Checked by running: the root key snippet (4.2) against
+Status: all sections written, from reading the sources. Only 6.3 was run against a booting guest. Checked by running: the root key snippet (4.2) against
 tools/root_key.py, the offline app recipe (3) against a copy of the runtime's parser rules, the DBL1 value and the VBM1 record in the prebuilt qemu64.bin. The JS in 1.8 is untested. Paths without a prefix are in
 VioletOS at commit 0b23070 (branch `codex/dead-west-121`), which matches the PREBUILT image; `up:` = upstream,
 `main` at 3ffe268b, the checkout in `VioletOS/`; `mac/` = `companion/mac/VioletAgent/`.
@@ -557,8 +557,15 @@ Playback ring 0x49205000..0x4920cfff (8192 stereo frames, index = total % 8192).
 
 ### 6.3 Microphone
 
-Only through AUD1: while word 12 bit 0 is set, write **16 kHz mono s16 LE** into 0x4920d000..0x4920efff (4096 samples, index = total % 4096), then word 13 = new total. More than 4096 ahead makes the guest skip.
-The Mac app does not feed it (no code for 0x4920d000 found). No host: recording apps get no samples (they wait; nothing else stops).
+Only through AUD1: while word 12 bit 0 is set, write **16 kHz mono s16 LE** into 0x4920d000..0x4920efff (4096 samples, index = total % 4096), then word 13 = new total. The Mac app does not feed it (no code for 0x4920d000 found).
+Run against the phone with Recorder, except where a source is named:
+
+- Word 12 is 1 only while an app has `/dev/violet/mic` open in front: Recorder sets it with Record and Resume and clears it with Pause and Done. Home and the power key clear it too, and Recorder keeps what it had. An app of the image is not asked for a permission on the phone.
+- The guest starts to read at the value that word 13 has when word 12 rises (audio.rs `mic_start`). Never set word 13 back; it may stay 0 until the first sample.
+- It drops the first 2400 samples (150 ms) after each start, as the settling of a real codec.
+- It has no pace of its own: it looks every millisecond and takes all there is, so the host's clock is the clock of the recording. It does not say how far it has read. When more than 4096 samples wait it skips to the newest 2048 (audio.rs `mic_read`): write at most 2048 at once, and leave it time to read.
+- Word 15: bits 0..7 the mode (0 off, 1 an app listens, 2 Audio's own 4 s recording), bit 8 a recording of Audio's own exists, bits 16.. its length in 1/100 s. Word 16: loudest sample of the last 100 ms, 0..100 for -60..0 dBFS. Audio takes the DC offset out of the samples (services/audio/mic.rs, process.rs; mode 1 and the level seen).
+- Without samples Recorder stands at 0:00.0, its keys work, and Done says "Nothing was saved". So a host without a microphone writes nothing: silence would become a recording of silence.
 
 Camera: painted by the guest itself (colour bars, targets/qemu/camera.rs); no host part. Bluetooth HCI pages 0x49270000/0x49271000: leave zero ("no controller").
 
@@ -658,7 +665,7 @@ For TinyARM:
 | Install mailbox, hot-swap, VSHM commands | OPTIONAL | nothing |
 | VSHM touch or serial touch | needed to use the phone, not to boot | no input |
 | VAUD / AUD1 | OPTIONAL | sound is generated and lost. READY but never read: the app's audio stalls after 683 ms |
-| Microphone | OPTIONAL | recorder gets no samples |
+| Microphone | OPTIONAL | recorder stands at 0:00.0 and saves nothing |
 | OLOG / log ring / serial | OPTIONAL | overwritten |
 | RSM1 | OPTIONAL | clock = image build time; TLS certificates may read as not yet valid |
 | Power words | OPTIONAL | battery 0 %; "restart" and "power off" do not finish |

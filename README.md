@@ -1,8 +1,8 @@
 # VioletOS on the web
 
 VioletOS, the seL4 phone OS, booted in a browser tab. The page looks and works like Violet Agent for Mac: the phone
-sits on the right with its buttons, touch and sound, and the middle holds the chat and terminal panes that run a shell
-on the phone itself. Nothing runs on a server. The phone is a four-core AArch64 machine emulated by
+sits on the right with its buttons, touch, sound and microphone, and the middle holds the chat and terminal panes that
+run a shell on the phone itself. Nothing runs on a server. The phone is a four-core AArch64 machine emulated by
 [TinyARM](https://trylle.com/xlab/tinyarm) in WebAssembly, in place of the QEMU the Mac app starts.
 
 The page is built on Microterm's: the same TinyARM and [WraithTerm](https://wraithterm.com), another machine and
@@ -32,8 +32,8 @@ Use a current Chrome or Edge. The first load reads 64 MB; the phone reaches Home
 | `webapp/src/app` | The window: sidebar, home page, chat, pages |
 | `webapp/src/phone` | The phone panel: screen (WebGPU, WebGL or 2D canvas), side keys, menus, log |
 | `webapp/src/terminal` | Terminal panes on WraithTerm |
-| `webapp/src/machine` | The machine as the page sees it (`types.ts`), its controller, sound output, and a mock |
-| `webapp/src/machine/host` | The host's half of the phone's protocols: touch, commands, power, clock, network, shell |
+| `webapp/src/machine` | The machine as the page sees it (`types.ts`), its controller, sound output, the microphone, and a mock |
+| `webapp/src/machine/host` | The host's half of the phone's protocols: touch, commands, power, clock, sound, network, shell |
 | `webapp/src/vm`, `webapp/public/vm` | Starting TinyARM: the machine's config, the disk in OPFS, the VM worker |
 | `webapp/public/licenses.txt` | The licences of the other projects in the site and in the phone's image, served with the site |
 | `phone/vsh` | The shell that runs on the phone, `/apps/vsh`, in Rust |
@@ -66,6 +66,9 @@ The machine itself is TinyARM's `virt` profile: see `docs/VIRT.md` in `vendor/ti
 make test      # types, unit tests, the shell's tests, the pack, and the shell on a native boot
 make native ARGS='--shot home.png --script "tap 360 800; shot tapped.png"'
 ```
+
+A Chrome started with `--use-fake-device-for-media-stream --use-fake-ui-for-media-stream` has a microphone that beeps, for
+the phone's Recorder.
 
 `?mock` in the page's address swaps the phone for a fake one, for work on the window alone.
 

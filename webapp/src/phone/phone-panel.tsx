@@ -24,7 +24,7 @@ function pressPower(machine: Machine) {
   setTimeout(() => machine.sideKey('power', false), POWER_PRESS_MS);
 }
 
-function subtitle({phase, detail, screen, locked, kept}: MachineState): string {
+function subtitle({phase, detail, screen, locked, kept, micProblem}: MachineState): string {
   if (phase === 'off') return 'Off';
   if (phase === 'failed') return 'Couldn’t start';
   if (phase === 'booting' && detail) return detail; // why Home does not come up
@@ -32,6 +32,7 @@ function subtitle({phase, detail, screen, locked, kept}: MachineState): string {
   if (detail) return `${detail}…`; // it runs, but not for long: "Turning off"
   if (screen === 'asleep') return 'Screen asleep';
   if (locked) return 'Screen locked';
+  if (micProblem) return 'No microphone';
   return kept ? 'In this browser' : 'Not saved in this browser';
 }
 
@@ -44,6 +45,7 @@ export function PhonePanel({onClose}: PhonePanelProps) {
   const asleep = useMachineState(state => state.screen === 'asleep');
   const muted = useMachineState(state => state.muted);
   const ready = useMachineState(state => state.commandsReady);
+  const micProblem = useMachineState(state => state.micProblem);
   const [typing, setTyping] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [sheet, setSheet] = useState<'help' | 'tools' | null>(null);
@@ -58,6 +60,11 @@ export function PhonePanel({onClose}: PhonePanelProps) {
     const timer = setTimeout(() => setProblem(null), PROBLEM_MS);
     return () => clearTimeout(timer);
   }, [problem]);
+  useEffect(() => {
+    if (!micProblem) return;
+    report(micProblem);
+    return () => setProblem(null);
+  }, [micProblem, report]);
   useEffect(() => {
     if (!running) setTyping(false);
   }, [running]);
