@@ -12,11 +12,14 @@ const STOP_WITHIN_MS = 3000;
 type FromWorker =
   | {type: 'progress'; text: string; fraction: number | null}
   | {type: 'unkept'; message: string}
+  | {type: 'core'; core: number; port: MessagePort}
   | {type: 'machine'; memory: WebAssembly.Memory; info: number}
   | {type: 'serial'; bytes: Uint8Array}
   | {type: 'stderr'; text: string}
   | {type: 'exit'; code: number}
   | {type: 'failed'; message: string; stack?: string};
+
+type FromCore = {type: 'cpu-error'; detail: string} | {type: 'stderr'; buffer: ArrayBuffer} | {type: 'ready'};
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -32,7 +35,9 @@ export const startVm: StartVm = async options => {
   const worker = new Worker('/vm/vm-worker.js', {name: 'violetos-core0'});
   let end!: (exit: VmExit) => void;
   const exited = new Promise<VmExit>(resolve => (end = resolve));
+  let over = false;
   const finish = (exit: VmExit) => {
+    over = true;
     worker.terminate();
     end(exit);
   };
@@ -44,6 +49,12 @@ export const startVm: StartVm = async options => {
       switch (data.type) {
         case 'progress':
           options.onProgress({text: data.text, fraction: data.fraction});
+          break;
+        case 'core': // its own line: core 0's worker hears nothing while the machine runs
+          data.port.onmessage = ({data: said}: MessageEvent<FromCore>) => {
+            if (said.type === 'cpu-error') finish({reason: 'failed', message: `Core ${data.core} of the emulator failed: ${said.detail}`});
+            else if (said.type === 'stderr') console.warn('tinyarm:', new TextDecoder().decode(said.buffer).trimEnd());
+          };
           break;
         case 'machine':
           resolve(data);
@@ -89,7 +100,7 @@ export const startVm: StartVm = async options => {
   });
   ended.catch(() => {});
   const {memory, info} = await Promise.race([machine, ended]);
-  const place = await Promise.race([whenRunning(memory, info), ended]);
+  const place = await Promise.race([whenRunning(memory, info, () => over), ended]);
   options.signal.removeEventListener('abort', giveUp);
 
   const handle: VmHandle = {
@@ -110,8 +121,8 @@ export const startVm: StartVm = async options => {
 };
 
 /** Core 0 fills in the record once the images are in RAM, and tells nobody. */
-async function whenRunning(memory: WebAssembly.Memory, info: number) {
-  for (;;) {
+async function whenRunning(memory: WebAssembly.Memory, info: number, over: () => boolean) {
+  while (!over()) {
     // The memory grows while TinyARM starts, and an old buffer ends where it ended.
     const buffer = memory.buffer as unknown as SharedArrayBuffer;
     const words = new Int32Array(buffer, info, 12);
@@ -123,6 +134,7 @@ async function whenRunning(memory: WebAssembly.Memory, info: number) {
     }
     await sleep(10);
   }
+  throw new Error('The phone stopped while it was starting.');
 }
 
 /** Only while no VM runs: the disk is locked until its worker is gone. */
@@ -135,7 +147,9 @@ export async function eraseDisk(): Promise<void> {
     } catch (error) {
       const {name} = error as DOMException;
       if (name === 'NotFoundError') return;
-      if (attempt === 100) throw error;
+      if (attempt === 100) {
+        throw name === 'NoModificationAllowedError' ? new Error('VioletOS runs in another tab. Turn it off there first.') : error;
+      }
       await sleep(50);
     }
   }

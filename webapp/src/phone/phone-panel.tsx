@@ -32,7 +32,7 @@ function subtitle({phase, detail, screen, locked, kept}: MachineState): string {
   if (detail) return `${detail}…`; // it runs, but not for long: "Turning off"
   if (screen === 'asleep') return 'Screen asleep';
   if (locked) return 'Screen locked';
-  return kept ? 'In this browser' : 'In this browser until you close it';
+  return kept ? 'In this browser' : 'Not saved in this browser';
 }
 
 export function PhonePanel({onClose}: PhonePanelProps) {

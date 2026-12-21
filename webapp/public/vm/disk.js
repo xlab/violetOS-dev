@@ -27,6 +27,12 @@ async function makeRootKey() {
   return key;
 }
 
+/** All of `bytes`, or an error: a full disk can also take only a part. */
+function put(file, bytes, at) {
+  const written = file.write(bytes, {at});
+  if (written !== bytes.length) throw new DOMException(`${written} of ${bytes.length} bytes written`, 'QuotaExceededError');
+}
+
 /** Where bytes live. OPFS access handles have the same methods. */
 class MemoryFile {
   constructor() {
@@ -67,7 +73,7 @@ class SparseDisk {
       onUnkept(`The phone's data is not kept: ${error.message}`);
       files = {data: new MemoryFile(), map: new MemoryFile()};
     }
-    const disk = new SparseDisk(files);
+    const disk = new SparseDisk(files, onUnkept);
     await disk.load();
     return disk;
   }
@@ -91,7 +97,8 @@ class SparseDisk {
     return {map, data: await open('disk.data')};
   }
 
-  constructor({data, map}) {
+  constructor({data, map}, onUnkept) {
+    this.onUnkept = onUnkept;
     this.data = data;
     this.file = map;
     this.map = new Uint32Array(DISK_BYTES / EXTENT);
@@ -142,14 +149,14 @@ class SparseDisk {
     SparseDisk.pieces(offset, length, (extent, inside, at, take) => {
       const piece = bytes.subarray(at, at + take);
       if (this.map[extent]) {
-        this.data.write(piece, {at: (this.map[extent] - 1) * EXTENT + inside});
+        put(this.data, piece, (this.map[extent] - 1) * EXTENT + inside);
         return;
       }
       const whole = new Uint8Array(EXTENT);
       whole.set(piece, inside);
-      this.data.write(whole, {at: this.used * EXTENT});
+      put(this.data, whole, this.used * EXTENT);
+      put(this.file, new Uint8Array(Uint32Array.of(this.used + 1).buffer), MAP_HEADER + extent * 4);
       this.map[extent] = ++this.used;
-      this.file.write(new Uint8Array(this.map.buffer, extent * 4, 4), {at: MAP_HEADER + extent * 4});
     });
     return length;
   }
@@ -157,6 +164,12 @@ class SparseDisk {
   flush() {
     this.data.flush();
     this.file.flush();
+  }
+
+  /** The phone's storage writes nothing more after an error, until its next start. */
+  lost(error) {
+    this.onUnkept?.(`The phone's data is not kept any more: ${error.message}`);
+    this.onUnkept = null;
   }
 
   /** Writes everything and lets the next worker have the files. */
@@ -186,11 +199,12 @@ class OpenDisk extends Fd {
     super();
     this.inode = inode;
   }
-  attempt(run, failed) {
+  attempt(run, failed, keeps = false) {
     try {
       return {ret: wasi.ERRNO_SUCCESS, ...run()};
     } catch (error) {
       console.error('disk:', error);
+      if (keeps) this.inode.disk.lost(error);
       return {ret: error.name === 'QuotaExceededError' ? wasi.ERRNO_NOSPC : wasi.ERRNO_IO, ...failed};
     }
   }
@@ -206,10 +220,10 @@ class OpenDisk extends Fd {
     return this.attempt(() => ({data: this.inode.disk.read(Number(offset), size)}), {data: new Uint8Array(0)});
   }
   fd_pwrite(data, offset) {
-    return this.attempt(() => ({nwritten: this.inode.disk.write(Number(offset), data)}), {nwritten: 0});
+    return this.attempt(() => ({nwritten: this.inode.disk.write(Number(offset), data)}), {nwritten: 0}, true);
   }
   fd_sync() {
-    return this.attempt(() => this.inode.disk.flush(), {}).ret;
+    return this.attempt(() => this.inode.disk.flush(), {}, true).ret;
   }
   fd_datasync() {
     return this.fd_sync();

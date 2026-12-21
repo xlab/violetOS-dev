@@ -76,7 +76,7 @@ export class Phone implements HostService {
   #clock: number | null = null;
   /** Added to the phone's time where none of its cities has the clock of this place. */
   #clockShift = 0;
-  #zoneAsked = false;
+  #zoneIsOld = true;
   #shell: Waiter | null = null;
 
   constructor(ram: GuestRam, uart0: UartPort, session: number, events: PhoneEvents) {
@@ -148,9 +148,10 @@ export class Phone implements HostService {
     this.#ram.store32(POWER, percent);
   }
 
-  /** The page was in the background: the computer may have slept, and the phone's clock with it. */
+  /** The page was in the background: the computer may have slept, and the phone's clock with it, or moved. */
   resumed(): void {
     if (this.#home) this.#setClock();
+    this.#zoneIsOld = true;
   }
 
   async goHome(): Promise<void> {
@@ -294,10 +295,11 @@ export class Phone implements HostService {
       this.#events.homeReady();
     }
     // Settings are on the disk, which stays closed until the first unlock.
-    if (!this.#zoneAsked && (telemetry.opened || !telemetry.locked)) {
-      this.#zoneAsked = true;
+    if (telemetry.frontApp !== 'settings' && this.#zoneIsOld && (telemetry.opened || !telemetry.locked)) {
+      this.#zoneIsOld = false;
       this.#setTimeZone().catch(error => this.#events.log('host', `time zone: ${error.message}\n`));
     }
+    if (telemetry.frontApp === 'settings') this.#zoneIsOld = true; // a city can be chosen there
     const apps = `${telemetry.frontPid} ${telemetry.running} ${telemetry.frontApp}`;
     if (apps !== this.#apps.asked && now - this.#apps.at >= LIST_APPS_EVERY_MS) {
       this.#apps = {asked: apps, at: now};
@@ -317,15 +319,25 @@ export class Phone implements HostService {
     this.#update({apps: list});
   }
 
+  /**
+   * Gives the phone this computer's zone, unless the user chose a city there. The page notes its own
+   * choice beside theirs, because which city is closest to a zone can change with the season.
+   */
   async #setTimeZone(): Promise<void> {
-    const {text: chosen} = await this.#command({op: OP.query, text: 'get time.city'});
+    const setting = async (key: string) => (await this.#command({op: OP.query, text: `get ${key}`})).text.trim();
+    const set = async (key: string, value: number) =>
+      this.#accept(await this.#command({op: OP.setSetting, text: `${key} ${value}`}));
+    const [chosen, noted] = [await setting('time.city'), await setting('web.city')];
     const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const city = cityFor(zone, Date.now());
-    if (!chosen.trim()) this.#accept(await this.#command({op: OP.setSetting, text: `time.city ${city}`}));
-    else if (Number(chosen) !== city) return; // chosen by hand: that city's own time
+    const ours = !chosen || chosen === (noted || `${city}`);
+    if (ours && noted !== `${city}`) await set('web.city', city);
+    if (ours && chosen !== `${city}`) await set('time.city', city);
     // Its 20 cities leave out half of the world. A clock that is wrong in UTC shows the right time.
-    this.#clockShift = aheadOfCity(zone, city, Date.now());
-    if (this.#clockShift) this.#setClock();
+    const shift = ours ? aheadOfCity(zone, city, Date.now()) : 0;
+    if (shift === this.#clockShift) return;
+    this.#clockShift = shift;
+    this.#setClock();
   }
 
   /** The time as the phone should have it, in ms since 1970. */

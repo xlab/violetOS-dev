@@ -91,7 +91,7 @@ function Erase() {
     }
   };
   return (
-    <Setting title="Erase this phone" note={said || (kept ? 'Forgets the apps, files and settings on its disk in this browser.' : 'This browser keeps no files for the page, so the phone forgets everything when you close it.')}>
+    <Setting title="Erase this phone" note={said || (kept ? 'Forgets the apps, files and settings on its disk in this browser.' : 'This browser is not keeping the phone’s files: what you do now is lost when you close it.')}>
       <button type="button" className="app-pill h32" onClick={() => setAsking(true)}>
         Erase…
       </button>

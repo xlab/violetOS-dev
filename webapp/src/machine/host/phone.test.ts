@@ -56,7 +56,7 @@ async function boot(): Promise<void> {
   guest.commit();
   guest.startHome();
   guest.presents = 1;
-  await run(100);
+  await run(200);
 }
 
 /** What the promise did after some time on both sides. */
@@ -137,6 +137,38 @@ describe('the way up', () => {
     phone.resumed();
     await run(50);
     expect(Date.now() - Number(guest.wallClock! / 1_000_000n)).toBeGreaterThanOrEqual(90 * 60_000);
+  });
+
+  test('knows its own choice of a city when the season changed what is closest', async () => {
+    zone = 'America/Phoenix';
+    const april = Date.UTC(2027, 3, 10);
+    vi.spyOn(Date, 'now').mockReturnValue(april);
+    guest.settings.set('time.city', '8'); // Denver, the closest in winter
+    guest.settings.set('web.city', '8');
+    await boot();
+    await run(200);
+    expect(guest.settings.get('time.city')).toBe('0');
+    expect(guest.settings.get('web.city')).toBe('0');
+    expect(Number(guest.wallClock! / 1_000_000n)).toBe(april);
+  });
+
+  test('gives a city that is chosen later its own time, and takes the shift back up', async () => {
+    zone = 'Asia/Dubai';
+    await boot();
+    await run(200);
+    const ours = guest.settings.get('time.city')!;
+    const visitSettings = async (city: string) => {
+      guest.front = 'settings';
+      await run(1100);
+      guest.settings.set('time.city', city);
+      guest.front = 'home';
+      guest.wallClock = null;
+      await run(1100);
+      return Math.abs(Date.now() - Number(guest.wallClock! / 1_000_000n));
+    };
+    expect(await visitSettings('16')).toBeLessThan(60_000);
+    expect(guest.settings.get('time.city')).toBe('16');
+    expect(await visitSettings(ours)).toBeGreaterThan(30 * 60_000);
   });
 
   test('leaves a chosen time zone alone', async () => {

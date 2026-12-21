@@ -140,6 +140,7 @@ export class Host {
     phone.close();
     for (const service of extras.values()) service.close();
     this.#boot = null;
+    letGo();
   }
 
   async #launchShell(): Promise<void> {
@@ -178,6 +179,18 @@ export class Host {
 
   #log(line: string): void {
     this.#post({type: 'log', stream: 'host', text: `${line}\n`});
+  }
+}
+
+/**
+ * The browser does not see how much memory hangs on a phone that was turned off, and this thread
+ * allocates too little to be cleaned up on its own. Asking for much makes it look.
+ */
+function letGo(): void {
+  try {
+    new ArrayBuffer(128 << 20);
+  } catch {
+    // then there is pressure enough
   }
 }
 

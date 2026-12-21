@@ -110,7 +110,7 @@ test('says what state the phone is in', async () => {
   await set({...OFF, phase: 'booting', detail: 'VioletOS is taking long.'});
   expect(status()).toBe('VioletOS is taking long.');
   await set({...RUNNING, kept: false});
-  expect(status()).toBe('In this browser until you close it');
+  expect(status()).toBe('Not saved in this browser');
 });
 
 test('the menu has what can be done now', async () => {

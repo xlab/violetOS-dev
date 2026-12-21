@@ -1,7 +1,7 @@
 /* global WASI, ConsoleStdout, Directory, File, Fd, PreopenDirectory, wasi, TinyArmJitHost, SparseDisk, DiskInode */
 /*
  * Runs VioletOS in TinyARM. This worker is the machine's core 0 and its devices;
- * each other core is a worker of its own (tinyarm-cpu-worker.js). _start() does
+ * each other core is a worker of its own (core-worker.js). _start() does
  * not return while the machine runs, so nothing here can receive messages then:
  * input, and the wish to stop, come through shared memory.
  */
@@ -199,7 +199,7 @@ async function boot({manifestUrl, wasmUrl, words, ring, jit, env}) {
   system.wasiImport.poll_oneoff = (...pointers) => pollOneoff(system, stdin, ...pointers);
 
   const memory = sharedMemory();
-  const mailbox = await startCores({module, memory, cores: manifest.cores, jit, complaints});
+  const mailbox = await startCores({module, memory, cores: manifest.cores, jit});
   const jitHost = new TinyArmJitHost({memory, cpuIndex: 0, enabled: jit});
   const instance = await WebAssembly.instantiate(module, {
     env: {memory},
@@ -227,31 +227,35 @@ async function boot({manifestUrl, wasmUrl, words, ring, jit, env}) {
 }
 
 /** Workers for cores 1 and up, ready and waiting for core 0 to start them. */
-async function startCores({module, memory, cores, jit, complaints}) {
+async function startCores({module, memory, cores, jit}) {
   const mailbox = new Int32Array(new SharedArrayBuffer(cores * 16));
   const starting = [];
   for (let cpuIndex = 1; cpuIndex < cores; cpuIndex++) {
-    const worker = new Worker('./tinyarm-cpu-worker.js');
+    const worker = new Worker('./core-worker.js');
+    const {port1: page, port2: core} = new MessageChannel();
+    postMessage({type: 'core', core: cpuIndex, port: page}, [page]);
     starting.push(
       new Promise((resolve, reject) => {
         worker.onmessage = ({data}) => {
           if (data.type === 'ready') resolve();
           else if (data.type === 'cpu-error') reject(new Error(`core ${cpuIndex}: ${data.detail}`));
-          else if (data.type === 'stderr') complaints(new Uint8Array(data.buffer));
         };
         worker.onerror = error => reject(new Error(`core ${cpuIndex}: ${error.message}`));
       }),
     );
-    worker.postMessage({
-      type: 'init',
-      module,
-      memory,
-      cpuIndex,
-      mailboxSab: mailbox.buffer,
-      jitEnabled: jit,
-      jitStats: false,
-      bootTimeOriginMs: performance.timeOrigin,
-    });
+    worker.postMessage(
+      {
+        type: 'init',
+        module,
+        memory,
+        cpuIndex,
+        mailboxSab: mailbox.buffer,
+        jitEnabled: jit,
+        jitStats: false,
+        baseTimeOrigin: performance.timeOrigin,
+      },
+      [core],
+    );
   }
   await Promise.all(starting);
   return mailbox;
