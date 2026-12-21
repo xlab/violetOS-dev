@@ -1,6 +1,9 @@
 # TinyARM machine inventory and extension points (for a QEMU-virt raw-boot machine)
 
-Tree: V = /Users/xlab/dev/xlab/violetos-dev/vendor/tinyarm, branch f/virt, base = origin/f/jit = **9dfd173**.
+Written before the `virt` machine was built: TODO and WIP are from then. The machine as it is: `docs/VIRT.md` in
+`vendor/tinyarm`.
+
+Tree: V = vendor/tinyarm, branch f/virt, base = origin/f/jit = **9dfd173**.
 Zig paths are V/src/tinyarm/<file>. **All line numbers are at commit 9dfd173** (`git show 9dfd173:src/tinyarm/X.zig`), because the
 working tree is being edited in parallel and its lines move.
 
@@ -367,7 +370,8 @@ wasm32-wasi with threads. Memory is imported and shared: initial 512 pages (32 M
 | 24 | u64 | ram_size, bytes |
 | 32 | u64 | ram_host, address in linear memory |
 | 40 | u64 | wake_host, address of the boot core's wake word (0 on native) |
-| 48 + 32*i | u64, u64, u32, u32, u32, u32 | addr, frame_addr, width, height, stride, format (fourcc) |
+| 48 | u64 | stop_host, address of a byte: 1 asks the machine to stop (0 on native) |
+| 56 + 32*i | u64, u64, u32, u32, u32, u32 | addr, frame_addr, width, height, stride, format (fourcc) |
 
 Call `tinyarm_machine_info()` on the core 0 instance before `_start`; the address is static. Read `state` with Atomics.load; the rest only when it is 1.
 Gap: `publish()` stores `state` but does **not** notify, so an Atomics.wait/waitAsync on it would only end by timeout. Add a futex wake after the store, or poll from JS.

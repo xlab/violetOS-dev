@@ -11,12 +11,12 @@ screen and takes input. Written from the guest sources, the reference SDL viewer
   RAM itself sits at some byte offset inside the wasm memory; add that too.
 - "Host" = the page or its workers. "Guest" = VioletOS. Each field has exactly one writer, given in the tables. The two
   exceptions are power `u32[13]` (host ORs, guest swaps to 0) and power `u32[1]` (guest writes, host clears on reboot).
-- Citations: no prefix = `/Users/xlab/Developer/VioletOS/`; `mac/` = `companion/mac/VioletAgent/` below it; `tinyarm/` =
-  `/Users/xlab/dev/xlab/violetos-dev/vendor/tinyarm/`. `INFERRED` = reasoned, not confirmed in code or by a run.
+- Citations: no prefix = VioletOS at commit 0b23070 (branch `codex/dead-west-121`); `mac/` = `companion/mac/VioletAgent/`
+  below it; `tinyarm/` = `vendor/tinyarm/`. `INFERRED` = reasoned, not confirmed in code or by a run.
 
 **Which sources match the prebuilt image.** `packs/source/app-bundle/{qemu64.bin,initfs.cpio,qemu64.json}` have the sha256 values
 in the installed app's manifest, `imageVersion` = `v1-3d09775d`. That commit is in the upstream history (2026-12-20), and the guest
-sources in `/Users/xlab/Developer/VioletOS` (services, system, runtime, targets, image/packages) are identical to it (`diff -rq`).
+sources at 0b23070 (services, system, runtime, targets, image/packages) are identical to it (`diff -rq`).
 So the line numbers below are exact for the image. Upstream HEAD (3ffe268b, 38 commits later) keeps every protocol here; the only
 difference in this area is where "the VSHM ring owns touch" is tested (`touch_ring_authoritative`, same effect).
 

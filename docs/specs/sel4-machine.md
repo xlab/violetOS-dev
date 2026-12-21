@@ -1,14 +1,14 @@
 # VioletOS AArch64 (qemu64) image: what the virtual machine must provide
 
-For: TinyARM (`/Users/xlab/dev/xlab/violetos-dev/vendor/tinyarm`, branch `f/virt`, base `9dfd173`) replacing QEMU `virt`.
+For: TinyARM (`vendor/tinyarm`, branch `f/virt`, base `9dfd173`) replacing QEMU `virt`.
 
 Marks: [S] read in source, [D] read in a disassembly of the shipped binary, [I] INFERRED, not confirmed.
 Nothing here was tested by booting the image; it is all from reading sources and binaries.
 
 Path short names used below:
-- `P/` = `/Users/xlab/Developer/VioletOS/` (private branch, matches the prebuilt image; preferred)
-- `U/` = `/Users/xlab/dev/xlab/violetos-dev/VioletOS/` (upstream 3ffe268b)
-- `T/` = `/Users/xlab/dev/xlab/violetos-dev/vendor/tinyarm/src/tinyarm/`
+- `P/` = VioletOS at commit 0b23070 (branch `codex/dead-west-121`), matches the prebuilt image; preferred
+- `U/` = `VioletOS/` (upstream `main`, 3ffe268b)
+- `T/` = `vendor/tinyarm/src/tinyarm/`
 - `K:0x..` = offset in the kernel image (file offset 0x1000+x; VA 0xffffffffc0000000+x; PA 0x40000000+x)
 - PA = guest physical, VA = guest virtual. All words are little-endian u32 unless stated.
 
@@ -16,7 +16,7 @@ Related specs in this folder: `host-services.md` (NET2 relay, install mailbox, V
 
 ## 0. Image identity
 
-| File (`/Users/xlab/dev/xlab/violetos-dev/packs/source/app-bundle/`) | Bytes | SHA-256 |
+| File (`packs/source/app-bundle/`) | Bytes | SHA-256 |
 |---|---|---|
 | qemu64.bin | 8,474,352 (0x814ef0) | 242e3bac108e2f1025f3f213b8dad9b45df348f06df329c12556ef0707067c83 |
 | initfs.cpio | 57,614,992 | 5bdff2dcb33e697723fdc600273eaccf62f9bda89a86a35ecc64345261adcb47 |
@@ -26,7 +26,7 @@ These are byte-identical to the files in the installed Mac app (hashes compared)
 qemu64.json: load = entry = 1207959552 (0x48000000), cores 4.
 App manifest: `virt,gic-version=3`, `cortex-a53`, 4 cores, 1G.
 
-Upstream vs private [S, `diff -rq`]: `boot/`, `kernel/`, `platform/`, `targets/qemu64/` are identical, and `targets/qemu/` differs only in a test. In `system/` only compositor and sentinel files differ on this target.
+`U/` vs `P/` [S, `diff -rq`]: `boot/`, `kernel/`, `platform/`, `targets/qemu64/` are identical, and `targets/qemu/` differs only in a test. In `system/` only compositor and sentinel files differ on this target.
 `services/` (display/process.rs, net/{proto,server}.rs, storage/violetfs/seal.rs) and about 17 files of `runtime/open/` differ. None of these is the machine contract as far as I read, but the bodies of those diffs were not reviewed; re-check net/display before booting an upstream build.
 
 ## 1. Machine summary
@@ -434,4 +434,4 @@ Debug aid: a trap on K:0x12950 (kernel halt), and logging EL0 exceptions with EC
 5. HWCAP-gated crypto and LSE code should stay unused [I]; python3 and Ladybird were only scanned statically.
 6. Behaviour with no main disk is inferred. Prefer to ship a zeroed 16 MiB image.
 7. After a guest power-off or reboot (0x49002000 w1 = 2 or 3) the guest makes no PSCI call; the host must act on the word. For a restart, reload every blob, zero the rest of RAM and reset all cores.
-8. Upstream `services/net`, `services/display` and `runtime/open` differ from the private tree; review those diffs before switching to an upstream-built image.
+8. Upstream `services/net`, `services/display` and `runtime/open` differ from `P/`; review those diffs before switching to an upstream-built image.

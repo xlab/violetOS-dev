@@ -1,12 +1,12 @@
 # microterm webapp architecture: spec for reusing it as the VioletOS web app base
 
-Scope: `/Users/xlab/dev/xlab/microterm` at HEAD `29ca231`, plus the vendored `vendor/tinyarm` (`3e36191`) and `vendor/wraithterm` (`0fd4617`).
+Scope: the microterm repository (`trylle.com/xlab/microterm`) at commit `29ca231`, plus its vendored `vendor/tinyarm` (`3e36191`) and `vendor/wraithterm` (`0fd4617`).
 
 Evidence labels:
 - **[V]** means I read it in the code or checked it by running something.
 - **[I]** means I inferred it.
 
-Every experiment ran in a copy at `/private/tmp/claude-501/violetos-understand/microterm-webapp/`. Nothing in microterm, VioletOS or the Mac app was modified; I checked that the original `node_modules/.modules.yaml` timestamp did not change.
+Every experiment ran in a copy of its `webapp/`. Nothing in microterm, VioletOS or the Mac app was modified; I checked that the original `node_modules/.modules.yaml` timestamp did not change.
 
 ---
 
@@ -14,14 +14,14 @@ Every experiment ran in a copy at `/private/tmp/claude-501/violetos-understand/m
 
 | Item | State |
 |---|---|
-| TinyARM Wasm | **[V]** `webapp/public/tinyarm/tinyarm.wasm` is present, 2,399,433 bytes. `tinyarm-build.json` = `{"commit":"3e36191","builtAt":"2026-12-20T19:17:38Z"}`. That matches the `vendor/tinyarm` HEAD `3e36191` ("snapshot: add packed sparse TASNAP02…", `v1.5.1-18-g3e36191`), and that tree is clean. `/Users/xlab/dev/xlab/violetos-dev/vendor/tinyarm` is also at `3e36191`. |
+| TinyARM Wasm | **[V]** `webapp/public/tinyarm/tinyarm.wasm` is present, 2,399,433 bytes. `tinyarm-build.json` = `{"commit":"3e36191","builtAt":"2026-12-20T19:17:38Z"}`. That matches the `vendor/tinyarm` HEAD `3e36191` ("snapshot: add packed sparse TASNAP02…", `v1.5.1-18-g3e36191`), and that tree is clean. The `vendor/tinyarm` of this repository was also at `3e36191`. |
 | tinyarm.wasm interface | **[V]** (`WebAssembly.Module.exports/imports`). Exports: `_start`, `wasi_thread_start`, `tinyarm_wasm_cpu_entry`, `__stack_pointer`, `__indirect_function_table`. Imports: `env.memory` (shared memory supplied by JS), `wasi_snapshot_preview1.*`, `tinyarm_host.{tinyarm_jit_caps, tinyarm_jit_init_slots, tinyarm_jit_compile, tinyarm_jit_free, tinyarm_wasm_spawn_cpu}`. **There is no export that tells JS where guest RAM sits inside linear memory.** |
 | Staged TinyARM JS | **[V]** `browser_wasi_shim/{index.js,wasi_defs.js}`, `tinyarm-jit.js`, `tinyarm-cpu-worker.js` and `tinyarm-io-worker.js` are copied by `scripts/build-tinyarm-wasm.sh:46-52` and gitignored (`.gitignore:17-23`). microterm actually loads only `browser_wasi_shim/index.js`, `tinyarm-jit.js` and its own tracked `microterm-cpu-worker.js` (`microterm-worker.js:4-5,1984`). `microterm-cpu-worker.js` is byte-identical to `tinyarm-cpu-worker.js` (empty diff). `tinyarm-io-worker.js` is unused. |
 | Tracked microterm worker files | **[V]** `microterm-worker.js` (2411 lines), `microterm-cpu-worker.js`, `opfs-disk-worker.js`, `microterm-ext4-template.mtsparse.gz` (`git ls-files`). |
 | WraithTerm SDK | **[V]** `vendor/wraithterm/packages/wraith/dist/*` is built (Dec 20 16:48) and gitignored (`.gitignore:7`). The Ghostty engine `wasm/wraith_engine_bg.wasm` (2.9 MB) is checked in, so `build:sdk` only needs Node: it runs `sync-xterm.mjs` and `tsc` (`scripts/build-wraithterm.sh`). `vendor/wraithterm/node_modules` is present and the tree is clean. `upstream.json`: ghostty `246f702`, xterm 6.0.0. The violetos-dev vendored wraithterm is also at `0fd4617`, with `dist` present. |
 | webapp/node_modules | **[V]** Present. pnpm 12.11.2, `nodeLinker: isolated` (`node_modules/.modules.yaml`). `wraithterm` is installed from `file:../vendor/wraithterm/packages/wraith` as a **hard-linked copy**, not a symlink: `dist/index.js` has the same inode 380235207 in both places. After rebuilding the SDK, run `pnpm install`, otherwise new files will not appear. |
 | webapp/dist | **[V]** Present (built Dec 21 22:57). Its `dist/tinyarm/tinyarm-build.json` also says `3e36191`. |
-| Local packs | **[V]** `/Users/xlab/dev/xlab/microterm/packs/{alpine,debian}-arm64[-ios]/` exist, with versioned subdirs and `manifest.json`. |
+| Local packs | **[V]** microterm's `packs/{alpine,debian}-arm64[-ios]/` exist, with versioned subdirs and `manifest.json`. |
 
 ---
 

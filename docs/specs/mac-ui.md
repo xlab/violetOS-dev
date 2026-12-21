@@ -2,15 +2,15 @@
 
 ## 0. Sources and how to read this spec
 
-- **Source used.** Everything comes from the private branch at `/Users/xlab/Developer/VioletOS/companion/mac/VioletAgent/`, abbreviated `MAC/` below. Its HEAD is `0b23070d…`.
-- **This is the exact build that is installed.** VERIFIED: the installed `/Applications/Violet Agent.app/Contents/Info.plist` says `VioletSourceCommit = 0b23070dde723306ecc7a61859d184f710fab2d7`, version 1.4.12 (31). That is the private HEAD (`git rev-list --count 0b23070..HEAD` = 0).
-- **The upstream submodule is different.** `/Users/xlab/dev/xlab/violetos-dev/VioletOS` at 3ffe268b has an older UI. VERIFIED by diff and grep:
+- **Source used.** Everything comes from `companion/mac/VioletAgent/`, abbreviated `MAC/` below, in VioletOS at commit 0b23070 (branch `codex/dead-west-121`).
+- **This is the exact build that is installed.** VERIFIED: the installed `/Applications/Violet Agent.app/Contents/Info.plist` says `VioletSourceCommit = 0b23070dde723306ecc7a61859d184f710fab2d7`, version 1.4.12 (31). That is the same commit.
+- **Upstream `main` is different.** The checkout in `VioletOS/`, at 3ffe268b, has an older UI. VERIFIED by diff and grep:
   - It has no `GamesPage.swift` and no `ExternalWorkspace.swift`. So it has no Games, no "Hide chat", no "Quick start", no "Show source" and no "VioletOS source is ready".
   - It has no "Shop" and no "Have a Violet?" banner.
   - Its sidebar says "Your apps", not "Apps".
   - Its `Style.swift` reads `look` and `texture` from defaults and has a `Texture` grain overlay. In Studio, its dark `Pill` is a grey tile.
-  - The private branch forces the Studio look (`Style.swift:293 let l = Look.studio`). Its dark `Pill` is the solid key colour: white in dark mode, which is why "Connect it" is white.
-  - **Use the private branch.**
+  - Commit 0b23070 forces the Studio look (`Style.swift:293 let l = Look.studio`). Its dark `Pill` is the solid key colour: white in dark mode, which is why "Connect it" is white.
+  - **Use commit 0b23070.**
 - **The screenshots folder shows an old layout.** The images in `companion/mac/screenshots/` show an "Agent | Violet phone" segmented control and a "You / ChatGPT · signed in" footer. Current code has neither (VERIFIED by viewing `studio-dark-apps.png` and `studio-dark-done.png` against `Sidebar.swift`). Use them only for tone; the studio-dark ground there reads as near-black #0b0b0b.
 - **Dead code.** `PhoneAppsView.swift` and `PhoneMirrorView.swift` are never used in the window. VERIFIED: nothing creates `PhoneAppsView`; `PhoneMirrorView` is only used inside `PhoneAppsView.swift:381`. Ignore them.
 - **Tags.** [V] means read in code. [I] means inferred.

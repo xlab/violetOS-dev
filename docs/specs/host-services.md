@@ -1,9 +1,9 @@
 # Host-side services of the VioletOS emulator, for a JavaScript re-implementation
 
 Status: all sections written, from reading the sources. Nothing here was run against a booting guest. Checked by running: the root key snippet (4.2) against
-tools/root_key.py, the offline app recipe (3) against a copy of the runtime's parser rules, the DBL1 value and the VBM1 record in the prebuilt qemu64.bin. The JS in 1.8 is untested. Paths without a prefix are in the private tree
-`/Users/xlab/Developer/VioletOS` (matches the PREBUILT image); `up:` = upstream
-`/Users/xlab/dev/xlab/violetos-dev/VioletOS` (3ffe268b); `mac/` = `companion/mac/VioletAgent/`.
+tools/root_key.py, the offline app recipe (3) against a copy of the runtime's parser rules, the DBL1 value and the VBM1 record in the prebuilt qemu64.bin. The JS in 1.8 is untested. Paths without a prefix are in
+VioletOS at commit 0b23070 (branch `codex/dead-west-121`), which matches the PREBUILT image; `up:` = upstream,
+`main` at 3ffe268b, the checkout in `VioletOS/`; `mac/` = `companion/mac/VioletAgent/`.
 
 Conventions
 - Guest RAM is `0x40000000 .. 0x7fffffff` (1 GiB). File/ArrayBuffer offset = PA - 0x40000000.
@@ -330,7 +330,7 @@ SDK screen (INFERRED); with no `apps/home` in it `start_home` returns silently (
   folders are made as needed; mode type bits 0100000 file, 0120000 symlink, 0040000 folder.
 - **Contents of the prebuilt**: 627 entries. `apps/*` (home + 23 titled apps: abi64 agent arcade bitchat c64 calculator chess community
   compass health hypernova ladybird maps meld missions moonlander music myviolet notes pixels recorder settings store), `apps/.home`,
-  `apps/.manifests`, `bin/` (toybox/busybox-type tools, python3 of 11 MB), `lib/python3.12`, `etc/` (fonts, marks/*.bin icons, CA certificates,
+  `apps/.manifests`, `bin/` (only python3, 11 MB), `lib/python3.12`, `etc/` (fonts, marks/*.bin icons, CA certificates,
   map, `resolv.conf` = nameserver 10.0.0.53, `violet-commit` = fcea1256d139b3f330c15e472c7512f4f596230a).
 - **Verified boot does not cover it.** The VBM1 record at file offset 0x80c4a8 of qemu64.bin has apps_len 0 and flags 0 (target "QEMU", kernel_len
   2,482,176, root_len 1,572,864), so any initfs is accepted. The kernel and root task in qemu64.bin ARE signed: do not patch that file.
@@ -667,10 +667,10 @@ For TinyARM:
 
 Smallest set that should reach Home: qemu64.bin + initfs + zeroed RAM + DBL1 + VSHM headers + a timer with jitter; slots 0, 8, 16, 24 answering DeviceID 0.
 
-## 10. Private tree against upstream (this topic)
+## 10. 0b23070 against upstream (this topic)
 
 Same bytes: net_relay.py, test_net_layout.py, emulator_push.py, root_key.py, boot_manifest.py, supervisor.c, shm.rs, shm_ring.rs, appstore.rs, bundle.rs, hotswap.rs, resume.rs, audio.rs, vaud.rs, camera.rs and the Swift files EmulatorNetRelay, EmulatorAudioEngine, EmulatorShmRing, EmulatorCPIO, EmulatorOSStore, EmulatorSnapshot,
-BundledEmulator, LocalRelayServer. Different: tools/build_initfs.py (upstream adds wireguard and an optional cell meter for the play board), runtime/open/{device,lifecycle,manifest,mod,net,netlink,overlay,syscall,sysui,timesync,trusted_ui,vfs,wifi}.rs (upstream adds a VPN mailbox, `usb-serial` capability; private adds keep_agent).
+BundledEmulator, LocalRelayServer. Different: tools/build_initfs.py (upstream adds wireguard and an optional cell meter for the play board), runtime/open/{device,lifecycle,manifest,mod,net,netlink,overlay,syscall,sysui,timesync,trusted_ui,vfs,wifi}.rs (upstream adds a VPN mailbox, `usb-serial` capability; 0b23070 adds keep_agent).
 None of these changes a layout in this document.
 
 ## 11. Open questions and risks

@@ -1,6 +1,6 @@
 # A shell on the phone for a browser terminal, without rebuilding qemu64.bin
 
-Paths without a prefix are in the private tree `/Users/xlab/Developer/VioletOS` (the tree that matches the prebuilt image).
+Paths without a prefix are in VioletOS at commit 0b23070 (branch `codex/dead-west-121`), the tree that matches the prebuilt image.
 "INFERRED" = not confirmed by reading the code that decides it, or not run. **Nothing here was run in a guest**: there is no
 QEMU on this Mac's PATH and the build target is not installed (section 7). Everything else was read in source or measured in
 the image file. All integers in shared memory and in the protocol are little-endian. PA = guest physical address;
@@ -642,6 +642,6 @@ If the OS is ever rebuilt, the smallest useful change is a pty pair in runtime/o
 3. `LAUNCH_APP` takes the screen for a moment. If that is visible, launch while the boot screen or the lock screen still covers it, or use plan B (6.4).
 4. A pane's external commands compete with the user's apps for 12 slots; `system` makes `vsh` close background apps, which the user may notice as a cold start.
 5. The Rust std on musl must choose posix_spawn; if a log shows EAGAIN on every spawn with full slots, call `libc::posix_spawn` directly.
-6. Which commit the image was built from is stated differently in the notes (`/etc/violet-commit` in the archive says fcea1256...). The strings found in qemu64.bin agree with the private tree;
+6. Which commit the image was built from is stated differently in the notes (`/etc/violet-commit` in the archive says fcea1256...). The strings found in qemu64.bin agree with 0b23070;
    sockets.rs, shm*.rs, loopback.rs, elf.rs, fs.rs, linux.rs and enter64.rs are the same in both trees, so this file does not depend on it.
 7. Latency: a key goes page, relay pass, up to 4 ms of sleep (30 ms when idle), bridge, `vsh`, bridge, relay pass. If typing feels slow, lower 4 to 2 ms first.
