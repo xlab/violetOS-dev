@@ -1,0 +1,124 @@
+import type {StartVm, VmExit, VmHandle} from '../machine/types';
+
+const RING_BYTES = 64 * 1024;
+
+/** tinyarm's machine_info.zig */
+const INFO_MAGIC = 0x4d524154; // 'TARM'
+const RUNNING = 1;
+
+type FromWorker =
+  | {type: 'progress'; text: string; fraction: number | null}
+  | {type: 'notice'; message: string}
+  | {type: 'machine'; memory: WebAssembly.Memory; info: number}
+  | {type: 'serial'; bytes: Uint8Array}
+  | {type: 'stderr'; text: string}
+  | {type: 'exit'; code: number}
+  | {type: 'failed'; message: string; stack?: string};
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/** For development: `?image=NAME` boots packs/NAME, `?no-jit` interprets (slow, but
+ *  tells a translator bug from any other), `?vm-env=A=1,B=2` sets TinyARM's variables. */
+function query(name: string): string | null {
+  return new URLSearchParams(location.search).get(name);
+}
+
+export const startVm: StartVm = async options => {
+  if (!crossOriginIsolated) throw new Error('This page needs cross-origin isolation (COOP and COEP headers) to run the phone.');
+  const ring = new SharedArrayBuffer(8 + RING_BYTES);
+  const worker = new Worker('/vm/vm-worker.js', {name: 'violetos-core0'});
+  let end!: (exit: VmExit) => void;
+  const exited = new Promise<VmExit>(resolve => (end = resolve));
+  const finish = (exit: VmExit) => {
+    worker.terminate();
+    end(exit);
+  };
+
+  const machine = new Promise<{memory: WebAssembly.Memory; info: number}>(resolve => {
+    worker.onmessage = ({data}: MessageEvent<FromWorker>) => {
+      switch (data.type) {
+        case 'progress':
+          options.onProgress({text: data.text, fraction: data.fraction});
+          break;
+        case 'machine':
+          resolve(data);
+          break;
+        case 'serial':
+          options.onSerial(data.bytes);
+          break;
+        case 'stderr':
+          console.warn('tinyarm:', data.text.trimEnd());
+          break;
+        case 'notice':
+          console.warn(data.message);
+          break;
+        case 'exit':
+          finish(data.code === 0 ? {reason: 'halted', message: ''} : {reason: 'failed', message: `The emulator ended with status ${data.code}.`});
+          break;
+        case 'failed':
+          console.error(data.stack ?? data.message);
+          finish({reason: 'failed', message: data.message});
+          break;
+      }
+    };
+    worker.onerror = event => finish({reason: 'failed', message: event.message || 'The emulator could not start.'});
+  });
+
+  worker.postMessage({
+    manifestUrl: new URL(`/packs/${query('image') ?? 'violetos'}/manifest.json`, location.href).href,
+    wasmUrl: '/vm/tinyarm.wasm',
+    words: options.words,
+    ring,
+    jit: query('no-jit') === null,
+    env: (query('vm-env') ?? '').split(',').filter(Boolean),
+  });
+
+  const ended = exited.then(({message}) => {
+    throw new Error(message || 'The phone stopped while it was starting.');
+  });
+  ended.catch(() => {});
+  const {memory, info} = await Promise.race([machine, ended]);
+  const place = await Promise.race([whenRunning(memory, info), ended]);
+
+  const handle: VmHandle = {
+    ram: {buffer: place.buffer, offset: place.ramOffset, base: place.ramBase, size: place.ramSize},
+    uart0: {ring, wake: {buffer: place.buffer, offset: place.wake}},
+    exited,
+    async stop() {
+      finish({reason: 'stopped', message: ''});
+    },
+  };
+  return handle;
+};
+
+/** Core 0 fills in the record once the images are in RAM, and tells nobody. */
+async function whenRunning(memory: WebAssembly.Memory, info: number) {
+  for (;;) {
+    // The memory grows while TinyARM starts, and an old buffer ends where it ended.
+    const buffer = memory.buffer as unknown as SharedArrayBuffer;
+    const words = new Int32Array(buffer, info, 12);
+    if (Atomics.load(words, 2) === RUNNING) {
+      const wide = new BigUint64Array(buffer, info + 16, 4);
+      const [ramBase, ramSize, ramOffset, wake] = [...wide].map(Number);
+      if (words[0] !== INFO_MAGIC || words[1] !== 1) throw new Error('The page and its emulator do not match. Run `make tinyarm`.');
+      if (ramOffset + ramSize <= buffer.byteLength) return {buffer, ramBase, ramSize, ramOffset, wake};
+    }
+    await sleep(10);
+  }
+}
+
+/** Only while no VM runs: the disk is locked until its worker is gone. */
+export async function eraseDisk(): Promise<void> {
+  const root = await navigator.storage.getDirectory();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await root.removeEntry('violetos-disk', {recursive: true});
+      return;
+    } catch (error) {
+      const {name} = error as DOMException;
+      if (name === 'NotFoundError') return;
+      if (attempt === 40) throw error;
+      await sleep(50);
+    }
+  }
+}

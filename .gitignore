@@ -1,0 +1,22 @@
+node_modules/
+.pnpm-store/
+dist/
+target/
+.zig-cache/
+zig-out/
+
+# Built or downloaded, never committed
+packs/
+webapp/public/vm/tinyarm.wasm
+webapp/public/vm/tinyarm-build.json
+webapp/public/vm/tinyarm-jit.js
+webapp/public/vm/tinyarm-cpu-worker.js
+webapp/public/vm/browser_wasi_shim/
+
+# Checkouts of their own
+VioletOS/
+vendor/
+
+.DS_Store
+.env*
+__pycache__/
