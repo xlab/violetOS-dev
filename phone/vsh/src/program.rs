@@ -1,0 +1,366 @@
+//! Programs outside the shell: finding them, starting them, and joining their
+//! pipes to the pane. Each takes one of the phone's few app slots.
+
+use crate::job::Job;
+use crate::shell::{Shell, why};
+use crate::streams::{Input, Output, Streams, pipe};
+use crate::tty::Tty;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const BUSYBOX: &str = "/bin/busybox";
+const NOT_FOUND: i32 = 127;
+const NOT_RUNNABLE: i32 = 126;
+
+enum Found {
+    /// A program, and arguments that go before the user's.
+    Program(PathBuf, Vec<String>),
+    /// A shell script: this shell reads it. The phone has no /bin/sh.
+    Script(PathBuf),
+}
+
+impl Shell {
+    pub fn external(&mut self, words: &[String], io: &Streams) -> i32 {
+        let name = &words[0];
+        match self.find(name) {
+            Ok(Found::Script(path)) => self.script(&path, words, io),
+            Ok(Found::Program(path, before)) => {
+                let mut arguments = before;
+                arguments.extend_from_slice(&words[1..]);
+                let console = arguments.is_empty() && name.ends_with("python3") && matches!(io.input, Input::Tty(_));
+                if console {
+                    // Its input is a pipe, so it would not greet or prompt by itself.
+                    arguments = vec!["-i".into(), "-u".into()];
+                }
+                self.start(name, &path, &arguments, console, io).unwrap_or_else(|error| {
+                    let what = match error.raw_os_error() {
+                        Some(libc::EAGAIN) => "the phone has no free app slot".into(),
+                        _ => why(&error),
+                    };
+                    self.complain(io, &format!("{name}: {what}"));
+                    NOT_RUNNABLE
+                })
+            }
+            Err((status, what)) => {
+                self.complain(io, &format!("{name}: {what}"));
+                status
+            }
+        }
+    }
+
+    /// Runs a file of shell commands with its own arguments; variables stay in it.
+    pub fn script(&mut self, path: &Path, words: &[String], io: &Streams) -> i32 {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.complain(io, &format!("{}: {}", words[0], why(&error)));
+                return NOT_RUNNABLE;
+            }
+        };
+        let mut shell = self.clone();
+        shell.arguments = words.to_vec();
+        let status = shell.run_text(&text, io);
+        if let Some(crate::shell::Leave::Exit(status)) = shell.leave { status } else { status }
+    }
+
+    /// Where a bare name is found, for `which` too.
+    pub fn search(&self, name: &str) -> Option<PathBuf> {
+        let folders = self.get("PATH").unwrap_or("/bin").split(':');
+        folders.map(|folder| self.path(folder).join(name)).find(|path| path.is_file())
+    }
+
+    fn find(&self, name: &str) -> Result<Found, (i32, String)> {
+        let path = if name.contains('/') {
+            self.path(name)
+        } else if let Some(path) = self.search(name) {
+            path
+        } else if Path::new(BUSYBOX).exists() {
+            return Ok(Found::Program(BUSYBOX.into(), vec![name.into()]));
+        } else {
+            return Err((NOT_FOUND, "not found".into()));
+        };
+        if path.is_dir() {
+            return Err((NOT_RUNNABLE, "is a folder".into()));
+        }
+        let mut head = Vec::new();
+        let opened = File::open(&path).and_then(|file| file.take(256).read_to_end(&mut head));
+        opened.map_err(|error| (if error.kind() == ErrorKind::NotFound { NOT_FOUND } else { NOT_RUNNABLE }, why(&error)))?;
+        if head.contains(&0) {
+            return if path.starts_with("/data") {
+                Err((NOT_RUNNABLE, "the phone runs no programs from /data; copy it to /tmp".into()))
+            } else {
+                Ok(Found::Program(path, Vec::new()))
+            };
+        }
+        let Some(line) = head.strip_prefix(b"#!") else {
+            return Ok(Found::Script(path));
+        };
+        // The phone would read this line itself, but not for a file in /data, and it has neither sh nor env.
+        let line = String::from_utf8_lossy(line.split(|&byte| byte == b'\n').next().unwrap_or(line)).into_owned();
+        let mut words = line.split_whitespace().skip_while(|word| word.ends_with("/env")).map(String::from);
+        let interpreter = words.next().unwrap_or_default();
+        let base = interpreter.rsplit('/').next().unwrap_or_default();
+        if matches!(base, "sh" | "bash" | "ash" | "dash" | "vsh") {
+            return Ok(Found::Script(path));
+        }
+        let Some(program) = Some(PathBuf::from(&interpreter)).filter(|path| path.is_file()).or_else(|| self.search(base)) else {
+            return Err((NOT_RUNNABLE, format!("the phone has no {interpreter}")));
+        };
+        Ok(Found::Program(program, words.chain([path.to_string_lossy().into_owned()]).collect()))
+    }
+
+    fn start(&self, name: &str, path: &Path, arguments: &[String], console: bool, io: &Streams) -> std::io::Result<i32> {
+        let mut command = Command::new(path);
+        command.args(arguments).env_clear();
+        command.envs(self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (name, &variable.value)));
+        let (cols, rows) = self.tty.size();
+        command.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string());
+
+        let mut typing = None;
+        match &io.input {
+            Input::Empty => command.stdin(Stdio::null()),
+            Input::File(file) => command.stdin(file.try_clone()?),
+            Input::Tty(tty) => {
+                let (reader, writer) = pipe()?;
+                command.stdin(reader.try_clone()?);
+                typing = Some((tty.clone(), reader, writer));
+                &mut command
+            }
+        };
+        let (out, out_pipe) = sink(&io.out)?;
+        let (err, err_pipe) = if io.err.is(&io.out) { (out.try_clone()?, None) } else { sink(&io.err)? };
+        command.stdout(out).stderr(err);
+
+        let mut child = spawn(&mut command, &self.cwd)?;
+        // Our ends of the pipes go with it: the program's must be the last.
+        drop(command);
+        let pid = child.id() as i32;
+        io.job.add(pid);
+        let pumps: Vec<Pump> = [(out_pipe, &io.out), (err_pipe, &io.err)]
+            .into_iter()
+            .filter_map(|(pipe, to)| Some(Pump::start(pipe?, to.clone(), io.job.clone())))
+            .collect();
+        let typing = typing.map(|(tty, reader, writer)| Typing::start(name, console, tty, &io.job, reader, writer));
+
+        let status = child.wait();
+        io.job.remove(pid);
+        if let Some(typing) = typing {
+            typing.stop();
+        }
+        for pump in pumps {
+            pump.drain();
+        }
+        let status = status?;
+        let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+        if status.signal() == Some(libc::SIGKILL) && !io.job.is_cancelled() {
+            self.complain(io, &format!("{name}: closed by the phone, which needed its app slot or its memory"));
+        }
+        if status.code().is_some() {
+            io.job.resume();
+        }
+        Ok(code)
+    }
+}
+
+/// What a program writes to, and our end when it is not a file by itself.
+fn sink(to: &Output) -> std::io::Result<(File, Option<File>)> {
+    if let Output::File(file) = to {
+        return Ok((file.try_clone()?, None));
+    }
+    let (reader, writer) = pipe()?;
+    Ok((writer, Some(reader)))
+}
+
+/// Nothing that would make std fork instead of posix_spawn (`current_dir`,
+/// `pre_exec`): a fork needs a free app slot, a spawn may take one from an app
+/// in the background. So the folder is set for the whole process meanwhile.
+fn spawn(command: &mut Command, folder: &str) -> std::io::Result<Child> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _lock = ONE_AT_A_TIME.lock().unwrap();
+    std::env::set_current_dir(folder)?;
+    let child = command.spawn();
+    let _ = std::env::set_current_dir("/");
+    child
+}
+
+/// Copies a program's output to the pane.
+struct Pump {
+    done: Receiver<()>,
+    /// Waiting for the program to write.
+    idle: Arc<AtomicBool>,
+    pipe: Arc<File>,
+}
+
+impl Pump {
+    fn start(pipe: File, to: Output, job: Arc<Job>) -> Pump {
+        let (finished, done) = channel();
+        let idle = Arc::new(AtomicBool::new(false));
+        let pump = Pump { done, idle: idle.clone(), pipe: Arc::new(pipe) };
+        let pipe = pump.pipe.clone();
+        thread::spawn(move || {
+            let mut buffer = [0; 8192];
+            loop {
+                idle.store(true, SeqCst);
+                let count = (&*pipe).read(&mut buffer).unwrap_or(0);
+                idle.store(false, SeqCst);
+                job.answer();
+                if count == 0 || to.write(&buffer[..count], None).is_err() {
+                    break;
+                }
+            }
+            let _ = finished.send(());
+        });
+        pump
+    }
+
+    /// The program ended: waits for the rest of its output. A process it left
+    /// behind may hold the pipe open for ever, so an empty pipe is enough.
+    fn drain(self) {
+        let mut quiet = 0;
+        while quiet < 3 {
+            if self.done.recv_timeout(Duration::from_millis(10)) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+            quiet = if self.idle.load(SeqCst) && waiting(&self.pipe) == 0 { quiet + 1 } else { 0 };
+        }
+    }
+}
+
+/// Bytes in a pipe.
+fn waiting(pipe: &File) -> i32 {
+    let mut count = 0;
+    unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut count) };
+    count
+}
+
+/// The phone does not end a program's wait in the system for a signal that the
+/// program handles itself, as python3 does with ^C. After this long without an
+/// answer an empty line wakes Python's prompt.
+const NUDGE_AFTER: Duration = Duration::from_millis(300);
+/// And after this long the user is told what to do about the others.
+const TELL_AFTER: Duration = Duration::from_millis(1500);
+
+/// Gives a program the lines typed while it runs, and sees to it that ^C works.
+struct Typing {
+    tty: Arc<Tty>,
+    job: Arc<Job>,
+    pipe: Arc<StdinPipe>,
+    feeder: JoinHandle<Vec<u8>>,
+    minder: JoinHandle<()>,
+}
+
+/// Our side of a program's standard input.
+struct StdinPipe {
+    /// The program is Python's prompt, where an empty line does nothing. Another
+    /// program could take one for an answer.
+    console: bool,
+    /// Kept to take back what the program did not read.
+    reader: File,
+    /// None after ^D.
+    writer: Mutex<Option<File>>,
+    nudged: AtomicBool,
+    ended: AtomicBool,
+}
+
+impl Typing {
+    fn start(name: &str, console: bool, tty: Arc<Tty>, job: &Arc<Job>, reader: File, writer: File) -> Typing {
+        // The reading end stays open here, so a full pipe would never fail.
+        set_nonblocking(&writer);
+        let pipe = Arc::new(StdinPipe { console, reader, writer: Mutex::new(Some(writer)), nudged: false.into(), ended: false.into() });
+        let feeder = thread::spawn({
+            let (tty, pipe) = (tty.clone(), pipe.clone());
+            move || pipe.feed(&tty)
+        });
+        let minder = thread::spawn({
+            let (tty, pipe, job, name) = (tty.clone(), pipe.clone(), job.clone(), name.to_string());
+            move || pipe.mind(&name, &tty, &job)
+        });
+        Typing { tty, job: job.clone(), pipe, feeder, minder }
+    }
+
+    fn stop(self) {
+        self.pipe.ended.store(true, SeqCst);
+        self.tty.wake();
+        self.job.wake();
+        let unsent = self.feeder.join().unwrap_or_default();
+        let _ = self.minder.join();
+        let mut unread = self.pipe.unread();
+        unread.extend(unsent);
+        self.tty.unread(&unread);
+    }
+}
+
+impl StdinPipe {
+    fn has_ended(&self) -> bool {
+        self.ended.load(SeqCst)
+    }
+
+    fn write(&self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.writer.lock().unwrap().as_mut().map_or(Ok(bytes.len()), |file| file.write(bytes))
+    }
+
+    /// Returns what could not be written before the program ended.
+    fn feed(&self, tty: &Tty) -> Vec<u8> {
+        let mut buffer = [0; 4096];
+        loop {
+            let Ok(count @ 1..) = tty.read(&mut buffer, || self.has_ended()) else {
+                *self.writer.lock().unwrap() = None;
+                return Vec::new();
+            };
+            let mut rest = &buffer[..count];
+            while !rest.is_empty() {
+                match self.write(rest) {
+                    Ok(count) => rest = &rest[count..],
+                    Err(_) if self.has_ended() => return rest.to_vec(),
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        }
+    }
+
+    fn mind(&self, name: &str, tty: &Tty, job: &Job) {
+        let stop = || self.has_ended();
+        while let Some(since) = job.next_interrupt(stop) {
+            if self.console && job.is_unanswered(since, NUDGE_AFTER, stop) && waiting(&self.reader) == 0 {
+                self.nudged.store(true, SeqCst);
+                let _ = self.write(b"\n");
+            }
+            if job.is_unanswered(since, TELL_AFTER, stop) {
+                let _ = tty.write(format!("\n{name} still runs; ^C again ends it\n").as_bytes(), Some(job));
+            }
+            while job.is_unanswered(since, since.elapsed() + Duration::from_secs(60), stop) {}
+        }
+    }
+
+    /// What the program left, without the line that was never typed.
+    fn unread(&self) -> Vec<u8> {
+        set_nonblocking(&self.reader);
+        let mut left = Vec::new();
+        let _ = (&self.reader).read_to_end(&mut left);
+        if self.nudged.load(SeqCst)
+            && let Some(at) = (0..left.len()).find(|&at| left[at] == b'\n' && (at == 0 || left[at - 1] == b'\n'))
+        {
+            left.remove(at);
+        }
+        left
+    }
+}
+
+fn set_nonblocking(file: &File) {
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+}
+
+/// Signals every process of a job that is not in front, and wakes its built-ins.
+pub fn signal(job: &Job, tty: &Tty, signal: i32) {
+    job.signal(signal);
+    tty.wake();
+}

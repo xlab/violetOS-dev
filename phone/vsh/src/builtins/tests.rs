@@ -1,0 +1,70 @@
+use crate::testing::{folder, run_in, shell};
+
+fn check(name: &str, lines: &[(&str, i32, &str)]) {
+    let mut shell = shell(&folder(name));
+    for (line, status, output) in lines {
+        let (code, out, err) = run_in(&mut shell, line);
+        assert_eq!((code, format!("{out}{err}").as_str()), (*status, *output), "{line}");
+    }
+}
+
+#[test]
+fn text() {
+    check("text", &[
+        ("printf 'b 2\\na 10\\nc 1\\na 10' > f; sort f | uniq -c", 0, "      2 a 10\n      1 b 2\n      1 c 1\n"),
+        ("sort -k2n f | head -1; sort -rn -k 2 f | tail -1; sort -u f | wc -l", 0, "c 1\nc 1\n3\n"),
+        ("wc f; wc -c < f", 0, "       3       8      17 f\n17\n"),
+        ("tail -n +3 f; echo; tail -c 4 f; echo; head -c 3 f; head -n0 f", 0, "c 1\na 10\na 10\nb 2"),
+        ("cut -d ' ' -f 2 f | tr '\\n' ,; cut -c 1,3- f | head -1", 0, "2,10,1,10,b2\n"),
+        ("echo 'aabb  CC' | tr -s 'ab '; echo Hi | tr '[:upper:]' '[:lower:]'; echo a-b | tr -d a-; echo x1y | tr -c '0-9\\n' _", 0, "ab CC\nhi\nb\n_1_\n"),
+        ("printf 'a\\142\\0\\377' | xxd", 0, "00000000: 6162 00ff                                ab..\n"),
+        ("echo hi | tee a b | cat - a; cat b", 0, "hi\nhi\nhi\n"),
+        ("printf '%05.1f|%-4s|%x|%3d%%\\n' 2.25 ab 255 7", 0, "002.2|ab  |ff|  7%\n"),
+        ("printf '%s-%s\\n' a b c", 0, "a-b\nc-\n"),
+        ("echo -e 'a\\tb\\x21\\c'; echo -n x", 0, "a\tb!\\c\nx"),
+    ]);
+}
+
+#[test]
+fn searching() {
+    check("searching", &[
+        ("mkdir -p d/e; printf 'one\\nTwo two\\nthree\\n' > d/f; echo two > d/e/g; printf 'two\\0' > d/z", 0, ""),
+        ("grep two d/f; grep -c two d/f d/e/g; grep -il TWO d/f d/e/g", 0, "Two two\nd/f:1\nd/e/g:1\nd/f\nd/e/g\n"),
+        ("grep -rn two d", 0, "d/e/g:1:two\nd/f:2:Two two\nd/z matches, and is not text\n"),
+        ("grep -on 'o\\{0,1\\}[nt]' d/f", 0, "1:on\n2:t\n3:t\n"),
+        ("grep -E 'one|three' d/f | grep -F -e e. ; echo $?; grep '(' d/f; grep -E '(' d/f > /dev/null; echo $?", 0, "1\n1\ngrep: (: parentheses not balanced\n"),
+        ("grep -w tw d/f; echo two-tw | grep -wo tw; grep -vc e d/f", 0, "tw\n1\n"),
+        ("find d; find d -type f -name 'f*'; find d -maxdepth 1 -type d; find . -iname 'E*' -type d", 0, "d\nd/e\nd/e/g\nd/f\nd/z\nd/f\nd\nd/e\n./d/e\n"),
+        ("find d -type f -size +5c; find nowhere", 1, "d/f\nfind: nowhere: No such file or directory\n"),
+    ]);
+}
+
+#[test]
+fn files() {
+    check("files", &[
+        ("mkdir a a/b; echo x > a/b/c; echo longer > 'a/d e'; ls a; ls -d a; ls -R a", 0, "b\nd e\na\na:\nb\nd e\n\na/b:\nc\n"),
+        ("mkdir a; mkdir a/x/y; mkdir -p a/x/y && ls a/x", 0, "y\nmkdir: a: File exists\nmkdir: a/x/y: No such file or directory\n"),
+        ("cp a t; cp -r a t; cat t/b/c; cp -r a t; ls t; cp -r t t/u", 1, "x\na\nb\nd e\nx\ncp: a: is a folder; -r copies it\ncp: t: cannot be copied into itself\n"),
+        ("mv t/b/c moved; cat moved; mv moved a t; ls t/a t/moved; mv nothing here", 1, "x\nt/moved\n\nt/a:\nb\nd e\nx\nmv: a: Directory not empty\nmv: nothing: No such file or directory\n"),
+        ("rm t; rm -r t; ls; rm -f gone; rm gone; rm -r a", 0, "a\nrm: t: is a folder; -r removes it\nrm: gone: No such file or directory\n"),
+        ("printf 12345 > n; ls -l n | cut -d ' ' -f 1,2; ls -S1 . ; stat n | grep -o '5 bytes'", 0, "-rw-r--r-- 5\nn\n5 bytes\n"),
+        ("mkdir s; head -c 3000 /dev/zero > s/x; du s; du -h s; sha256sum n", 0, "3       s\n2.9K    s\n5994471abb01112afcc18159f6cc74b4f511b99806da59b3caf5a9c173cacfc5  n\n"),
+        ("touch q; [ -f q -a ! -s q ] && echo empty; rmdir s", 1, "empty\nrmdir: s: Directory not empty\n"),
+    ]);
+}
+
+#[test]
+fn session() {
+    check("session", &[
+        ("cd nowhere; cd /usr/./bin/..; pwd; cd - > /dev/null; cd -", 0, "/usr\n/usr\ncd: nowhere: No such file or directory\n"),
+        ("alias hi='echo hello |'; alias hi; unalias hi; hi", 127, "hi='echo hello |'\nhi: not found\n"),
+        ("which cd cat; which nosuch", 1, "cd: in the shell\ncat: in the shell\n"),
+        ("TZ=UTC0 date +%Z; TZ=CET-1 date +%z", 0, "UTC\n+0100\n"),
+        ("sleep x; sleep 0.01 && echo ok", 0, "ok\nsleep: needs a number of seconds\n"),
+        ("printf 'a b  c\\nrest\\n' | { read x y; echo \"$y,$x\"; cat; }", 0, "b  c,a\nrest\n"),
+        ("sh -c 'echo $0 $1; exit 4' me you; echo $?", 0, "me you\n4\n"),
+        ("ls -Z", 1, "ls: no option -Z\n"),
+        ("[ 1 -lt 2 -a a != b ] && test ! -e /nowhere && echo yes; [ 1 -lt x ]; [ a", 1, "yes\n[: x is not a number\n[: needs a ] at the end\n"),
+        ("help cut", 0, "cut -d CHARACTER -f LIST | -c LIST  [FILE]..\n"),
+    ]);
+}

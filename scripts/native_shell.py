@@ -1,0 +1,139 @@
+"""The host's end of the phone's shell: frames over one TCP connection that
+/apps/vsh opens (docs/specs/shell.md 8.3)."""
+import queue, socket, struct, threading, time
+
+HELLO, OPEN, OPENED, DATA, RESIZE, SIGNAL, CLOSE, EXIT, PING, CREDIT, HOSTREQ = range(1, 12)
+MAGIC = 0x3148_5356
+
+
+class Pane:
+    def __init__(self, shell, number):
+        self.shell, self.number = shell, number
+        self.output = b""
+        self.status = None
+        self.changed = threading.Condition()
+
+    def type(self, data):
+        self.shell.send(DATA, self.number, data if isinstance(data, bytes) else data.encode())
+
+    def resize(self, cols, rows):
+        self.shell.send(RESIZE, self.number, struct.pack("<HH", cols, rows))
+
+    def signal(self, number):
+        self.shell.send(SIGNAL, self.number, bytes([number]))
+
+    def close(self):
+        self.shell.send(CLOSE, self.number)
+
+    def wait(self, test, seconds):
+        """Waits until test(self) is true; False when it stays false or the pane ends first."""
+        end = time.monotonic() + seconds
+        with self.changed:
+            while not test(self):
+                if self.status is not None or not self.changed.wait(end - time.monotonic()):
+                    return bool(test(self))
+            return True
+
+    def expect(self, text, seconds=20):
+        """Takes the output up to and with `text`, and returns it."""
+        text = text.encode()
+        if not self.wait(lambda pane: text in pane.output, seconds):
+            raise TimeoutError(f"pane {self.number}: no {text!r} in {self.output!r} (status {self.status})")
+        with self.changed:
+            at = self.output.index(text) + len(text)
+            taken, self.output = self.output[:at], self.output[at:]
+        return taken.decode(errors="replace")
+
+
+class Shell:
+    """Listens on 127.0.0.1:port. One phone at a time: a new connection replaces the old."""
+
+    def __init__(self, port, note, host_request):
+        self.note, self.host_request = note, host_request
+        self.connected = threading.Event()
+        self.pings = 0
+        self.panes, self.next = {}, 1
+        self.connection = None
+        self.lock = threading.Lock()
+        self.requests = queue.Queue()
+        self.listener = socket.create_server(("127.0.0.1", port))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+        threading.Thread(target=self.serve_requests, daemon=True).start()
+
+    def accept(self):
+        while True:
+            connection, _ = self.listener.accept()
+            if self.connection:
+                self.connection.close()
+            self.connection = connection
+            threading.Thread(target=self.serve, args=(connection,), daemon=True).start()
+
+    def serve(self, connection):
+        try:
+            stream = connection.makefile("rb")
+            while head := stream.read(8):
+                kind, _, pane, size = struct.unpack("<BBHI", head)
+                if size > 4096:
+                    raise ValueError(f"a frame of {size} bytes")
+                self.frame(kind, pane, stream.read(size))
+        except (OSError, ValueError, struct.error) as error:
+            self.note(f"shell: {error}")
+        self.connected.clear()
+        self.note("shell: the phone hung up")
+        for pane in list(self.panes.values()):
+            self.finish(pane, -1)
+
+    def serve_requests(self):
+        while True:
+            self.host_request(self.requests.get())
+
+    def frame(self, kind, number, payload):
+        pane = self.panes.get(number)
+        if kind == HELLO:
+            magic, version, _, pid = struct.unpack_from("<IHHI", payload)
+            if (magic, version) != (MAGIC, 1):
+                raise ValueError(f"not a shell: {payload!r}")
+            self.note(f"shell: pid {pid}, {payload[12:].decode(errors='replace')}")
+            self.send(HELLO, 0, struct.pack("<IHHI", MAGIC, 1, 0, 0))
+            self.connected.set()
+        elif kind == PING:
+            self.pings = struct.unpack("<Q", payload)[0]
+        elif kind == HOSTREQ:
+            self.requests.put(payload.decode())
+        elif pane and kind == DATA:
+            with pane.changed:
+                pane.output += payload
+                pane.changed.notify_all()
+            self.send(CREDIT, number, struct.pack("<I", len(payload)))
+        elif pane and kind == OPENED and struct.unpack("<I", payload)[0]:
+            self.finish(pane, -struct.unpack("<I", payload)[0])
+        elif pane and kind == EXIT:
+            self.finish(pane, struct.unpack("<i", payload)[0])
+
+    def finish(self, pane, status):
+        del self.panes[pane.number]
+        with pane.changed:
+            pane.status = status
+            pane.changed.notify_all()
+
+    def send(self, kind, pane, payload=b""):
+        with self.lock:
+            self.connection.sendall(struct.pack("<BBHI", kind, 0, pane, len(payload)) + payload)
+
+    def open(self, command="", cols=80, rows=24, term="xterm-256color"):
+        pane = Pane(self, self.next)
+        self.next += 1
+        self.panes[pane.number] = pane
+        payload = struct.pack("<HH", cols, rows)
+        for text in (term, command) if command else (term,):
+            payload += struct.pack("<H", len(text.encode())) + text.encode()
+        self.send(OPEN, pane.number, payload)
+        return pane
+
+    def run(self, command, seconds=120):
+        """(exit status, output) of one command line."""
+        pane = self.open(command)
+        if not pane.wait(lambda pane: pane.status is not None, seconds):
+            raise SystemExit(f"{command!r} still runs after {seconds} s: {pane.output!r}")
+        return pane.status, pane.output.replace(b"\r\n", b"\n")

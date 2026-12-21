@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Boots the packed image in the native tinyarm and uses the phone's shell as a
+terminal would: what each step expects was printed by the phone itself.
+
+  scripts/test-shell.py --state DIR [--tinyarm FILE] [--idle SECONDS] [--only NAME]...
+
+Needs packs/violetos (scripts/pack.mjs). Every step runs in the same boot.
+"""
+import sys, time
+
+sys.dont_write_bytecode = True
+import native  # noqa: E402
+
+PROMPT = "$ \x1b]133;B\x07"
+STEPS = []
+
+
+def step(function):
+    STEPS.append(function)
+    return function
+
+
+def equal(seen, wanted):
+    if seen != wanted:
+        raise AssertionError(f"wanted {wanted!r}\n  got {seen!r}")
+
+
+def contains(text, *parts):
+    for part in parts:
+        if part not in text:
+            raise AssertionError(f"no {part!r} in {text!r}")
+
+
+def run(machine, line, seconds=60):
+    status, output = machine.shell.run(line, seconds)
+    return status, output.decode(errors="replace")
+
+
+def session(machine, cols=80, rows=24):
+    pane = machine.shell.open(cols=cols, rows=rows)
+    pane.expect(PROMPT)
+    return pane
+
+
+def command(pane, line, seconds=60):
+    """What a typed command printed, without its echo, and its status."""
+    pane.type(line + "\r")
+    pane.expect("\x1b]133;C;", seconds)
+    pane.expect("\x07")
+    output = pane.expect("\x1b]133;D;", seconds).removesuffix("\x1b]133;D;")
+    status = int(pane.expect("\x07")[:-1])
+    pane.expect(PROMPT)
+    return status, output
+
+
+@step
+def built_ins(machine):
+    equal(run(machine, "echo hello; echo $((" + "1"), (2, "$(( )) is not supported; python3 -c does sums\n"))
+    equal(run(machine, "echo hello  'from  the' phone"), (0, "hello from  the phone\n"))
+    contains(run(machine, "uname -a")[1], "Linux violet", "aarch64")
+    contains(run(machine, "ls /apps")[1], "chess\n", "home\n", "vsh\n")
+    equal(run(machine, "cat /etc/resolv.conf | head -1"), (0, "nameserver 10.0.0.53\n"))
+    equal(run(machine, "ls /apps | grep -E '^(chess|maps|home)$' | sort -r | tr '\\n' ' '"), (0, "maps home chess "))
+    equal(run(machine, "false; echo $?; exit 7"), (7, "1\n"))
+    equal(run(machine, "nosuch"), (127, "nosuch: not found\n"))
+
+
+@step
+def the_phone(machine):
+    status, memory = run(machine, "sys memory")
+    equal(status, 0)
+    contains(memory, "vsh")
+    contains(run(machine, "ps")[1], "/apps/home", "/apps/vsh")
+    contains(run(machine, "date '+%Y %Z'")[1], str(time.gmtime().tm_year), "P")
+    machine.note(f"memory: {memory!r}")
+
+
+@step
+def files(machine):
+    equal(run(machine, "cd /data/vsh && mkdir -p t && echo one > t/a && cp t/a t/b && mv t/b t/c && cat t/a t/c && ls t && rm -r t && ls -d t"),
+          (1, "one\none\na\nc\nls: t: No such file or directory\n"))
+    equal(run(machine, "echo x > /tmp/vsh-t && mv /tmp/vsh-t ~/t && cat ~/t; rm ~/t; touch /etc/x"),
+          (1, "x\ntouch: /etc/x: Read-only file system\n"))
+    equal(run(machine, "sha256sum /apps/chess | wc -c; find /apps -name 'ch*'"), (0, "78\n/apps/chess\n"))
+
+
+@step
+def programs(machine):
+    equal(run(machine, "python3 -c 'print(6*7)'"), (0, "42\n"))
+    equal(run(machine, "seq 1000 | python3 -c 'import sys; print(sum(map(int, sys.stdin)))' | tr 5 five"), (0, "f00f00\n"))
+    equal(run(machine, "python3 -c 'import sys; print(1); sys.stdout.flush(); print(2, file=sys.stderr); sys.exit(3)'"), (3, "1\n2\n"))
+    equal(run(machine, "cd /tmp; python3 -c 'import os; print(os.getcwd(), os.environ[\"HOME\"], os.environ[\"COLUMNS\"])'"), (0, "/tmp /data/vsh 80\n"))
+    equal(run(machine, "printf '#!/usr/bin/env python3\\nimport sys\\nprint(sys.argv[1:])\\n' > ~/s; ~/s a 'b c'; rm ~/s"), (0, "['a', 'b c']\n"))
+    status, output = run(machine, "cp /apps/calculator ~/calculator; ~/calculator; rm ~/calculator")
+    contains(output, "no programs from /data")
+
+
+@step
+def typing(machine):
+    pane = session(machine)
+    equal(command(pane, "echo ab\x7fc\x1b[D\x1b[D'\x05 d'"), (0, "ac d\r\n"))
+    equal(command(pane, "\x1b[A\x01\x1b[1;5C -n\x05"), (0, "ac d\r\n"))
+    equal(command(pane, "cat /etc/res\t"), (0, "nameserver 10.0.0.53\r\noptions attempts:2 timeout:2\r\n"))
+    pane.type("for i in 1 2; do\r")
+    pane.expect("\x1b[?2004h> ")
+    equal(command(pane, "echo $i; done"), (0, "1\r\n2\r\n"))
+    pane.type("abc\x03")
+    pane.expect("^C\r\n")
+    pane.expect(PROMPT)
+    pane.resize(40, 10)
+    pane.expect(PROMPT)
+    contains(command(pane, "env | grep -E 'COL|TERM'; python3 -c 'import os; print(os.environ[\"COLUMNS\"], os.environ[\"LINES\"])'")[1],
+             "=xterm-256color", "40 10")
+    pane.type("\x04")
+    if not pane.wait(lambda pane: pane.status is not None, 10):
+        raise AssertionError("^D did not end the pane")
+
+
+@step
+def interrupting(machine):
+    pane = session(machine)
+    for line, status in (
+        ("sleep 60", 130),
+        ("python3 -c 'print(\"on\", flush=True)\nwhile 1: pass'", 130),
+        # The phone does not wake these: a signal they handle waits for the call to end.
+        ("python3 -c 'print(\"on\", flush=True); input()'", 137),
+        ("python3 -c 'import time; print(\"on\", flush=True); time.sleep(60)'", 137),
+    ):
+        pane.type(f"\x1b[200~{line}\x1b[201~\r")
+        pane.expect("\x1b]133;C;")
+        if "python3" in line:
+            pane.expect("on\r\n", 60)
+        time.sleep(1)
+        started = time.monotonic()
+        pane.type("\x03")
+        pane.expect("^C")
+        if status == 137:
+            pane.expect("python3 still runs; ^C again ends it\r\n")
+            pane.type("\x03")
+        pane.expect(f"\x1b]133;D;{status}\x07", 30)
+        machine.note(f"^C on {line!r}: {time.monotonic() - started:.2f} s")
+    pane.type("yes\r")
+    pane.wait(lambda pane: len(pane.output) > 300_000, 60)
+    pane.type("\x03")
+    pane.expect("\x1b]133;D;130\x07", 30)
+    pane.expect(PROMPT)
+    equal(command(pane, "echo still here"), (0, "still here\r\n"))
+    pane.close()
+    pane.wait(lambda pane: pane.status is not None, 10)
+
+
+@step
+def python_console(machine):
+    pane = session(machine)
+    pane.type("python3\r")
+    pane.expect(">>> ", 60)
+    pane.type("6*7\r")
+    pane.expect("42\r\n", 30)
+    pane.type("while 1: pass\r\r")
+    time.sleep(1)
+    pane.type("\x03")
+    pane.expect("KeyboardInterrupt", 30)
+    pane.expect(">>> ")
+    pane.type("7*7\r")
+    pane.expect("49\r\n", 30)
+    pane.expect(">>> ")
+    pane.type("half a li\x03")
+    pane.expect("KeyboardInterrupt", 30)
+    pane.type("8*8\r")
+    pane.expect("64\r\n", 30)
+    pane.type("\x04")
+    pane.expect("\x1b]133;D;0\x07", 30)
+    pane.close()
+
+
+@step
+def two_panes(machine):
+    panes = [session(machine) for _ in range(2)]
+    loop = "python3 -c 'import time\rfor i in range(20): print(\"{}\", i, flush=True); time.sleep(0.1)'\r"
+    for name, pane in zip("ab", panes):
+        pane.type(loop.format(name))
+    for name, pane in zip("ab", panes):
+        pane.expect(f"{name} 3\r\n", 60)
+    contains(run(machine, "ps")[1], "python3")
+    for name, pane in zip("ab", panes):
+        output = pane.expect("\x1b]133;D;0\x07", 60)
+        contains(output, f"{name} 19\r\n")
+        pane.close()
+
+
+@step
+def closing(machine):
+    pane = session(machine)
+    pane.type("python3 -c 'import time; time.sleep(60)' & python3 -c 'print(\"on\", flush=True); input()'\r")
+    pane.expect("on\r\n", 60)
+    contains(run(machine, "ps")[1], "python3")
+    pane.close()
+    if not pane.wait(lambda pane: pane.status is not None, 10):
+        raise AssertionError("no EXIT after CLOSE")
+    machine.wait_for("end of its programs", lambda: "python3" not in run(machine, "ps")[1], 10)
+
+
+@step
+def much_output(machine):
+    started = time.monotonic()
+    status, output = run(machine, "seq 40000", 120)
+    equal((status, output.count("\n"), output.endswith("\n39999\n40000\n")), (0, 40000, True))
+    machine.note(f"{len(output)} bytes in {time.monotonic() - started:.1f} s")
+    equal(run(machine, "cat /etc/lastbook-map.vmap | sha256sum; sha256sum /etc/lastbook-map.vmap", 120)[1].split()[::3][0],
+          run(machine, "sha256sum /etc/lastbook-map.vmap")[1].split()[0])
+
+
+@step
+def background(machine):
+    pane = session(machine)
+    pane.type("python3 -c 'import time; time.sleep(100)' &\r")
+    pane.expect(PROMPT)
+    contains(command(pane, "jobs")[1], "[1] running")
+    pane.type("sleep 1; kill %1; wait\r")
+    pane.expect("[1] status 143", 30)
+    pane.close()
+
+
+@step
+def the_page_around(machine):
+    run(machine, "open calculator")
+    machine.wait_for("calculator in front", lambda: machine.telemetry()[1].endswith("calculator"), 30)
+    equal(run(machine, "echo behind an app"), (0, "behind an app\n"))
+    run(machine, "home")
+    machine.wait_for("Home in front", lambda: machine.telemetry()[1].endswith("home"), 30)
+
+
+@step
+def idle(machine):
+    pane = session(machine)
+    pings = machine.shell.pings
+    machine.note(f"idle for {machine.idle:.0f} s")
+    time.sleep(machine.idle)
+    started = time.monotonic()
+    equal(command(pane, "echo awake"), (0, "awake\r\n"))
+    machine.note(f"answered after {time.monotonic() - started:.2f} s; {machine.shell.pings - pings} pings meanwhile")
+    contains(run(machine, "ps")[1], "vsh")
+    pane.close()
+
+
+def main():
+    parser = native.arguments(__doc__)
+    parser.add_argument("--idle", type=float, default=90)
+    parser.add_argument("--only", action="append", default=[])
+    args = parser.parse_args()
+    machine = native.Machine(args.state, args.bundle, args.tinyarm, args.tinyarm_arg, args.quiet, shell_port=0)
+    machine.idle = args.idle
+    failed = []
+    try:
+        machine.wait_home()
+        machine.start_shell()
+        for step in STEPS:
+            if args.only and step.__name__ not in args.only:
+                continue
+            started = time.monotonic()
+            try:
+                step(machine)
+                machine.note(f"ok      {step.__name__} ({time.monotonic() - started:.1f} s)")
+            except (AssertionError, TimeoutError, SystemExit) as error:
+                failed.append(step.__name__)
+                machine.note(f"FAILED  {step.__name__}: {error}")
+    finally:
+        machine.stop()
+    print(f"{len(failed)} failed: {' '.join(failed)}" if failed else "the shell works")
+    sys.exit(bool(failed))
+
+
+if __name__ == "__main__":
+    main()

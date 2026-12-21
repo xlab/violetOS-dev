@@ -1,0 +1,227 @@
+//! Commands inside the shell. They run on threads of this process, so they take
+//! none of the phone's app slots.
+
+mod files;
+mod find;
+mod hash;
+mod pager;
+mod regex;
+mod session;
+mod text;
+mod violet;
+
+use crate::job::cancelled;
+use crate::shell::{Shell, why};
+use crate::streams::{Input, Reader, Streams, Writer};
+use std::fs::File;
+use std::io::{self, BufWriter, ErrorKind, Read, Write};
+use std::sync::Arc;
+
+pub struct Builtin {
+    pub name: &'static str,
+    /// What `help` shows after the name: arguments, then what it does.
+    pub usage: &'static str,
+    pub run: fn(&mut Call) -> io::Result<i32>,
+}
+
+const GROUPS: [(&str, &[Builtin]); 4] =
+    [("Files", files::BUILTINS), ("Text", text::BUILTINS), ("Session", session::BUILTINS), ("This phone", violet::BUILTINS)];
+
+pub fn find(name: &str) -> Option<&'static Builtin> {
+    GROUPS.iter().flat_map(|(_, group)| group.iter()).find(|builtin| builtin.name == name)
+}
+
+pub fn names() -> impl Iterator<Item = &'static str> {
+    GROUPS.iter().flat_map(|(_, group)| group.iter()).map(|builtin| builtin.name)
+}
+
+/// One run of a built-in.
+pub struct Call<'a> {
+    pub shell: &'a mut Shell,
+    pub name: &'a str,
+    pub args: &'a [String],
+    pub io: &'a Streams,
+    pub out: BufWriter<Writer>,
+    failed: bool,
+}
+
+pub fn run(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &Streams) -> i32 {
+    let out = BufWriter::with_capacity(8192, Writer { to: io.out.clone(), job: io.job.clone() });
+    let mut call = Call { shell, name: &words[0], args: &words[1..], io, out, failed: false };
+    let result = (builtin.run)(&mut call).and_then(|status| call.out.flush().map(|()| status));
+    let status = match result {
+        _ if io.job.is_cancelled() => io.job.cancelled_status().unwrap_or(0),
+        Ok(status) => status.max(call.failed as i32),
+        // Whoever read this has gone: nothing to say, as SIGPIPE would.
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => 128 + libc::SIGPIPE,
+        Err(error) => {
+            call.complain(&why(&error));
+            1
+        }
+    };
+    // What a failed write left would be tried again.
+    drop(call.out.into_parts());
+    status
+}
+
+impl Call<'_> {
+    /// An error that does not end the command: "name: text", and the status will be 1.
+    pub fn complain(&mut self, text: &str) {
+        self.failed = true;
+        let _ = self.out.flush();
+        self.shell.complain(self.io, &format!("{}: {text}", self.name));
+    }
+
+    /// Reports an error about one of several files and goes on; ^C and a closed pipe do not.
+    pub fn about(&mut self, name: &str, result: io::Result<()>) -> io::Result<()> {
+        match result {
+            Err(error) if self.io.job.is_cancelled() || error.kind() == ErrorKind::BrokenPipe => Err(error),
+            Err(error) => {
+                self.complain(&format!("{name}: {}", why(&error)));
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
+    pub fn input(&self) -> Reader {
+        Reader { from: self.io.input.clone(), job: self.io.job.clone() }
+    }
+
+    /// A file by its name, or the input for "-".
+    pub fn open(&self, name: &str) -> io::Result<Reader> {
+        if name == "-" {
+            return Ok(self.input());
+        }
+        let file = File::open(self.shell.path(name))?;
+        if file.metadata()?.is_dir() {
+            return Err(io::Error::other("is a folder"));
+        }
+        Ok(Reader { from: Input::File(Arc::new(file)), job: self.io.job.clone() })
+    }
+
+    /// `each` for every file named, or for the input when none is.
+    pub fn each_file(&mut self, names: &[String], mut each: impl FnMut(&mut Self, &str, Reader) -> io::Result<()>) -> io::Result<()> {
+        let input = ["-".to_string()];
+        for name in if names.is_empty() { &input } else { names } {
+            let result = self.open(name).and_then(|reader| each(self, name, reader));
+            self.about(name, result)?;
+        }
+        Ok(())
+    }
+
+    pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.open(name)?.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Only a terminal gets colours and columns.
+    pub fn tty_size(&self) -> Option<(usize, usize)> {
+        self.io.out.terminal().map(|tty| tty.size())
+    }
+
+    pub fn check(&self) -> io::Result<()> {
+        self.io.job.check()
+    }
+
+    pub fn options(&self, flags: &str, valued: &str) -> io::Result<Options> {
+        parse_options(self.args, flags, valued)
+    }
+}
+
+/// `flags`: letters that stand alone. `valued`: letters with a value, joined or next.
+fn parse_options(args: &[String], flags: &str, valued: &str) -> io::Result<Options> {
+    let mut options = Options::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            options.rest.extend(args.by_ref().cloned());
+        } else if let Some(letters) = arg.strip_prefix('-').filter(|letters| !letters.is_empty()) {
+            for (at, letter) in letters.char_indices() {
+                if valued.contains(letter) {
+                    let joined = &letters[at + letter.len_utf8()..];
+                    let value = if joined.is_empty() { args.next().cloned() } else { Some(joined.into()) };
+                    options.values.push((letter, value.ok_or_else(|| usage(&format!("-{letter} needs a value")))?));
+                    break;
+                }
+                if !flags.contains(letter) {
+                    return Err(usage(&format!("no option -{letter}")));
+                }
+                options.flags.push(letter);
+            }
+        } else {
+            options.rest.push(arg.clone());
+        }
+    }
+    Ok(options)
+}
+
+#[derive(Default)]
+pub struct Options {
+    flags: String,
+    values: Vec<(char, String)>,
+    pub rest: Vec<String>,
+}
+
+impl Options {
+    pub fn has(&self, letter: char) -> bool {
+        self.flags.contains(letter)
+    }
+
+    pub fn value(&self, letter: char) -> Option<&str> {
+        self.values.iter().rev().find(|(l, _)| *l == letter).map(|(_, value)| value.as_str())
+    }
+
+    pub fn number(&self, letter: char) -> io::Result<Option<usize>> {
+        self.value(letter).map(number).transpose()
+    }
+}
+
+pub fn number(text: &str) -> io::Result<usize> {
+    text.parse().map_err(|_| usage(&format!("{text} is not a number")))
+}
+
+pub fn usage(text: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, text.to_string())
+}
+
+/// 1.5K, 20M
+pub fn human(bytes: u64) -> String {
+    let mut size = bytes as f64;
+    for unit in ["", "K", "M"] {
+        if size < 1024.0 {
+            return if unit.is_empty() || size >= 9.95 { format!("{size:.0}{unit}") } else { format!("{size:.1}{unit}") };
+        }
+        size /= 1024.0;
+    }
+    format!("{size:.1}G")
+}
+
+/// Sleeps; Err when interrupted.
+pub fn pause(call: &Call, time: std::time::Duration) -> io::Result<()> {
+    call.io.job.sleep(time).map_err(|_| cancelled())
+}
+
+fn help(call: &mut Call) -> io::Result<i32> {
+    if let Some(name) = call.args.first() {
+        let Some(builtin) = find(name) else { return Err(usage(&format!("no command {name} in the shell"))) };
+        writeln!(call.out, "{name} {}", builtin.usage)?;
+        return Ok(0);
+    }
+    for (title, group) in GROUPS {
+        writeln!(call.out, "\x1b[1m{title}\x1b[0m")?;
+        for builtin in group {
+            writeln!(call.out, "  {:<10} {}", builtin.name, builtin.usage)?;
+        }
+    }
+    writeln!(
+        call.out,
+        "\x1b[1mPrograms\x1b[0m\n  /bin/python3. A program has pipes, not a terminal: full-screen ones do not work.\n\
+         \x1b[1mLanguage\x1b[0m\n  | < > >> 2>&1 && || ; & $NAME $(command) if while until for {{ }} ( ) <<END"
+    )?;
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests;

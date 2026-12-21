@@ -1,0 +1,245 @@
+//! One pane: a session with prompt, editor and history, or one command line.
+
+use crate::complete;
+use crate::editor::{Editor, Step};
+use crate::frame::{EXIT, OPENED, Open};
+use crate::history::History;
+use crate::job::Job;
+use crate::link::{Outbox, Panes};
+use crate::parse::{Error, List, parse};
+use crate::phone;
+use crate::shell::{Leave, Shell, describe};
+use crate::streams::{Input, Output, Streams};
+use crate::tty::{Keys, Tty};
+use crate::width;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::thread;
+
+const STACK: usize = 512 << 10;
+const CONTINUED: &str = "> ";
+/// The terminal says where a paste begins and ends, so that its lines do not run one by one.
+const PASTE_ON: &str = "\x1b[?2004h";
+const PASTE_OFF: &str = "\x1b[?2004l";
+
+/// A pane that is open already keeps its number: the request is a mistake of the page.
+pub fn start(number: u16, open: Open, outbox: &Arc<Outbox>, panes: &Panes) {
+    let tty = {
+        let mut panes = panes.lock().unwrap();
+        if panes.contains_key(&number) {
+            return;
+        }
+        let tty = Arc::new(Tty::new(number, outbox.clone(), open.cols, open.rows, &open.term, open.command.is_some()));
+        panes.insert(number, tty.clone());
+        tty
+    };
+    let run = {
+        let (outbox, panes) = (outbox.clone(), panes.clone());
+        move || {
+            outbox.send(OPENED, number, &0u32.to_le_bytes());
+            let status = serve(&tty, open.command.as_deref());
+            // The number is free once EXIT is sent.
+            panes.lock().unwrap().remove(&number);
+            outbox.send(EXIT, number, &status.to_le_bytes());
+        }
+    };
+    if thread::Builder::new().stack_size(STACK).spawn(run).is_err() {
+        panes.lock().unwrap().remove(&number);
+        outbox.send(OPENED, number, &(libc::EAGAIN as u32).to_le_bytes());
+    }
+}
+
+fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
+    static HISTORY: OnceLock<Arc<History>> = OnceLock::new();
+    let home = phone::home();
+    // /data may be closed until the phone was unlocked once, so this is tried for every pane.
+    let _ = std::fs::create_dir_all(&home);
+    let history = HISTORY.get_or_init(|| Arc::new(History::load(Path::new(&home).join("history")))).clone();
+    let mut shell = Shell::new(tty.clone(), history, &home, std::env::vars());
+    if let Some(zone) = phone::time_zone() {
+        shell.export("TZ", zone.into());
+    }
+    // /lib/python3.12 has no compiled modules: without a place to keep them
+    // every start compiles them again, for several seconds.
+    shell.variables.remove("PYTHONDONTWRITEBYTECODE");
+    shell.export("PYTHONPYCACHEPREFIX", format!("{home}/.cache/python"));
+    let status = match command {
+        Some(line) => run_one(&mut shell, line),
+        None => converse(&mut shell),
+    };
+    for background in shell.background.lock().unwrap().iter() {
+        background.job.signal(libc::SIGKILL);
+    }
+    status
+}
+
+fn streams(shell: &Shell, input: Input, job: &Arc<Job>) -> Streams {
+    let out = Output::Tty(shell.tty.clone());
+    Streams { input, out: out.clone(), err: out, job: job.clone() }
+}
+
+/// Nobody types into this pane, so a command that reads finds the end at once.
+fn run_one(shell: &mut Shell, line: &str) -> i32 {
+    let job = Job::new();
+    shell.tty.begin(&job);
+    let io = streams(shell, Input::Empty, &job);
+    let status = shell.run_text(line, &io);
+    if let Some(Leave::Exit(status)) = shell.leave { status } else { status }
+}
+
+fn converse(shell: &mut Shell) -> i32 {
+    let tty = shell.tty.clone();
+    let print = |text: &str| tty.write(text.as_bytes(), None);
+    let _ = print("The shell of this phone. \x1b[1mhelp\x1b[0m lists its commands.\n");
+    loop {
+        report_background(shell);
+        let Some((text, list)) = read_command(shell) else { return shell.status };
+        shell.history.add(&text);
+        let list = match list {
+            Ok(list) => list,
+            Err(what) => {
+                let _ = print(&format!("{what}\n"));
+                shell.status = 2;
+                continue;
+            }
+        };
+        if list.0.is_empty() {
+            continue;
+        }
+        let _ = print(&format!("\x1b]133;C;cmdline_url={}\x07", percent(&text)));
+        let job = Job::new();
+        let io = streams(shell, Input::Tty(tty.clone()), &job);
+        tty.begin(&job);
+        shell.run(&list, &io);
+        tty.end();
+        let edge = if tty.at_line_start() { "" } else { "\n" };
+        if print(&format!("{edge}\x1b]133;D;{}\x07", shell.status)).is_err() {
+            return shell.status;
+        }
+        if let Some(Leave::Exit(status)) = shell.leave.take() {
+            return status;
+        }
+    }
+}
+
+/// Jobs that ended since the last prompt.
+fn report_background(shell: &Shell) {
+    shell.background.lock().unwrap().retain(|background| {
+        let Some(status) = *background.status.lock().unwrap() else { return true };
+        let _ = shell.tty.write(format!("[{}] {}  {}\n", background.number, ending(status), background.source).as_bytes(), None);
+        false
+    });
+}
+
+/// How a background job ended.
+pub fn ending(status: i32) -> String {
+    if status == 0 { "done".into() } else { format!("status {status}") }
+}
+
+/// Reads until the lines make a whole command. None: ^D, or the pane was closed.
+#[allow(clippy::type_complexity)]
+fn read_command(shell: &mut Shell) -> Option<(String, Result<List, String>)> {
+    let tty = shell.tty.clone();
+    let print = |text: &str| tty.write(text.as_bytes(), None);
+    let mut text = String::new();
+    loop {
+        let continued = !text.is_empty();
+        let mut editor = editor(shell, continued);
+        print(&(PASTE_ON.to_string() + &editor.draw())).ok()?;
+        match read_line(shell, &mut editor)? {
+            Step::Submit(line) => {
+                print(&(editor.leave() + PASTE_OFF)).ok()?;
+                text += &line;
+            }
+            Step::Interrupt => {
+                print(&format!("{}^C\n{PASTE_OFF}", editor.finish())).ok()?;
+                shell.status = 128 + libc::SIGINT;
+                text.clear();
+                continue;
+            }
+            Step::End if continued => {
+                print(&format!("\n{PASTE_OFF}")).ok()?;
+                text.clear();
+                continue;
+            }
+            _ => {
+                let _ = print(&format!("exit\n{PASTE_OFF}"));
+                return None;
+            }
+        }
+        match parse(&text, &shell.aliases) {
+            Ok(list) => return Some((text, Ok(list))),
+            Err(Error::Incomplete) => text.push('\n'),
+            Err(error) => return Some((text, Err(describe(&error)))),
+        }
+    }
+}
+
+fn editor(shell: &Shell, continued: bool) -> Editor {
+    let (cols, _) = shell.tty.size();
+    let (prompt, indent) = if continued { (CONTINUED.into(), CONTINUED.len()) } else { prompt(shell, cols) };
+    Editor::new(prompt, indent, cols, shell.history.lines())
+}
+
+/// One row, whatever the folder is called.
+fn prompt(shell: &Shell, cols: usize) -> (String, usize) {
+    let home = shell.get("HOME").unwrap_or("/");
+    let place = match shell.cwd.strip_prefix(home) {
+        Some(rest) if home != "/" && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+        _ => shell.cwd.clone(),
+    };
+    let last = place.rsplit('/').next().unwrap_or_default().to_string();
+    let widest = cols / 2;
+    let place = [place, last].into_iter().find(|place| width::text(place) + 9 <= widest);
+    // The marks (OSC 133) tell the terminal where the prompt begins and what is typed after it.
+    match place {
+        Some(place) => (
+            format!("\x1b]133;A\x07\x1b[35mviolet\x1b[0m:\x1b[34m{place}\x1b[0m$ \x1b]133;B\x07"),
+            width::text(&place) + 9,
+        ),
+        None => ("\x1b]133;A\x07$ \x1b]133;B\x07".into(), 2),
+    }
+}
+
+fn read_line(shell: &Shell, editor: &mut Editor) -> Option<Step> {
+    let tty = &shell.tty;
+    let print = |text: &str| tty.write(text.as_bytes(), None).ok();
+    loop {
+        let keys = match tty.keys(None) {
+            Keys::Typed(keys) => keys,
+            Keys::Resized => {
+                print(&editor.resize(tty.size().0))?;
+                continue;
+            }
+            Keys::Closed | Keys::Nothing => return None,
+        };
+        for (i, &key) in keys.iter().enumerate() {
+            match editor.feed(key) {
+                Step::More => {}
+                Step::Clear => print(&("\x1b[H\x1b[2J".to_string() + &editor.draw()))?,
+                Step::Complete => {
+                    if let Some(listing) = complete::complete(shell, editor) {
+                        print(&(editor.finish() + "\n" + &listing + &editor.draw()))?;
+                    }
+                }
+                step => {
+                    tty.put_back(&keys[i + 1..]);
+                    return Some(step);
+                }
+            }
+        }
+        print(&editor.update())?;
+    }
+}
+
+fn percent(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~/".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out += &format!("%{byte:02X}");
+        }
+    }
+    out
+}

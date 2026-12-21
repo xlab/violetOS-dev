@@ -1,0 +1,79 @@
+/** node --test scripts/pack-shell.test.mjs */
+import assert from 'node:assert/strict';
+import {existsSync, readFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {test} from 'node:test';
+import {INITFS_WINDOW, SOURCE, addShell, checkProgram, entries} from './pack.mjs';
+
+const archive = join(SOURCE, 'initfs.cpio');
+const options = {skip: existsSync(archive) ? false : 'no packs/source/app-bundle'};
+const last = (bytes, name) => {
+  const found = [...entries(bytes)].findLast(entry => entry.name === name);
+  return bytes.subarray(found.start, found.end);
+};
+
+test('the shell and its manifest are added, everything else stays', options, () => {
+  const before = readFileSync(archive);
+  // A length that is no multiple of 4, so that the padding matters.
+  const shell = Buffer.from(Array.from({length: 12_345}, (_, i) => i * 7));
+  const after = addShell(before, shell);
+
+  const old = [...entries(before)];
+  const now = [...entries(after)];
+  assert.equal(now.length, old.length + 2);
+  assert.deepEqual(now.slice(0, old.length - 1), old.slice(0, -1));
+  assert.equal(before.compare(after, 0, old.at(-1).head, 0, old.at(-1).head), 0);
+  assert.deepEqual(now.slice(-3).map(({name, mode}) => [name, mode]), [
+    ['apps/.manifests', 0o100644],
+    ['apps/vsh', 0o100755],
+    ['TRAILER!!!', 0],
+  ]);
+
+  assert.deepEqual(last(after, 'apps/vsh'), shell);
+  assert.equal(
+    last(after, 'apps/.manifests').toString(),
+    `${last(before, 'apps/.manifests').toString().trimEnd()}\n@vsh\ncaps: net audio-out system\n`,
+  );
+  assert.equal(after.length % 4, 0);
+  assert.ok(after.length <= INITFS_WINDOW);
+  assert.throws(() => addShell(after, shell), /already has a shell/);
+});
+
+test('an archive that does not fit is refused', options, () => {
+  assert.throws(() => addShell(readFileSync(archive), Buffer.alloc(INITFS_WINDOW)), /over the phone's/);
+});
+
+test('a cut archive is refused', options, () => {
+  assert.throws(() => addShell(readFileSync(archive).subarray(0, 1 << 20), Buffer.from('x')), /no trailer/);
+});
+
+/** An ELF header and program headers {type, flags, address, size}. */
+function program(machine, segments) {
+  const bytes = Buffer.alloc(64 + segments.length * 56);
+  bytes.write('\x7fELF\x02\x01\x01', 'latin1');
+  bytes.writeUInt16LE(3, 16);
+  bytes.writeUInt16LE(machine, 18);
+  bytes.writeBigUInt64LE(64n, 32);
+  bytes.writeUInt16LE(56, 54);
+  bytes.writeUInt16LE(segments.length, 56);
+  segments.forEach(({type = 1, flags, address, size}, i) => {
+    const at = 64 + i * 56;
+    bytes.writeUInt32LE(type, at);
+    bytes.writeUInt32LE(flags, at + 4);
+    bytes.writeBigUInt64LE(BigInt(address), at + 16);
+    bytes.writeBigUInt64LE(BigInt(size), at + 40);
+  });
+  return bytes;
+}
+
+test('only a program the phone can load is packed', () => {
+  const [read, run, write] = [4, 5, 6];
+  const code = {flags: run, address: 0x2_0000, size: 0x1_8000};
+  checkProgram(program(183, [{flags: read, address: 0, size: 0x1_0000}, code, {flags: write, address: 0x4_0000, size: 1}]));
+  assert.throws(() => checkProgram(Buffer.from('#!/bin/sh\n')), /not a 64-bit ELF/);
+  assert.throws(() => checkProgram(program(62, [code])), /not for AArch64/);
+  assert.throws(() => checkProgram(program(183, [code, {type: 3, flags: read, address: 0, size: 20}])), /dynamic linker/);
+  assert.throws(() => checkProgram(program(183, [{...code, flags: 7}])), /both written and run/);
+  assert.throws(() => checkProgram(program(183, [code, {flags: write, address: 0x3_8000, size: 1}])), /64 KiB apart/);
+  assert.throws(() => checkProgram(program(183, [])), /nothing to load/);
+});

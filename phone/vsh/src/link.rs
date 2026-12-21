@@ -1,0 +1,334 @@
+//! The connection to the page: one TCP stream to `shell.violet`, which the
+//! phone's network hands to the page by name. It carries every pane.
+
+use crate::frame::{self, Decoder, Frame};
+use crate::pane;
+use crate::tty::Tty;
+use std::collections::HashMap;
+use std::io::{ErrorKind, Write};
+use std::net::TcpStream;
+use std::os::fd::AsRawFd;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const PING_EVERY: Duration = Duration::from_secs(2);
+/// A read that waits makes the phone's runtime turn every 2 ms for as long as
+/// it waits, so this looks and sleeps instead: often while there is traffic.
+const LOOK_AGAIN: Duration = Duration::from_millis(4);
+const LOOK_AGAIN_IDLE: Duration = Duration::from_millis(30);
+const IDLE_AFTER: Duration = Duration::from_secs(2);
+
+/// Frames on their way out.
+#[derive(Default)]
+pub struct Outbox {
+    queue: Mutex<Queue>,
+    filled: Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    bytes: Vec<u8>,
+    closed: bool,
+}
+
+impl Outbox {
+    pub fn send(&self, kind: u8, pane: u16, payload: &[u8]) {
+        let mut queue = self.queue.lock().unwrap();
+        if !queue.closed {
+            frame::put(&mut queue.bytes, kind, pane, payload);
+            self.filled.notify_one();
+        }
+    }
+
+    /// Everything queued; waits for it. None once closed.
+    fn take(&self) -> Option<Vec<u8>> {
+        let mut queue = self.filled.wait_while(self.queue.lock().unwrap(), |queue| queue.bytes.is_empty() && !queue.closed).unwrap();
+        if queue.closed { None } else { Some(std::mem::take(&mut queue.bytes)) }
+    }
+
+    fn close(&self) {
+        self.queue.lock().unwrap().closed = true;
+        self.filled.notify_one();
+    }
+
+    #[cfg(test)]
+    pub fn take_now(&self) -> Vec<u8> {
+        std::mem::take(&mut self.queue.lock().unwrap().bytes)
+    }
+
+    #[cfg(test)]
+    pub fn queued(&self) -> usize {
+        self.queue.lock().unwrap().bytes.len()
+    }
+}
+
+pub type Panes = Arc<Mutex<HashMap<u16, Arc<Tty>>>>;
+
+/// Serves panes until the connection ends.
+pub fn serve(stream: TcpStream, banner: &str) -> Result<(), String> {
+    let outbox = Arc::new(Outbox::default());
+    let panes = Panes::default();
+    outbox.send(frame::HELLO, 0, &frame::hello(std::process::id(), banner));
+    let writer = thread::spawn({
+        let (outbox, mut stream) = (outbox.clone(), stream.try_clone().map_err(|e| e.to_string())?);
+        move || {
+            while let Some(bytes) = outbox.take() {
+                if stream.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let ended = receive(&stream, &outbox, &panes);
+    for tty in panes.lock().unwrap().values() {
+        tty.close();
+    }
+    outbox.close();
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let _ = writer.join();
+    ended
+}
+
+fn receive(stream: &TcpStream, outbox: &Arc<Outbox>, panes: &Panes) -> Result<(), String> {
+    let mut decoder = Decoder::default();
+    let mut buffer = [0; 16384];
+    let mut greeted = false;
+    let mut last_traffic = Instant::now();
+    let mut last_ping = Instant::now();
+    let mut pings = 0u64;
+    loop {
+        if last_ping.elapsed() >= PING_EVERY {
+            last_ping = Instant::now();
+            pings += 1;
+            outbox.send(frame::PING, 0, &pings.to_le_bytes());
+        }
+        match read_now(stream, &mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => {
+                last_traffic = Instant::now();
+                for frame in decoder.push(&buffer[..count])? {
+                    if frame.kind == frame::HELLO {
+                        greeted = frame::is_hello(&frame.payload);
+                    }
+                    if !greeted {
+                        return Err("the other end is not a VioletOS page".into());
+                    }
+                    take(frame, outbox, panes);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(if last_traffic.elapsed() < IDLE_AFTER { LOOK_AGAIN } else { LOOK_AGAIN_IDLE });
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+/// Reads what is there. The stream itself stays a blocking one, for the writer.
+fn read_now(stream: &TcpStream, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let count = unsafe { libc::recv(stream.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), libc::MSG_DONTWAIT) };
+    if count < 0 { Err(std::io::Error::last_os_error()) } else { Ok(count as usize) }
+}
+
+/// Runs on the reader's thread: nothing here may wait for a pane or for the network.
+fn take(frame: Frame, outbox: &Arc<Outbox>, panes: &Panes) {
+    let Frame { kind, pane, payload } = frame;
+    if kind == frame::OPEN {
+        return match frame::open(&payload) {
+            Some(open) if pane != 0 => pane::start(pane, open, outbox, panes),
+            _ => outbox.send(frame::OPENED, pane, &libc::EINVAL.to_le_bytes()),
+        };
+    }
+    let Some(tty) = panes.lock().unwrap().get(&pane).cloned() else { return };
+    match kind {
+        frame::DATA => tty.typed(&payload),
+        frame::RESIZE => {
+            if let (Some(cols), Some(rows)) = (frame::u16_at(&payload, 0), frame::u16_at(&payload, 2)) {
+                tty.resize(cols, rows);
+            }
+        }
+        frame::SIGNAL => {
+            if let Some(&signal) = payload.first() {
+                tty.signal(signal as i32);
+            }
+        }
+        frame::CREDIT => {
+            if let Some(bytes) = frame::u32_at(&payload, 0) {
+                tty.drawn(bytes as usize);
+            }
+        }
+        frame::CLOSE => tty.close(),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    /// The page's end of a served connection.
+    struct Page {
+        stream: TcpStream,
+        decoder: Decoder,
+        frames: Vec<Frame>,
+        served: thread::JoinHandle<Result<(), String>>,
+    }
+
+    impl Page {
+        fn silent() -> Page {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let phone = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let served = thread::spawn(move || serve(phone, "a phone"));
+            Page { stream, decoder: Decoder::default(), frames: Vec::new(), served }
+        }
+
+        fn new() -> Page {
+            let mut page = Page::silent();
+            page.send(HELLO, 0, &hello(0, ""));
+            assert!(is_hello(&page.next(HELLO, 0)));
+            page
+        }
+
+        fn send(&mut self, kind: u8, pane: u16, payload: &[u8]) {
+            let mut bytes = Vec::new();
+            put(&mut bytes, kind, pane, payload);
+            self.stream.write_all(&bytes).unwrap();
+        }
+
+        fn open(&mut self, pane: u16, command: &str) {
+            let mut payload = vec![80, 0, 24, 0, 4, 0];
+            payload.extend_from_slice(b"dumb");
+            payload.extend_from_slice(&(command.len() as u16).to_le_bytes());
+            payload.extend_from_slice(command.as_bytes());
+            self.send(OPEN, pane, &payload);
+        }
+
+        fn more(&mut self) {
+            let mut buffer = [0; 4096];
+            let count = self.stream.read(&mut buffer).expect("nothing more came");
+            assert!(count > 0, "the phone hung up");
+            self.frames.extend(self.decoder.push(&buffer[..count]).unwrap());
+        }
+
+        fn next(&mut self, kind: u8, pane: u16) -> Vec<u8> {
+            loop {
+                if let Some(at) = self.frames.iter().position(|frame| (frame.kind, frame.pane) == (kind, pane)) {
+                    return self.frames.remove(at).payload;
+                }
+                self.more();
+            }
+        }
+
+        /// What the pane shows, up to and with `last`.
+        fn until(&mut self, pane: u16, last: &str) -> String {
+            let mut seen = String::new();
+            while !seen.ends_with(last) {
+                seen += &String::from_utf8(self.next(DATA, pane)).unwrap();
+            }
+            seen
+        }
+
+        /// Everything the pane shows until it ends, and its status.
+        fn rest(&mut self, pane: u16) -> (String, i32) {
+            let status = i32::from_le_bytes(self.next(EXIT, pane).try_into().unwrap());
+            let shown = self.frames.extract_if(.., |frame| (frame.kind, frame.pane) == (DATA, pane));
+            (shown.map(|frame| String::from_utf8(frame.payload).unwrap()).collect(), status)
+        }
+    }
+
+    const PROMPT: &str = "$ \x1b]133;B\x07";
+
+    #[test]
+    fn a_session() {
+        let mut page = Page::new();
+        page.open(7, "");
+        assert_eq!(page.next(OPENED, 7), [0; 4]);
+        page.until(7, PROMPT);
+        page.send(DATA, 7, b"printf 'a\\nb'\r");
+        let shown = page.until(7, PROMPT);
+        let (_, output) = shown.split_once("\x1b[?2004l").unwrap();
+        assert!(output.starts_with("\x1b]133;C;cmdline_url=printf%20%27a%5Cnb%27\x07a\r\nb\r\n\x1b]133;D;0\x07\x1b[?2004h\x1b]133;A\x07"), "{output:?}");
+        page.send(DATA, 7, b"if true\r");
+        page.until(7, "> ");
+        page.send(DATA, 7, b"then false; fi\r");
+        assert!(page.until(7, PROMPT).contains("\x1b]133;D;1\x07"));
+        page.send(DATA, 7, b"exit 3\r");
+        assert_eq!(page.rest(7).1, 3);
+    }
+
+    #[test]
+    fn one_command_line_shows_only_its_output() {
+        let mut page = Page::new();
+        page.open(1, "echo one; cat; exit 5");
+        page.send(DATA, 1, b"typed\r");
+        assert_eq!(page.rest(1), ("one\r\n".into(), 5));
+        page.open(1, "false");
+        assert_eq!(page.rest(1), ("".into(), 1), "the number is free after EXIT");
+    }
+
+    #[test]
+    fn panes_do_not_wait_for_each_other() {
+        let mut page = Page::new();
+        page.open(1, "yes");
+        page.open(2, "sleep 60");
+        page.open(3, "echo here");
+        assert_eq!(page.rest(3), ("here\r\n".into(), 0));
+        let mut shown = 0;
+        while shown + MAX_PAYLOAD < WINDOW {
+            shown += page.next(DATA, 1).len();
+        }
+        page.send(SIGNAL, 2, &[libc::SIGINT as u8]);
+        assert_eq!(page.rest(2).1, 130);
+        page.send(CREDIT, 1, &(shown as u32).to_le_bytes());
+        page.next(DATA, 1);
+        page.send(CLOSE, 1, &[]);
+        page.next(EXIT, 1);
+    }
+
+    #[test]
+    fn a_program_that_takes_no_notice_of_an_interrupt() {
+        let mut page = Page::new();
+        page.open(1, "");
+        page.until(1, PROMPT);
+        page.send(DATA, 1, b"/bin/sh -c 'trap : INT; echo on; while :; do sleep 0.01; done'\r");
+        page.until(1, "on\r\n");
+        page.send(DATA, 1, b"ls\r\x03");
+        assert_eq!(page.until(1, "it\r\n"), "ls\r\n^C\r\n/bin/sh still runs; ^C again ends it\r\n");
+        page.send(DATA, 1, b"\x03");
+        assert!(page.until(1, PROMPT).starts_with("^C\r\n\x1b]133;D;137\x07"));
+    }
+
+    #[test]
+    fn a_pane_that_cannot_open() {
+        let mut page = Page::new();
+        page.send(OPEN, 4, &[80, 0, 24, 0, 200, 0]);
+        assert_eq!(page.next(OPENED, 4), libc::EINVAL.to_le_bytes());
+        page.open(0, "");
+        assert_eq!(page.next(OPENED, 0), libc::EINVAL.to_le_bytes());
+    }
+
+    #[test]
+    fn a_stranger_gets_no_shell() {
+        let mut page = Page::silent();
+        page.open(1, "echo here");
+        assert!(page.served.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn the_page_hangs_up() {
+        let mut page = Page::new();
+        page.open(1, "");
+        page.until(1, PROMPT);
+        page.send(DATA, 1, b"sleep 60\r");
+        page.until(1, "\x07");
+        page.stream.shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(page.served.join().unwrap(), Ok(()));
+    }
+}
