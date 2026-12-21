@@ -1,6 +1,6 @@
 # TinyARM machine inventory and extension points (for a QEMU-virt raw-boot machine)
 
-Tree: V = /Users/xlab/dev/xlab/violetos-dev/vendor/tinyarm, branch violetos/sel4-virt, base = origin/f/jit = **9dfd173**.
+Tree: V = /Users/xlab/dev/xlab/violetos-dev/vendor/tinyarm, branch f/virt, base = origin/f/jit = **9dfd173**.
 Zig paths are V/src/tinyarm/<file>. **All line numbers are at commit 9dfd173** (`git show 9dfd173:src/tinyarm/X.zig`), because the
 working tree is being edited in parallel and its lines move.
 

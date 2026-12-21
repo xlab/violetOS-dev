@@ -1,0 +1,90 @@
+# VioletOS on the web
+
+VioletOS, the seL4 phone OS, booted in a browser tab. The page looks and works like Violet Agent for Mac: the phone
+sits on the right with its buttons, touch and sound, and the middle holds the chat and terminal panes that run a shell
+on the phone itself. Nothing runs on a server. The phone is a four-core AArch64 machine emulated by
+[TinyARM](https://trylle.com/xlab/tinyarm) in WebAssembly, in place of the QEMU the Mac app starts.
+
+The page is built on Microterm's: the same TinyARM and [WraithTerm](https://wraithterm.com), another machine and
+another operating system.
+
+## Run it
+
+Needs Zig 0.17, Node 26 with pnpm, Rust with the musl target, Python 3, and Violet Agent.app for the phone's image.
+
+```sh
+rustup target add aarch64-unknown-linux-musl --toolchain stable
+make init      # clones vendor/tinyarm, vendor/wraithterm and VioletOS where missing; installs packages
+make source    # copies the phone's image out of /Applications/Violet Agent.app
+make all       # TinyARM for the browser, the phone's shell, and the pack that holds both
+make dev       # http://127.0.0.1:7780
+```
+
+Use a current Chrome or Edge. The first load reads 64 MB; the phone reaches Home a few seconds later.
+
+`make source EMULATOR_DIR=...` takes the image from another place, such as a build of the VioletOS repository. It needs
+`manifest.json` and `image/{qemu64.bin,qemu64.json,initfs.cpio}`.
+
+## What is where
+
+| Path | What it is |
+| --- | --- |
+| `webapp/src/app` | The window: sidebar, home page, chat, pages |
+| `webapp/src/phone` | The phone panel: screen (WebGPU, WebGL or 2D canvas), side keys, menus, log |
+| `webapp/src/terminal` | Terminal panes on WraithTerm |
+| `webapp/src/machine` | The machine as the page sees it (`types.ts`), its controller, sound output, and a mock |
+| `webapp/src/machine/host` | The host's half of the phone's protocols: touch, commands, power, clock, network, shell |
+| `webapp/src/vm`, `webapp/public/vm` | Starting TinyARM: the machine's config, the disk in OPFS, the VM worker |
+| `phone/vsh` | The shell that runs on the phone, `/apps/vsh`, in Rust |
+| `scripts/pack.mjs` | Puts the shell into the image and writes `packs/violetos` |
+| `scripts/native.py` | The same phone in the native TinyARM, for work without a browser |
+| `docs/specs` | What the image needs from its machine and its host, read out of the sources and the binary |
+| `VioletOS`, `vendor/*` | Checkouts of their own, not part of this repository |
+
+## How it fits together
+
+```
+ page ── phone panel ── framebuffer (720x1600), touch ring, command ring ─┐
+   │                                                                      ├─ shared WebAssembly memory = the phone's RAM
+   ├── host worker ── clock, power, log, network relay, shell hub ────────┤
+   │                                                                      │
+   └── terminal panes ── shell hub ── TCP in the phone ── /apps/vsh       │
+                                                                          │
+ VM worker + 3 CPU workers ── TinyARM: GICv3, timers, PSCI, virtio-mmio ──┘
+```
+
+The Mac app talks to QEMU through words in guest RAM. The page does the same through the shared memory, so the phone's
+image is unchanged but for one added program. `/apps/vsh` dials `shell.violet:7681`, a name only the page's own network
+relay answers, and one connection carries every pane.
+
+The machine itself is TinyARM's `virt` profile: see `docs/VIRT.md` in `vendor/tinyarm`.
+
+## Check it
+
+```sh
+make test      # types, unit tests, the shell's tests, the pack, and the shell on a native boot
+make native ARGS='--shot home.png --script "tap 360 800; shot tapped.png"'
+```
+
+`?mock` in the page's address swaps the phone for a fake one, for work on the window alone.
+
+## Hosting
+
+`make build` writes a static site to `webapp/dist`. Serve `packs/violetos` beside it at `/packs/violetos/`. The page needs
+`SharedArrayBuffer`, so every response must carry
+
+```
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+`webapp/public/_headers` does that on hosts that read the file. The image is private to VioletOS until its owners
+publish it; nothing here uploads it.
+
+## Limits
+
+- The phone reaches only what the page answers for it: names, the clock, the shell. A browser tab cannot open TCP
+  connections, so the web and Violet's relay need a WebSocket tunnel that does not exist yet.
+- There is no language model behind the chat. What you type runs in the phone's shell, or goes into a prompt for a coding
+  agent of yours.
+- The phone's disk lives in the browser (OPFS). Clearing site data erases it.

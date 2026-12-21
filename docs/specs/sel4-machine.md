@@ -1,6 +1,6 @@
 # VioletOS AArch64 (qemu64) image: what the virtual machine must provide
 
-For: TinyARM (`/Users/xlab/dev/xlab/violetos-dev/vendor/tinyarm`, branch `violetos/sel4-virt`, base `9dfd173`) replacing QEMU `virt`.
+For: TinyARM (`/Users/xlab/dev/xlab/violetos-dev/vendor/tinyarm`, branch `f/virt`, base `9dfd173`) replacing QEMU `virt`.
 
 Marks: [S] read in source, [D] read in a disassembly of the shipped binary, [I] INFERRED, not confirmed.
 Nothing here was tested by booting the image; it is all from reading sources and binaries.
