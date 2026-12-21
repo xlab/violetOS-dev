@@ -1,0 +1,916 @@
+/* Sizes and states: docs/specs/mac-ui.md 3.6 to 3.10. */
+.phone-panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  padding: env(safe-area-inset-top) 16px 10px;
+  color: var(--ink);
+  background: var(--side);
+  box-shadow: inset 1px 0 0 var(--line);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.phone-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------ header */
+
+.phone-header {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 56px;
+}
+
+.phone-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.phone-title h2 {
+  margin: 0 0 1px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 18px;
+  letter-spacing: -0.23px;
+}
+
+.phone-title p {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 15px;
+  color: var(--ink-soft);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.phone-round {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  color: var(--ink-soft);
+  background: var(--fill);
+  border-radius: 50%;
+  transition: transform var(--press);
+}
+
+.phone-round.is-ink {
+  color: var(--ink);
+}
+
+.phone-round:active {
+  transform: scale(0.94);
+}
+
+.phone-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--fill-hover);
+  border-top-color: var(--ink-soft);
+  border-radius: 50%;
+  animation: phone-spin 0.8s linear infinite;
+}
+
+@keyframes phone-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+/* ------------------------------------------------------------------- pills */
+
+.phone-pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 16px;
+  font-size: 14px;
+  letter-spacing: -0.15px;
+  color: var(--ink);
+  white-space: nowrap;
+  background: var(--fill);
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 22px transparent;
+  transition:
+    box-shadow var(--hover),
+    transform var(--press);
+}
+
+.phone-pill:active {
+  transform: scale(0.985);
+}
+
+.phone-pill:disabled {
+  opacity: 0.4;
+}
+
+.phone-pill.is-raised {
+  height: 32px;
+  background: var(--raised);
+  border-radius: 10px;
+}
+
+.phone-pill.is-small {
+  height: 24px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  letter-spacing: 0;
+  border-radius: 7px;
+}
+
+.phone-pill.is-dark {
+  height: 30px;
+  color: var(--on-key);
+  background: var(--key);
+  border-radius: 9px;
+}
+
+.phone-pill.is-problem {
+  color: var(--problem-ink);
+  background: var(--problem-tile);
+}
+
+@media (hover: hover) {
+  .phone-pill:not(.is-dark):enabled:hover,
+  .phone-asleep:hover .phone-pill {
+    box-shadow: inset 0 0 0 22px var(--hover-tint);
+  }
+
+  .phone-pill.is-dark:enabled:hover {
+    background: color-mix(in srgb, var(--key) 86%, transparent);
+  }
+}
+
+/* ---------------------------------------------------------------- popovers */
+
+.phone-popover {
+  position: absolute;
+  z-index: 5;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 4px 14px rgb(0 0 0 / 0.14);
+  animation: phone-appear var(--press);
+}
+
+[data-theme='dark'] .phone-popover {
+  box-shadow: 0 8px 28px rgb(0 0 0 / 0.5);
+}
+
+@keyframes phone-appear {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+.phone-options {
+  position: relative;
+  height: 28px;
+}
+
+.phone-popover.is-options {
+  top: calc(100% + 6px);
+  right: 0;
+  width: 208px;
+  padding: 5px;
+  transform-origin: top right;
+}
+
+.phone-menu-group + .phone-menu-group {
+  padding-top: 5px;
+  margin-top: 5px;
+  border-top: 1px solid var(--line);
+}
+
+.phone-menu-row {
+  display: block;
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 13.5px;
+  text-align: left;
+  border-radius: 9px;
+}
+
+.phone-menu-row:hover:enabled,
+.phone-menu-row:focus-visible {
+  background: var(--fill);
+  outline: none;
+}
+
+.phone-menu-row:disabled {
+  opacity: 0.4;
+}
+
+.phone-popover.is-screenshot {
+  right: 0;
+  bottom: calc(100% + 4px);
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  transform-origin: bottom right;
+}
+
+.phone-popover.is-screenshot .phone-pill {
+  justify-content: flex-start;
+  height: 30px;
+  border-radius: 9px;
+}
+
+/* --------------------------------------------------------------- the phone */
+
+.phone-stage {
+  position: relative;
+  display: grid;
+  flex: 1;
+  order: 1;
+  place-items: center;
+  min-height: 0;
+  margin: 4px 0;
+  container-type: size;
+}
+
+/* 720:1600 inside a 6 px bezel, as large as the stage allows. Whole pixels, or
+   the browser scales the picture a second time. */
+.phone-body {
+  --screen-height: round(max(1px, min(100cqh - 12px, (100cqw - 12px) / 0.45)), 1px);
+  --body-width: calc(round(var(--screen-height) * 0.45, 1px) + 12px);
+  position: relative;
+  width: var(--body-width);
+  height: calc(var(--screen-height) + 12px);
+  background: var(--bezel);
+  border-radius: calc(var(--body-width) * 0.13);
+}
+
+/* Over the bezel, so that it takes no room from the screen. */
+.phone-body::after {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  content: '';
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.phone-body:has(.phone-typing:focus)::after {
+  box-shadow: inset 0 0 0 1.5px var(--key);
+}
+
+/* A black ring on a black body needs a gap to be seen. */
+[data-theme='light'] .phone-body:has(.phone-typing:focus)::after {
+  box-shadow:
+    0 0 0 1.5px var(--side),
+    0 0 0 3px var(--key);
+}
+
+.phone-screen {
+  position: absolute;
+  inset: 6px;
+  overflow: hidden;
+  background: var(--screen-bg);
+  border-radius: calc(var(--body-width) * 0.11);
+}
+
+.phone-live,
+.phone-picture {
+  position: absolute;
+  inset: 0;
+}
+
+.phone-live {
+  overflow: hidden;
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+
+.phone-body:not([data-live]) .phone-live {
+  visibility: hidden;
+}
+
+.phone-picture canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Only text that an input method still works on is shown here. */
+.phone-typing {
+  position: absolute;
+  bottom: 12%;
+  left: 15%;
+  width: 70%;
+  height: 36px;
+  padding: 8px 12px;
+  overflow: hidden;
+  font: 16px/20px var(--font-text);
+  color: #fff;
+  text-align: center;
+  white-space: nowrap;
+  resize: none;
+  pointer-events: none;
+  background: rgb(23 23 23 / 0.86);
+  border: 0;
+  border-radius: 18px;
+  outline: none;
+  opacity: 0;
+}
+
+.phone-typing[data-composing] {
+  opacity: 1;
+}
+
+.phone-asleep {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  gap: 12px;
+  place-content: center;
+  justify-items: center;
+  font-size: 12.5px;
+  color: rgb(255 255 255 / 0.7);
+  background: #000;
+  animation: phone-fade var(--hover);
+}
+
+.phone-asleep:focus-visible {
+  border-radius: calc(var(--body-width) * 0.11);
+  outline-offset: -4px;
+}
+
+@keyframes phone-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+/* --------------------------------------------- before the phone has a picture */
+
+.phone-idle {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 8px;
+  color: var(--ink);
+}
+
+.phone-idle img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0.16;
+}
+
+.phone-idle-box {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  align-items: center;
+  max-width: 100%;
+  padding: 14px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: rgb(255 255 255 / 0.7);
+  text-align: center;
+  background: var(--screen-bg);
+  border-radius: 18px;
+}
+
+.phone-idle-box p {
+  max-width: 200px;
+  margin: 0;
+  text-wrap: balance;
+}
+
+.phone-idle-box .phone-idle-why {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 5;
+}
+
+.phone-progress {
+  width: 132px;
+  height: 3px;
+  overflow: hidden;
+  background: rgb(255 255 255 / 0.14);
+  border-radius: 2px;
+}
+
+.phone-progress[hidden] {
+  visibility: hidden;
+}
+
+.phone-progress span {
+  display: block;
+  height: 100%;
+  background: rgb(255 255 255 / 0.8);
+  transform-origin: left;
+  transition: transform var(--hover);
+}
+
+/* --------------------------------------------------------------- side keys */
+
+/* The key itself is 3 px wide. What takes the press reaches from the bezel's
+   inner edge into the room beside the phone. */
+.phone-side-key {
+  --reach: clamp(22px, (100cqw - var(--body-width)) / 2 + 22px, 36px);
+  --side-key: #2b2b2b;
+  position: absolute;
+  z-index: 1;
+  width: var(--reach);
+  height: 9%;
+  min-height: 24px;
+}
+
+[data-theme='dark'] .phone-side-key {
+  --side-key: #3d3d3d;
+}
+
+.phone-side-key:is(.is-volume-up, .is-volume-down) {
+  right: calc(100% - 6px);
+}
+
+.phone-side-key.is-volume-up {
+  top: 17%;
+}
+
+.phone-side-key.is-volume-down {
+  top: 26.5%;
+}
+
+.phone-side-key.is-power {
+  top: 19%;
+  left: calc(100% - 6px);
+  height: 12%;
+}
+
+.phone-side-key::before {
+  position: absolute;
+  inset-block: 8%;
+  width: 3px;
+  content: '';
+  background: var(--side-key);
+  transition:
+    transform var(--press),
+    background var(--hover);
+}
+
+.phone-side-key:is(.is-volume-up, .is-volume-down)::before {
+  right: 6px;
+  border-radius: 2px 0 0 2px;
+  transform-origin: right;
+}
+
+.phone-side-key.is-power::before {
+  left: 6px;
+  border-radius: 0 2px 2px 0;
+  transform-origin: left;
+}
+
+.phone-side-key:disabled {
+  opacity: 0.55;
+}
+
+.phone-side-key:enabled:hover::before {
+  background: color-mix(in srgb, var(--side-key), var(--ink-soft) 45%);
+  transform: scaleX(1.35);
+}
+
+.phone-side-key[data-pressed]::before {
+  background: color-mix(in srgb, var(--side-key), var(--ink) 55%);
+  transform: scaleX(0.5);
+}
+
+.phone-side-key:focus-visible {
+  outline: none;
+}
+
+.phone-side-key:focus-visible::before {
+  outline: 2px solid var(--ink-soft);
+  outline-offset: 2px;
+}
+
+/* ------------------------------------------------------------------ volume */
+
+.phone-volume {
+  position: absolute;
+  top: 16%;
+  left: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  align-items: center;
+  width: 30px;
+  height: 20%;
+  min-height: 72px;
+  padding: 11px 0 8px;
+  color: rgb(255 255 255 / 0.9);
+  pointer-events: none;
+  background: rgb(23 23 23 / 0.8);
+  border-radius: 15px;
+  opacity: 0;
+  transform: translateX(-8px);
+  transition:
+    opacity var(--hover),
+    transform var(--hover);
+}
+
+.phone-volume[data-shown] {
+  opacity: 1;
+  transform: none;
+}
+
+.phone-volume-track {
+  flex: 1;
+  width: 4px;
+  overflow: hidden;
+  background: rgb(255 255 255 / 0.22);
+  border-radius: 2px;
+}
+
+.phone-volume-track span {
+  display: block;
+  height: 100%;
+  background: #fff;
+  transform-origin: bottom;
+  transition: transform var(--press);
+}
+
+/* ---------------------------------------------------------- under the phone */
+
+/* Keeps its height while it is empty: the phone does not jump when it starts. */
+.phone-footer {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  order: 2;
+  gap: 8px;
+  min-height: 50px;
+  padding: 8px 0;
+  outline: none;
+}
+
+.phone-footer > * {
+  width: 100%;
+  max-width: 420px;
+  margin: 0 auto;
+}
+
+.phone-controls {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+}
+
+.phone-controls-cell {
+  position: relative;
+}
+
+.phone-controls button:not(.phone-pill) {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 34px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-soft);
+  border-radius: 10px;
+}
+
+.phone-controls button:disabled {
+  opacity: 0.4;
+}
+
+.phone-text {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 10px;
+  background: var(--fill);
+  border-radius: 10px;
+}
+
+.phone-text input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0;
+  font: 13px var(--font-text);
+  color: var(--ink);
+  background: none;
+  border: 0;
+  outline: none;
+}
+
+.phone-text input::placeholder {
+  color: var(--ink-faint);
+}
+
+.phone-text:focus-within {
+  box-shadow: inset 0 0 0 1px var(--ink-faint);
+}
+
+.phone-text button {
+  display: grid;
+  place-items: center;
+  min-width: 24px;
+  height: 26px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.phone-text button:disabled {
+  opacity: 0.4;
+}
+
+.phone-problem {
+  position: absolute;
+  right: 8px;
+  bottom: 10px;
+  left: 8px;
+  z-index: 2;
+  padding: 8px 10px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--problem-ink);
+  text-align: center;
+  background: var(--problem-tile);
+  border-radius: 10px;
+  animation: phone-appear var(--press);
+}
+
+/* ----------------------------------------------------------------- dialogs */
+
+.phone-dialog {
+  width: min(330px, 100vw - 24px);
+  max-width: none;
+  max-height: calc(100dvh - 24px);
+  padding: 0;
+  overflow: auto;
+  color: var(--ink);
+  background: var(--ground);
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  box-shadow: 0 16px 48px rgb(0 0 0 / 0.28);
+  animation: phone-appear var(--press);
+}
+
+.phone-dialog::backdrop {
+  background: rgb(0 0 0 / 0.36);
+}
+
+.phone-dialog h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.phone-dialog-page {
+  padding: 20px;
+}
+
+.phone-dialog.is-help .phone-dialog-page {
+  display: grid;
+  gap: 10px;
+}
+
+.phone-dialog.is-help p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-soft);
+}
+
+.phone-dialog.is-help .phone-pill {
+  margin-top: 6px;
+}
+
+.phone-dialog.is-tools {
+  width: min(680px, 100vw - 24px);
+  height: min(690px, 100dvh - 24px);
+}
+
+.phone-dialog.is-tools .phone-dialog-page {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-columns: 1fr auto;
+  gap: 3px 10px;
+  height: 100%;
+}
+
+.phone-dialog.is-tools h2 {
+  font: 300 22px/28px var(--font-display);
+}
+
+.phone-tools-state {
+  display: flex;
+  grid-column: 1 / -1;
+  gap: 8px;
+  align-items: baseline;
+  margin: 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-soft);
+}
+
+.phone-tools-state::before {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  content: '';
+  background: var(--ink-faint);
+  border-radius: 50%;
+}
+
+.phone-tools-state[data-phase='running']::before {
+  background: #34c759;
+}
+
+.phone-tools-state[data-phase='failed']::before {
+  background: var(--problem-ink);
+}
+
+.phone-card {
+  position: relative;
+  grid-column: 1 / -1;
+  padding: 14px;
+  margin-top: 11px;
+  background: var(--raised);
+  border-radius: 18px;
+}
+
+.phone-card.is-logs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+}
+
+.phone-card-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.phone-card-note {
+  flex: 1;
+  font-size: 12px;
+  color: var(--ink-soft);
+  text-align: right;
+}
+
+.phone-segments {
+  display: flex;
+  background: var(--fill);
+  border-radius: 8px;
+}
+
+.phone-segments button {
+  height: 26px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  color: var(--ink-soft);
+  border-radius: 8px;
+}
+
+.phone-segments button[aria-pressed='true'] {
+  color: var(--ink);
+  background: var(--chosen-tile);
+}
+
+.phone-log {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.phone-log-text {
+  height: 100%;
+  padding: 10px;
+  overflow: auto;
+  background: var(--fill);
+  border-radius: 10px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.phone-log-text pre {
+  margin: 0;
+  font: 11px/1.45 var(--font-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.phone-log-end {
+  position: absolute;
+  right: 14px;
+  bottom: 10px;
+  height: 26px;
+  padding: 0 11px;
+  font-size: 12px;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.25);
+}
+
+.phone-log-empty {
+  position: absolute;
+  bottom: 50%;
+  left: 24px;
+  right: 24px;
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-faint);
+  text-align: center;
+  pointer-events: none;
+}
+
+.phone-card.is-disk {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.phone-card.is-disk p {
+  flex: 1;
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-soft);
+}
+
+/* ------------------------------------------------------------------ places */
+
+/* The panel is the whole page here. */
+@media (width < 700px) {
+  .phone-panel {
+    box-shadow: none;
+  }
+}
+
+/* Fingers need more than a mouse does. */
+@media (pointer: coarse) {
+  .phone-round::after {
+    position: absolute;
+    inset: -8px;
+    content: '';
+  }
+
+  .phone-header {
+    gap: 16px;
+  }
+
+  .phone-controls button:not(.phone-pill) {
+    min-height: 44px;
+  }
+
+  .phone-menu-row {
+    height: 42px;
+  }
+
+  .phone-popover.is-screenshot .phone-pill {
+    height: 42px;
+  }
+
+  .phone-text input {
+    height: 36px;
+    font-size: 16px; /* below that iOS zooms the page */
+  }
+
+  .phone-text button {
+    min-width: 36px;
+    height: 36px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .phone-spinner {
+    animation-duration: 4s;
+  }
+}

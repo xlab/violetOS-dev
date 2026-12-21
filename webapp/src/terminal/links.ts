@@ -1,0 +1,115 @@
+export interface LinkSpan {
+  row: number;
+  /** First and last cell, both part of the link. */
+  from: number;
+  to: number;
+}
+
+export interface Link {
+  url: string;
+  /** More than one when the address wraps. */
+  spans: LinkSpan[];
+}
+
+const URL_PATTERN = /(?:https?:\/\/|www\.)[^\s<>"'`\u0000-\u001f\u007f]+/gi;
+const BRACKETS = [
+  ['(', ')'],
+  ['[', ']'],
+  ['{', '}'],
+] as const;
+
+/** Without the punctuation of the sentence around it: "(see https://a.b/c_(d))." */
+function trimUrl(raw: string): string {
+  let url = raw;
+  for (;;) {
+    const before = url;
+    url = url.replace(/[.,;:!?'"]+$/, '');
+    for (const [open, close] of BRACKETS)
+      while (url.endsWith(close) && url.split(close).length > url.split(open).length) url = url.slice(0, -1);
+    if (url === before) return url;
+  }
+}
+
+/** The address to open, or null for anything but http and https. */
+export function safeUrl(raw: string): string | null {
+  const text = trimUrl(raw.trim());
+  try {
+    const url = new URL(/^www\./i.test(text) ? `https://${text}` : text);
+    const web = url.protocol === 'http:' || url.protocol === 'https:';
+    return web && (url.hostname.includes('.') || url.hostname === 'localhost') ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+export function openLink(raw: string): boolean {
+  const url = safeUrl(raw);
+  if (url) window.open(url, '_blank', 'noopener,noreferrer');
+  return url !== null;
+}
+
+/** Cells a character takes: 0 for marks that join the one before, 2 for wide ones. */
+function cellWidth(char: string): number {
+  if (/^[\p{M}\p{Cf}]/u.test(char)) return 0;
+  const code = char.codePointAt(0)!;
+  const wide =
+    (code >= 0x1100 && code <= 0x115f) ||
+    (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe30 && code <= 0xfe6f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6) ||
+    (code >= 0x1f300 && code <= 0x1f64f) ||
+    (code >= 0x1f680 && code <= 0x1f6ff) ||
+    (code >= 0x1f900 && code <= 0x1faff) ||
+    (code >= 0x20000 && code <= 0x3fffd);
+  return wide ? 2 : 1;
+}
+
+function cells(text: string): number {
+  let count = 0;
+  let last = 0;
+  for (const char of text) {
+    // U+FE0F turns a narrow symbol before it into a wide picture.
+    const width = char === '\ufe0f' && last === 1 ? 1 : cellWidth(char);
+    count += width;
+    last = width;
+  }
+  return count;
+}
+
+/** The addresses on a screen; `lines` are its rows, `cols` its width. */
+export function findLinks(lines: readonly string[], cols: number): Link[] {
+  const links: Link[] = [];
+  for (let row = 0; row < lines.length; ) {
+    // A full row may go on in the next one.
+    const group = [{row, start: 0, width: cells(lines[row])}];
+    let text = lines[row++];
+    while (group.at(-1)!.width >= cols && lines[row] && !/^\s/.test(lines[row])) {
+      const {start, width} = group.at(-1)!;
+      group.push({row, start: start + width, width: cells(lines[row])});
+      text += lines[row++];
+    }
+    for (const match of text.matchAll(URL_PATTERN)) {
+      const raw = trimUrl(match[0]);
+      const url = safeUrl(raw);
+      if (!url) continue;
+      const first = cells(text.slice(0, match.index));
+      const last = first + cells(raw) - 1;
+      const spans = group
+        .filter(part => first < part.start + part.width && last >= part.start)
+        .map(part => ({
+          row: part.row,
+          from: Math.max(0, first - part.start),
+          to: Math.min(part.width - 1, last - part.start),
+        }));
+      links.push({url, spans});
+    }
+  }
+  return links;
+}
+
+export function linkAt(links: readonly Link[], col: number, row: number): Link | undefined {
+  return links.find(link => link.spans.some(span => span.row === row && col >= span.from && col <= span.to));
+}

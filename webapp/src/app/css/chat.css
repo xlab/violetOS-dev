@@ -1,0 +1,396 @@
+/* The new chat, a chat, and the composer (docs/specs/mac-ui.md 3.2-3.5, 3.11). */
+.app-home-page,
+.app-thread-page {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.app-banner {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  width: min(var(--column), 100% - 48px);
+  margin: 58px auto 0;
+  padding: 10px 10px 10px 16px;
+  border-radius: 16px;
+  background: var(--raised);
+}
+
+.app-banner > svg {
+  width: 17px;
+  height: 17px;
+}
+
+.app-banner > span {
+  flex: 1;
+  font-size: 15px;
+  font-weight: 500;
+}
+
+/* The home is composed for the height it gets, as the dock takes some away. */
+.app-home {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  container-type: size;
+}
+
+.app-home-column {
+  --side: 60px;
+  --ring: 112px;
+  --headline: 42px;
+  --under-headline: 26px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: calc(var(--column) + 2 * var(--side));
+  min-height: 100%;
+  margin: 0 auto;
+  padding: max(60px, 15cqh) var(--side) 20px;
+}
+
+/* the banner already keeps the top bar's distance */
+.app-banner + .app-home .app-home-column {
+  padding-top: max(34px, 15cqh - 40px);
+}
+
+.app-home-ring {
+  flex: none;
+  width: var(--ring);
+  height: var(--ring);
+}
+
+.app-home h1 {
+  margin: 6px 0 var(--under-headline);
+  font: 300 var(--headline) / 1.2 var(--font-display);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.app-chips {
+  display: flex;
+  flex: none;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.app-note {
+  max-width: 460px;
+  color: var(--ink-soft);
+  font-size: 12.5px;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.app-note.problem {
+  color: var(--problem-ink);
+}
+
+.app-home .app-note {
+  margin-top: 18px;
+}
+
+.app-home .app-note + .app-pill {
+  margin-top: 10px;
+}
+
+@container (width < 580px) {
+  .app-home-column {
+    --headline: 34px;
+  }
+}
+
+@container (width < 560px) {
+  .app-chips {
+    flex-direction: column;
+    align-items: center;
+  }
+}
+
+@container (width < 500px) {
+  .app-home-column {
+    --side: 20px;
+  }
+}
+
+@container (width < 415px) {
+  .app-home-column {
+    --headline: 30px;
+  }
+}
+
+@container (width < 350px) {
+  .app-home-column {
+    --headline: 25px;
+  }
+}
+
+@container (height < 460px) {
+  .app-home-column {
+    --ring: 88px;
+    --under-headline: 18px;
+    justify-content: safe center;
+    padding-top: 52px;
+  }
+
+  .app-banner + .app-home .app-home-column {
+    padding-top: 22px;
+  }
+}
+
+@container (height < 420px) {
+  .app-home-column {
+    --ring: 56px;
+    --under-headline: 14px;
+    padding-top: 48px;
+  }
+
+  .app-home h1 {
+    margin-top: 2px;
+    font-size: min(var(--headline), 30px);
+  }
+
+  .app-banner + .app-home .app-home-column {
+    padding-top: 14px;
+  }
+
+  .app-home .app-note,
+  .app-chips {
+    margin-top: 12px;
+  }
+}
+
+@container (height < 350px) {
+  .app-home-ring {
+    display: none;
+  }
+
+  .app-home h1 {
+    font-size: min(var(--headline), 26px);
+  }
+}
+
+/* three starters below each other need more height than one row */
+@container (width < 560px) and (height < 540px) {
+  .app-home-column {
+    --ring: 56px;
+  }
+
+  .app-chips {
+    flex-flow: row wrap;
+  }
+}
+
+/* -------------------------------------------------------------- the composer */
+
+.app-composer {
+  width: 100%;
+  padding: 12px;
+  border-radius: 28px;
+  background: var(--raised);
+  cursor: text;
+}
+
+.app-composer textarea {
+  display: block;
+  width: 100%;
+  max-height: calc(10 * 1.3em + 14px);
+  margin-bottom: 6px;
+  padding: 8px 6px 6px;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: 400 15.5px/1.3 var(--font-text);
+  field-sizing: content;
+  mask-image: linear-gradient(#000 calc(100% - 12px), transparent);
+  resize: none;
+  outline: none;
+  scrollbar-width: thin;
+}
+
+/* what the rest of the home leaves of its height, three lines at least */
+.app-home textarea {
+  max-height: clamp(75px, 100cqh - var(--ring) - var(--headline) - var(--under-headline) - 245px, 215px);
+}
+
+.app-composer textarea::placeholder {
+  color: var(--ink-faint);
+  opacity: 1;
+}
+
+.app-composer-keys {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.app-composer-keys .app-quiet {
+  margin-left: -2px;
+}
+
+.app-composer-keys .app-quiet svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 2.4;
+}
+
+.app-composer-note {
+  flex: 1;
+  overflow: hidden;
+  color: var(--ink-soft);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-send {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--key);
+  color: var(--on-key);
+  transition: transform var(--press);
+}
+
+.app-send:active {
+  transform: scale(0.92);
+}
+
+.app-send:disabled {
+  background: var(--fill);
+  color: var(--ink-faint);
+  transform: none;
+}
+
+.app-send svg {
+  width: 17px;
+  height: 17px;
+  stroke-width: 2.4;
+}
+
+/* ------------------------------------------------------------------- a chat */
+
+.app-column {
+  width: 100%;
+  max-width: calc(var(--column) + 48px);
+  margin: 0 auto;
+  padding: 0 24px;
+}
+
+.app-thread {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  mask-image: linear-gradient(#000 calc(100% - 20px), transparent);
+}
+
+.app-thread > ol {
+  display: flex;
+  flex-direction: column;
+  gap: 26px;
+  padding: 68px 24px 28px;
+}
+
+.app-asked {
+  width: fit-content;
+  max-width: calc(100% - min(120px, 20%));
+  margin-left: auto;
+  padding: 10px 15px;
+  border-radius: 22px;
+  background: var(--fill);
+  font: 13.5px/1.45 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.app-answer {
+  margin-top: 10px;
+}
+
+.app-mark {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.app-mark canvas {
+  width: 28px;
+  height: 28px;
+  color: var(--ink);
+}
+
+.app-mark svg {
+  width: 15px;
+  height: 15px;
+  margin: 0 6.5px;
+}
+
+.app-answer pre {
+  max-height: min(420px, 55vh);
+  margin: 6px 0 0;
+  padding: 14px 16px;
+  overflow: auto;
+  border-radius: 18px;
+  background: var(--raised);
+  font: 12.5px/1.5 var(--font-mono);
+  tab-size: 8;
+  white-space: pre;
+  scrollbar-width: thin;
+}
+
+.app-answer pre:focus-visible {
+  outline: 2px solid var(--ink-soft);
+}
+
+.app-run-note {
+  margin-top: 8px;
+  padding-left: 6px;
+  color: var(--ink-soft);
+  font-size: 13px;
+}
+
+.app-run-note.problem {
+  color: var(--problem-ink);
+}
+
+.app-run-keys {
+  display: flex;
+  gap: 2px;
+  margin: 6px 0 0 -5px;
+}
+
+.app-run-keys .app-quiet {
+  gap: 6px;
+  height: 30px;
+  color: var(--ink-soft);
+  font-size: 12.5px;
+}
+
+.app-thread-composer {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  max-width: calc(var(--column) + 48px);
+  margin: 0 auto;
+  padding: 0 24px 18px;
+}
+
+[data-mode='compact'] :is(.app-thread-composer, .app-thread > ol) {
+  padding-inline: 14px;
+}

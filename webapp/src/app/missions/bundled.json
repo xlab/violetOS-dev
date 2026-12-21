@@ -1,0 +1,265 @@
+{
+ "generated_at": "2026-12-19T20:47:20Z",
+ "issues": [
+  {
+   "number": 228,
+   "title": "Seamless Voice Network Handoff",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:os"
+   ],
+   "body": "## Summary\nKeep live voice responsive when Wi-Fi fades but cellular data is available.\n\n## Points\n300\n\n## Goal\nWhen someone moves out of Wi-Fi range during an active live voice session, VioletOS should recognize that the Wi-Fi path has become unreliable and move the session onto available cellular data promptly. The session should continue as the same conversation instead of hanging while Wi-Fi remains associated or forcing the person to restart. Respect the user's mobile-data settings, microphone permissions, and existing privacy boundaries."
+  },
+  {
+   "number": 220,
+   "title": "Adaptive Night Light",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:os"
+   ],
+   "body": "## Summary\nWarm Violet’s display after dark, adapting gently to time and ambient light.\n\n## Points\n300\n\n## Goal\nAdd an optional, system-wide adaptive night-light setting for VioletOS. Let people schedule warmer screen colors for the evening and, when supported, adjust the effect to ambient light. First establish which ambient-light sensors VioletOS exposes. Prefer a dedicated light sensor; if camera-based light estimation is considered as a fallback, make it explicitly opt-in, permission-gated, processed on-device, and never save or transmit camera frames. The scheduled mode should still work when no light sensor is available."
+  },
+  {
+   "number": 207,
+   "title": "Screen Privacy",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:security"
+   ],
+   "body": "## Summary\nVerify that the compositor protects other apps and trusted surfaces.\n\n## Points\n310\n\n## The Problem\nAn app should only be able to see the surfaces it was given.\n\n## The Mission\nYou’ll verify that the compositor shares only the surfaces an app is authorized to read."
+  },
+  {
+   "number": 206,
+   "title": "Trusted Prompts",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:security"
+   ],
+   "body": "## Summary\nVerify that app surfaces cannot obscure or imitate trusted controls.\n\n## Points\n470\n\n## The Problem\nA trusted approval prompt needs to stay recognizable when apps draw nearby.\n\n## The Mission\nYou’ll verify that the compositor keeps consent prompts recognizable and visible when app content is drawn around them."
+  },
+  {
+   "number": 205,
+   "title": "Sensor Frames",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:security"
+   ],
+   "body": "## Summary\nVerify that the sensor parser handles invalid frames safely.\n\n## Points\n170\n\n## The Problem\nA sensor service depends on messages it didn’t create.\n\n## The Mission\nYou’ll verify that the Fogona sensor service safely handles invalid wire data without dropping ordinary sensor readings."
+  },
+  {
+   "number": 203,
+   "title": "Crash History",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:os"
+   ],
+   "body": "## Summary\nMake retained crash records accessible in Settings.\n\n## Points\n160\n\n## The Problem\nAfter a reboot, the crash that caused it can be hard to find.\n\n## The Mission\nYou’ll add retained crash records to Settings so people can inspect what went wrong after a reboot."
+  },
+  {
+   "number": 202,
+   "title": "Spacebar Cursor",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:os"
+   ],
+   "body": "## Summary\nTurn a hold and drag on Space into precise cursor movement.\n\n## Points\n220\n\n## The Problem\nA fingertip can hide the exact spot where you want to put the cursor.\n\n## The Mission\nYou’ll turn the shared keyboard’s Space key into a trackpad when people hold and drag, so they can move the cursor precisely without covering the text."
+  },
+  {
+   "number": 201,
+   "title": "Home Search",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:os"
+   ],
+   "body": "## Summary\nAdd a search drawer that makes things findable from Home.\n\n## Points\n290\n\n## The Problem\nFinding one app shouldn’t mean scanning every tile.\n\n## The Mission\nYou’ll add a search drawer to Home so people can find apps, settings, and notes from one place."
+  },
+  {
+   "number": 200,
+   "title": "Haptic Tuning",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:os"
+   ],
+   "body": "## Summary\nTune and verify consistent haptic detents across the controls.\n\n## Points\n150\n\n## The Problem\nThe same press can feel different from one Faceplate control to the next.\n\n## The Mission\nYou’ll tune the vibration feedback in Faceplate so the same kind of press feels consistent across controls."
+  },
+  {
+   "number": 199,
+   "title": "Live Appearance",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:os"
+   ],
+   "body": "## Summary\nMake Faceplate reload accent and font scale live.\n\n## Points\n260\n\n## The Problem\nA color or text-size change should be visible as soon as you pick it.\n\n## The Mission\nYou’ll make Faceplate update its accent color and text size as soon as people change them in Settings."
+  },
+  {
+   "number": 198,
+   "title": "Quick Controls",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:os"
+   ],
+   "body": "## Summary\nBuild a control shade for the toggles people reach for most.\n\n## Points\n280\n\n## The Problem\nA common setting is buried just when you need it quickly.\n\n## The Mission\nYou’ll add a quick-controls panel to VioletOS so people can reach common toggles without digging through Settings."
+  },
+  {
+   "number": 197,
+   "title": "Sun Compass",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:app"
+   ],
+   "body": "## Summary\nBuild a compass that shows the sun’s path and golden-hour windows.\n\n## Points\n240\n\n## The Problem\nThe light you planned for can disappear behind the wrong ridge.\n\n## The Mission\nYou’ll build an app that shows where the sun will move and when the light will be right, so people can plan where to stand."
+  },
+  {
+   "number": 196,
+   "title": "Weather Log",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:app"
+   ],
+   "body": "## Summary\nBuild a log that records barometer trends and marks changing conditions.\n\n## Points\n240\n\n## The Problem\nA storm can build before you notice the pressure falling.\n\n## The Mission\nYou’ll build an app that records air pressure over time so people can see when conditions start to change."
+  },
+  {
+   "number": 195,
+   "title": "Sample Chopper",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:app"
+   ],
+   "body": "## Summary\nBuild a tool for slicing audio, changing pitch, and playing the pieces.\n\n## Points\n440\n\n## The Problem\nThe best half-second of a recording is buried in the rest of it.\n\n## The Mission\nYou’ll build an app that lets people trim a recording into samples, change their pitch, and play the pieces."
+  },
+  {
+   "number": 194,
+   "title": "Tone Telegraph",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:app"
+   ],
+   "body": "## Summary\nBuild a telegraph that turns messages into tones and helps people practice.\n\n## Points\n140\n\n## The Problem\nA string of dots and dashes is hard to learn from a chart alone.\n\n## The Mission\nYou’ll build an app that turns a message into Morse tones and lets people practice recognizing them by ear."
+  },
+  {
+   "number": 193,
+   "title": "Metronome",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:app"
+   ],
+   "body": "## Summary\nBuild a metronome that can play and clearly distinguish both patterns.\n\n## Points\n140\n\n## The Problem\nA steady click can be hard to follow when two rhythms overlap.\n\n## The Mission\nYou’ll build an app that plays two rhythms with distinct clicks, so people can hear where the beats line up."
+  },
+  {
+   "number": 192,
+   "title": "Spirograph",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:app"
+   ],
+   "body": "## Summary\nBuild a live pattern maker people can tune and save.\n\n## Points\n120\n\n## The Problem\nSmall changes in a drawing rule can produce wildly different shapes.\n\n## The Mission\nYou’ll build an app that redraws a pattern as people turn its controls, so they can see which changes make a tighter spiral or a wider loop."
+  },
+  {
+   "number": 191,
+   "title": "Color Swatches",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:app"
+   ],
+   "body": "## Summary\nBuild a swatchbook that captures, organizes, and exports palettes.\n\n## Points\n140\n\n## The Problem\nFinding a great color is easy. Finding it again is harder.\n\n## The Mission\nYou’ll build an app that lets people capture colors, group them into palettes, and export them for another project."
+  },
+  {
+   "number": 190,
+   "title": "Flipbook",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:app"
+   ],
+   "body": "## Summary\nBuild a frame-by-frame editor that lets people draw, preview, and loop a scene.\n\n## Points\n280\n\n## The Problem\nA single drawing can’t show how a motion should feel.\n\n## The Mission\nYou’ll build an app that lets people draw a few frames and play them back, so they can see how a movement feels before they finish the drawing."
+  },
+  {
+   "number": 189,
+   "title": "Text Art",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:app"
+   ],
+   "body": "## Summary\nBuild a fixed-width editor for drawing and exporting with characters and color.\n\n## Points\n140\n\n## The Problem\nPictures lose their shape when all you have is a terminal.\n\n## The Mission\nYou’ll build an app that lets people draw pictures with fixed-width characters and export them with their layout intact."
+  },
+  {
+   "number": 188,
+   "title": "Pixel Studio",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:app"
+   ],
+   "body": "## Summary\nBuild a dot-matrix editor with exact pixel control and export.\n\n## Points\n260\n\n## The Problem\nA tiny icon falls apart if even one pixel lands wrong.\n\n## The Mission\nYou’ll build an app that lets people draw icons at several sizes in monochrome or color, preview them, and export them for use in VioletOS apps."
+  },
+  {
+   "number": 183,
+   "title": "App Sandbox",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:security"
+   ],
+   "body": "## Summary\nMake sure downloaded apps can’t get extra permissions.\n\n## Points\n300\n\n## Goal\nVerify that VioletOS enforces an app’s permissions when it installs, loads, and runs."
+  },
+  {
+   "number": 182,
+   "title": "File Safety",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:security"
+   ],
+   "body": "## Summary\nCheck that apps can only reach approved files and services.\n\n## Points\n480\n\n## Goal\nReview and test the boundaries that keep each app within its own file and service permissions."
+  },
+  {
+   "number": 181,
+   "title": "Keyboard",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:os"
+   ],
+   "body": "## Summary\nHold Backspace to erase words, or double-tap Space for a period.\n\n## Points\n140\n\n## Goal\nBuild both shortcuts into the shared Violet keyboard so they work consistently across Faceplate apps."
+  },
+  {
+   "number": 180,
+   "title": "Battery Monitor",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:os"
+   ],
+   "body": "## Summary\nSee battery temperature and how fast it charges or drains.\n\n## Points\n250\n\n## Goal\nAdd a Battery page in Settings with live charge, voltage, current, and temperature, plus a discharge history."
+  },
+  {
+   "number": 178,
+   "title": "Focus Timer",
+   "state": "open",
+   "labels": [
+    "mission",
+    "mission:app"
+   ],
+   "body": "## Summary\nSet a focus timer and take breaks between sessions.\n\n## Points\n220\n\n## Goal\nBuild a timer with preset and custom focus sessions, a countdown, and a daily streak."
+  }
+ ]
+}

@@ -1,0 +1,380 @@
+/* Keys, menus and boxes shared by every page (docs/specs/mac-ui.md 1.8). */
+.app-pill {
+  --h: 28px;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: var(--h);
+  padding: 0 16px;
+  border-radius: round(calc(var(--h) * 0.3), 1px);
+  background: var(--fill);
+  color: var(--ink);
+  font-size: 14px;
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    background var(--hover),
+    transform var(--press);
+}
+
+.app-pill:hover {
+  background: var(--fill-hover);
+}
+
+.app-pill:active {
+  transform: scale(0.985);
+}
+
+.app-pill:disabled {
+  opacity: 0.4;
+}
+
+.app-pill.dark {
+  background: var(--key);
+  color: var(--on-key);
+}
+
+.app-pill.dark:hover {
+  background: color-mix(in srgb, var(--key) 86%, transparent);
+}
+
+.app-pill.danger {
+  background: var(--problem-tile);
+  color: var(--problem-ink);
+}
+
+.app-pill.h32 {
+  --h: 32px;
+}
+
+.app-pill.h34 {
+  --h: 34px;
+}
+
+.app-pill.h36 {
+  --h: 36px;
+  font-size: 13.5px;
+}
+
+.app-pill.h40 {
+  --h: 40px;
+}
+
+.app-pill.h44 {
+  --h: 44px;
+}
+
+.app-pill svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.75;
+}
+
+.app-glass {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 15px;
+  background: var(--glass);
+  box-shadow: inset 0 0 0 0.5px var(--glass-edge);
+  backdrop-filter: blur(16px) saturate(1.5);
+  font-size: 13px;
+  text-decoration: none;
+  color: var(--ink);
+  transition:
+    background var(--hover),
+    transform var(--press);
+}
+
+.app-glass:hover {
+  background: var(--raised);
+}
+
+.app-glass:active {
+  transform: scale(0.97);
+}
+
+.app-glass svg {
+  width: 14px;
+  height: 14px;
+}
+
+.app-round {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+  background: var(--fill);
+  color: var(--ink-soft);
+  transition: transform var(--press);
+}
+
+.app-round:active {
+  transform: scale(0.94);
+}
+
+.app-round[aria-pressed='true'] {
+  color: var(--ink);
+}
+
+.app-round svg {
+  width: calc(var(--size) * 0.48);
+  height: calc(var(--size) * 0.48);
+  stroke-width: 2.1;
+}
+
+.app-round.s28 {
+  --size: 28px;
+}
+
+.app-round.s30 {
+  --size: 30px;
+}
+
+.app-round.s32 {
+  --size: 32px;
+}
+
+/* a key without a ground of its own */
+.app-plain-key {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--ink-soft);
+}
+
+.app-plain-key:hover {
+  color: var(--ink);
+}
+
+.app-plain-key:disabled {
+  opacity: 0.4;
+}
+
+.app-plain-key svg {
+  width: 15px;
+  height: 15px;
+}
+
+.app-quiet {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  transition:
+    background var(--hover),
+    transform var(--press);
+}
+
+.app-quiet:is(:hover, [aria-expanded='true']) {
+  background: var(--fill);
+}
+
+.app-quiet:active {
+  transform: scale(0.985);
+}
+
+.app-quiet svg {
+  width: 14px;
+  height: 14px;
+  color: var(--ink-soft);
+}
+
+/* ---------------------------------------------------------- menus and boxes */
+
+.app-popover {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 10;
+  min-width: 168px;
+  max-width: calc(100vw - 16px);
+  padding: 6px;
+  border-radius: 15px;
+  background: var(--ground);
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 4px 14px rgb(0 0 0 / 0.14);
+  font-size: 14px;
+  animation: app-appear 140ms ease-out;
+}
+
+.app-popover p {
+  margin: 0;
+}
+
+.app-popover [role^='menuitem'] {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  text-align: left;
+}
+
+.app-popover [role^='menuitem']:is(:hover, :focus-visible) {
+  background: var(--fill);
+  outline: none;
+}
+
+.app-popover [aria-disabled='true']:hover:not(:focus-visible) {
+  background: none;
+}
+
+.app-popover .danger {
+  color: var(--problem-ink);
+}
+
+.app-popover.app-models {
+  width: 300px;
+  padding: 10px;
+}
+
+.app-menu-heading {
+  padding: 4px 12px 6px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.app-models [role='menuitemradio'] {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 1px 8px;
+  padding: 9px 12px;
+  border-radius: 12px;
+}
+
+.app-models small {
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+
+.app-models span small {
+  margin-left: 5px;
+}
+
+.app-models [role='menuitemradio'] > small {
+  grid-row: 2;
+}
+
+.app-models svg {
+  grid-area: 1 / 2 / 3 / 3;
+  align-self: center;
+  width: 14px;
+  height: 14px;
+}
+
+.app-models [aria-disabled='true'] > span {
+  color: var(--ink-faint);
+}
+
+.app-popover.app-handoff {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: 324px;
+  padding: 18px 18px 12px;
+  text-align: center;
+}
+
+.app-handoff p {
+  margin-bottom: 8px;
+  color: var(--ink-soft);
+  line-height: 1.4;
+}
+
+.app-handoff .app-pill {
+  width: 144px;
+}
+
+.app-handoff .app-pill svg {
+  width: 21px;
+  height: 21px;
+}
+
+.app-handoff .app-handoff-said {
+  min-height: 18px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.app-dialog {
+  width: min(360px, calc(100vw - 32px));
+  padding: 0;
+  border: 0;
+  border-radius: 24px;
+  background: var(--ground);
+  color: var(--ink);
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 12px 40px rgb(0 0 0 / 0.3);
+  animation: app-appear 140ms ease-out;
+}
+
+.app-dialog::backdrop {
+  background: rgb(0 0 0 / 0.34);
+}
+
+.app-dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 22px;
+}
+
+.app-dialog h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.app-dialog p {
+  margin: 0;
+  color: var(--ink-soft);
+  line-height: 1.45;
+}
+
+.app-dialog input {
+  width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--fill);
+  color: var(--ink);
+  font: inherit;
+  outline: none;
+}
+
+.app-dialog input:focus-visible {
+  box-shadow: 0 0 0 2px var(--ink-soft);
+}
+
+.app-dialog-keys {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+:is(.app-window, .app-popover) a:focus-visible {
+  outline: 2px solid var(--ink-soft);
+  outline-offset: 2px;
+}

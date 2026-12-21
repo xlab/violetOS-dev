@@ -1,0 +1,477 @@
+/* The parts of the window and how they come and go (docs/specs/mac-ui.md 2). */
+:root {
+  /* the package calls its family "Nunito Variable" */
+  --font-display: ui-rounded, 'SF Pro Rounded', 'Nunito Variable', system-ui, sans-serif;
+  --switcher: calc(54px + env(safe-area-inset-bottom));
+}
+
+.app-window {
+  position: relative;
+  height: var(--view-height, 100dvh);
+  overflow: hidden;
+  background: var(--ground);
+}
+
+:where(.app-side, .app-page, .app-source) :where(h1, h2, h3, p, ul, ol, dl, dd) {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.app-side {
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: 3;
+  width: var(--sidebar-width);
+  transform: translateX(-100%);
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    transform var(--glide),
+    opacity var(--glide),
+    visibility 0s 700ms;
+}
+
+[data-sidebar] > .app-side {
+  transform: none;
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 0s;
+}
+
+.app-main {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  transition:
+    left var(--glide),
+    right var(--glide);
+}
+
+[data-sidebar]:not([data-mode='compact']) > .app-main {
+  left: var(--sidebar-width);
+}
+
+[data-phone]:not([data-mode='compact']) > .app-main {
+  right: var(--panel-width);
+}
+
+.app-phone {
+  position: absolute;
+  inset: 0 0 0 auto;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  width: var(--panel-width);
+  background: var(--side);
+  transform: translateX(100%);
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    transform var(--glide),
+    opacity var(--glide),
+    visibility 0s 700ms;
+}
+
+[data-phone] > .app-phone {
+  transform: none;
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 0s;
+}
+
+.app-phone-fill {
+  flex: 1;
+  min-height: 0;
+}
+
+/* ------------------------------------------------------------- the main area */
+
+.app-page {
+  flex: 1;
+  min-height: 0;
+  animation: app-appear 180ms ease-out;
+}
+
+.app-page[hidden] {
+  display: none;
+}
+
+@keyframes app-appear {
+  from {
+    opacity: 0;
+  }
+}
+
+/* The body keeps the dock's height while the dock opens and closes over it, so
+   the panes are not measured on the way. */
+.app-terminal {
+  position: relative;
+  flex: none;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  transition:
+    height var(--glide),
+    visibility 0s 700ms;
+}
+
+.app-terminal-body {
+  height: var(--dock);
+  border-top: 1px solid var(--line);
+}
+
+[data-terminal='dock'] .app-terminal {
+  height: var(--dock);
+  visibility: visible;
+  transition-delay: 0s;
+}
+
+[data-terminal='full'] .app-terminal {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+  margin-top: var(--bar-height);
+  visibility: visible;
+  transition: none;
+}
+
+[data-terminal='full'] .app-terminal-body {
+  height: 100%;
+}
+
+[data-mode='compact'] .app-terminal-body {
+  border-top: 0;
+}
+
+[data-dragging] .app-terminal {
+  transition: none;
+}
+
+[data-dragging] {
+  cursor: row-resize;
+  user-select: none;
+}
+
+.app-dock-edge {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  height: 9px;
+  cursor: row-resize;
+  touch-action: none;
+}
+
+.app-dock-edge::after {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1px;
+  background: transparent;
+  transition: background var(--hover);
+}
+
+.app-dock-edge:hover::after,
+[data-dragging] .app-dock-edge::after {
+  background: var(--ink-faint);
+}
+
+.app-dock-edge:focus-visible {
+  outline: none;
+}
+
+.app-dock-edge:focus-visible::after {
+  height: 2px;
+  background: var(--ink-soft);
+}
+
+/* --------------------------------------------------------------- the top bar */
+
+.app-bar {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--bar-height);
+  padding: 0 12px;
+  pointer-events: none;
+}
+
+.app-bar::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: -1;
+  height: 62px;
+  background: linear-gradient(var(--ground) 55%, transparent);
+}
+
+/* the line beside the list in Settings runs to the top of the window */
+:not([data-mode='compact']) > .app-main:has(.app-settings) .app-bar::before {
+  left: 148px;
+}
+
+.app-bar :is(button, a) {
+  pointer-events: auto;
+}
+
+.app-bar-pair {
+  display: flex;
+  gap: 6px;
+}
+
+.app-bar-space {
+  flex: 1;
+}
+
+/* --------------------------------------------------------------- the sidebar */
+
+.app-sidebar {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 0 10px 10px;
+  background: var(--side);
+  border-right: 1px solid var(--line);
+}
+
+.app-sidebar-top {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  height: var(--bar-height);
+}
+
+.app-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 12px;
+  border-radius: 11px;
+  font-size: 13.5px;
+  text-align: left;
+  transition:
+    background var(--hover),
+    transform var(--press);
+}
+
+.app-row:hover {
+  background: var(--hover-tint);
+}
+
+.app-row:active {
+  transform: scale(0.98);
+}
+
+.app-row[aria-current] {
+  background: var(--fill-selected);
+}
+
+.app-row > svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.75;
+}
+
+.app-row-title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-row-count {
+  color: var(--ink-faint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.app-row.two {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+}
+
+.app-row-when {
+  color: var(--ink-soft);
+  font-size: 11.5px;
+}
+
+.app-sidebar h2 {
+  flex: none;
+  padding: 16px 0 0 12px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.app-history {
+  flex: 1;
+  min-height: 0;
+  margin-bottom: 6px;
+  padding: 6px 0 22px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  mask-image: linear-gradient(transparent, #000 6px calc(100% - 22px), transparent);
+}
+
+.app-history > li + li {
+  margin-top: 2px;
+}
+
+.app-chat-row {
+  position: relative;
+}
+
+.app-chat-row .app-plain-key {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  opacity: 0;
+  translate: 0 -50%;
+}
+
+.app-chat-row:is(:hover, :focus-within, [data-menu]) .app-row {
+  padding-right: 38px;
+}
+
+.app-chat-row:is(:hover, :focus-within, [data-menu]) .app-plain-key {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .app-chat-row .app-row {
+    padding-right: 38px;
+  }
+
+  .app-chat-row .app-plain-key {
+    opacity: 1;
+  }
+}
+
+/* ------------------------------------------------------- under the phone, 3.9 */
+
+.app-source {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 20px;
+  border-left: 1px solid var(--line);
+}
+
+.app-source p {
+  color: var(--ink-soft);
+  font-size: 12.5px;
+}
+
+.app-source div {
+  display: flex;
+  gap: 8px;
+}
+
+/* ------------------------------------------- a small screen: one part at a time */
+
+[data-mode='compact'] > :is(.app-main, .app-phone) {
+  inset: 0 0 var(--switcher);
+  width: auto;
+  transform: none;
+  transition: none;
+}
+
+[data-mode='compact'][data-phone] > .app-main {
+  visibility: hidden;
+}
+
+[data-mode='compact'] .app-terminal {
+  transition: none;
+}
+
+[data-mode='compact'][data-terminal='full'] .app-terminal {
+  margin-top: env(safe-area-inset-top);
+}
+
+[data-mode='compact'] > .app-side {
+  z-index: 5;
+  width: min(300px, 84vw);
+}
+
+.app-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  background: rgb(0 0 0 / 0.4);
+  animation: app-appear 180ms ease-out;
+}
+
+.app-switcher {
+  position: absolute;
+  inset: auto 0 0;
+  display: flex;
+  height: var(--switcher);
+  padding: 0 8px env(safe-area-inset-bottom);
+  background: var(--side);
+  border-top: 1px solid var(--line);
+}
+
+.app-switcher button {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border-radius: 11px;
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.app-switcher button[aria-current] {
+  color: var(--ink);
+}
+
+.app-switcher svg {
+  width: 20px;
+  height: 20px;
+  stroke-width: 1.75;
+}
+
+/* the software keyboard needs the room more */
+[data-keyboard] {
+  --switcher: 0px;
+}
+
+[data-keyboard] .app-switcher {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-side,
+  .app-phone,
+  .app-terminal {
+    transition-delay: 0s;
+  }
+
+  .app-page,
+  .app-scrim,
+  .app-popover,
+  .app-dialog {
+    animation: none;
+  }
+}
+
+.app-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

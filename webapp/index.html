@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <title>Violet</title>
+    <meta name="description" content="VioletOS, an seL4 phone, running in your browser with a shell on it." />
+    <meta name="theme-color" content="#0b0b0b" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <script>
+      // before the first paint; src/app/state/theme.ts keeps it right after that
+      (() => {
+        let choice = 'system';
+        try {
+          choice = JSON.parse(localStorage.getItem('violet.appearance')) || choice;
+        } catch {}
+        const light = choice === 'light' || (choice !== 'dark' && matchMedia('(prefers-color-scheme: light)').matches);
+        if (light) {
+          document.documentElement.dataset.theme = 'light';
+          document.querySelector('meta[name="theme-color"]').content = '#ffffff';
+        }
+      })();
+    </script>
+    <style>
+      html {
+        background: #0b0b0b;
+      }
+      html[data-theme='light'] {
+        background: #fff;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
