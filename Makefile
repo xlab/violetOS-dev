@@ -1,6 +1,6 @@
 # VioletOS on the web
 #
-#   make init     clone the vendored checkouts, build WraithTerm, install packages (once)
+#   make init     fetch the submodules, build WraithTerm, install packages (once)
 #   make source   copy the phone's image out of the installed Violet Agent.app
 #   make all      build TinyARM, the phone's shell and the pack
 #   make dev      http://127.0.0.1:7780
@@ -10,8 +10,6 @@ SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := help
 
 TINYARM_DIR    ?= $(CURDIR)/vendor/tinyarm
-TINYARM_REF    ?= f/virt
-WRAITHTERM_REF ?= 0fd4617
 VIOLETOS_TREE  ?= $(CURDIR)/VioletOS
 # Where `make source` takes qemu64.bin, qemu64.json, initfs.cpio and their manifest from.
 EMULATOR_DIR   ?= /Applications/Violet Agent.app/Contents/Resources/Emulator
@@ -26,10 +24,8 @@ export TINYARM_DIR VIOLETOS_TREE DEV_PORT ZIG
 help: ## Show this list
 	@awk -F':.*## ' '/^[a-z-]+:.*## /{printf "  make %-11s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-init: ## Clone TinyARM, WraithTerm and VioletOS where they are missing, build WraithTerm, install packages
-	@[ -d "$(TINYARM_DIR)" ] || git clone -b $(TINYARM_REF) git@trylle.com:xlab/tinyarm.git "$(TINYARM_DIR)"
-	@[ -d vendor/wraithterm ] || { git clone git@trylle.com:trylle/wraithterm-vibeduo.git vendor/wraithterm && git -C vendor/wraithterm checkout -q $(WRAITHTERM_REF); }
-	@[ -d VioletOS ] || git clone https://github.com/Immortal-Protocols/VioletOS.git VioletOS
+init: ## Fetch the submodules that are missing, build WraithTerm, install packages
+	@for module in vendor/tinyarm vendor/wraithterm VioletOS; do [ -e $$module/.git ] || git submodule update --init $$module; done
 	@[ -f vendor/wraithterm/packages/wraith/dist/index.js ] || (cd vendor/wraithterm && npm ci --no-audit --no-fund && npm run build:sdk)  # install copies what is built
 	$(MAKE) install
 

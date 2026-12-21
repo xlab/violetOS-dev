@@ -1,0 +1,11 @@
+[submodule "vendor/tinyarm"]
+	path = vendor/tinyarm
+	url = https://trylle.com/xlab/tinyarm.git
+	branch = f/virt
+# v0.6.0-vibeduo
+[submodule "vendor/wraithterm"]
+	path = vendor/wraithterm
+	url = https://trylle.com/trylle/wraithterm-vibeduo.git
+[submodule "VioletOS"]
+	path = VioletOS
+	url = https://github.com/Immortal-Protocols/VioletOS.git

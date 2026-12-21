@@ -13,10 +13,6 @@ webapp/public/vm/tinyarm-jit.js
 webapp/public/vm/tinyarm-cpu-worker.js
 webapp/public/vm/browser_wasi_shim/
 
-# Checkouts of their own
-VioletOS/
-vendor/
-
 .DS_Store
 .env*
 !.env.example
