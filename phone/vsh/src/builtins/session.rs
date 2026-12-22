@@ -7,9 +7,9 @@ use crate::bytes::{self, decode, encode, from_os};
 use crate::phone;
 use crate::pane::ending;
 use crate::parse::escape::in_quotes;
-use crate::job::{Job, Process, known};
+use crate::job::{Job, Process, cancelled, known};
 use crate::signals;
-use crate::shell::{Leave, Shell, why};
+use crate::shell::{Background, Leave, Shell, why};
 use crate::standalone::{Request, Source};
 use crate::streams::Input;
 use crate::tty::RESET_MODES;
@@ -48,8 +48,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "hostname", usage: "[-s]", run: hostname },
     Builtin { name: "uptime", usage: "[-p]", run: uptime },
     Builtin { name: "id", usage: "[-u | -g]", run: id },
-    Builtin { name: "jobs", usage: "[-p] [%JOB]..  commands started with &; $! is the last", run: jobs },
-    Builtin { name: "wait", usage: "[%JOB | PID]..  until they end", run: wait },
+    Builtin { name: "jobs", usage: "[-p] [-r | -s] [%JOB]..  commands started with &; $! is the last", run: jobs },
+    Builtin { name: "wait", usage: "[-n] [-p NAME] [%JOB | PID]..  until they end; -n: until one does", run: wait },
+    Builtin { name: "disown", usage: "[-h] [-a | -r | %JOB | PID]..  jobs that do not end with the pane", run: disown },
     Builtin { name: "kill", usage: "[-SIGNAL | -s SIGNAL] PID | %JOB ..  0: this script and its jobs", run: kill },
     Builtin { name: "break", usage: "[N]", run: |call| leave(call, Leave::Break) },
     Builtin { name: "continue", usage: "[N]", run: |call| leave(call, Leave::Continue) },
@@ -492,17 +493,57 @@ fn id(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
+/// The job that `%N`, `%%`, `%-`, `%TEXT`, `%?TEXT` or a number like that of `$!` means, of these, the newest first.
+fn named(jobs: Vec<Background>, name: &str) -> io::Result<Background> {
+    let no_such = || io::Error::other("no such job");
+    let Some(text) = name.strip_prefix('%') else {
+        let number: i32 = name.parse().map_err(|_| no_such())?;
+        // What the program of one is may take a while to know.
+        let found = jobs.iter().find(|job| job.job.number == number).or_else(|| jobs.iter().find(|job| job.process() == number));
+        return found.cloned().ok_or_else(no_such);
+    };
+    // Once it is said that a job has ended its number may be another one's too.
+    let (told, jobs): (Vec<_>, Vec<_>) = jobs.into_iter().filter(|job| !job.fate().disowned).partition(|job| job.fate().told);
+    let mut jobs = jobs.into_iter();
+    let found = match text.parse::<usize>() {
+        Ok(number) => jobs.chain(told).find(|job| job.number == number),
+        _ if matches!(text, "" | "%" | "+") => jobs.next(),
+        _ if text == "-" => jobs.nth(1),
+        _ => {
+            let fits = |job: &Background| text.strip_prefix('?').map_or(job.source.starts_with(text), |part| job.source.contains(part));
+            let mut fitting = jobs.filter(|job| fits(job));
+            let found = fitting.next();
+            if fitting.next().is_some() {
+                return Err(io::Error::other("more than one job is called that"));
+            }
+            found
+        }
+    };
+    found.ok_or_else(no_such)
+}
+
 fn jobs(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("pl", "")?;
-    for background in call.shell.jobs() {
-        if !options.rest.is_empty() && !options.rest.iter().any(|name| background.is(name)) {
+    let options = call.options("plrsn", "")?;
+    let mut shown = Vec::new();
+    for name in &options.rest {
+        match named(call.shell.jobs(), name) {
+            Ok(job) => shown.push(job),
+            Err(error) => call.complain(&format!("{name}: {error}")),
+        }
+    }
+    if options.rest.is_empty() {
+        shown.extend(call.shell.jobs().into_iter().rev().filter(|job| !job.fate().disowned && !job.fate().told));
+    }
+    for background in shown {
+        let status = background.ended();
+        // Nothing here is ever stopped. One that ended is shown once, by the shell itself: `$(jobs | wc -l)` waits for one to go.
+        if options.has('s') || (status.is_some() && (options.has('r') || (call.shell.is_subshell() && options.rest.is_empty()))) {
             continue;
         }
-        let status = background.ended();
+        // The pane says it before the next line too.
+        background.fate().told |= status.is_some() && !call.shell.is_subshell() && !call.shell.interactive;
         if options.has('p') {
-            if status.is_none() {
-                writeln!(call.out, "{}", background.process())?;
-            }
+            writeln!(call.out, "{}", background.process())?;
             continue;
         }
         let pids: Vec<String> = background.job.pids().iter().map(i32::to_string).collect();
@@ -512,29 +553,73 @@ fn jobs(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
-/// What each name stands for ends with; without a name all have to end, which is 0.
+/// What each name stands for ends with; without a name all have to end, which is 0. `-n`: only the next of them.
 fn wait(call: &mut Call) -> io::Result<i32> {
-    if call.args.is_empty() {
-        while call.shell.own_jobs().iter().any(|background| background.ended().is_none()) {
-            pause(call, Duration::from_millis(20))?;
-        }
-        return Ok(0);
+    let options = call.options("fn", "p")?;
+    let all = options.rest.is_empty();
+    let mut jobs: Vec<Option<Background>> = Vec::new();
+    if all {
+        jobs.extend(call.shell.own_jobs().into_iter().rev().filter(|job| !job.fate().disowned).map(Some));
     }
-    let mut last = 0;
-    for name in call.args {
-        let Some(background) = call.shell.own_jobs().into_iter().find(|background| background.is(name)) else {
+    for name in &options.rest {
+        let job = named(call.shell.own_jobs(), name).ok();
+        if job.is_none() {
             call.complain(&format!("{name} is no job of this shell"));
-            last = 127;
-            continue;
-        };
-        last = loop {
-            if let Some(status) = background.ended() {
-                break status;
-            }
-            pause(call, Duration::from_millis(20))?;
-        };
+        }
+        jobs.push(job);
     }
-    Ok(last)
+    let mut last = None;
+    if options.has('n') {
+        jobs.retain(|job| job.as_ref().is_some_and(|job| !job.fate().told));
+        if !jobs.is_empty() {
+            last = Some(until(call, || jobs.iter().flatten().find(|job| job.ended().is_some()).cloned())?);
+        }
+    } else {
+        for job in jobs {
+            if let Some(job) = &job {
+                until(call, || job.ended())?;
+                job.fate().told = true;
+            }
+            last = job;
+        }
+    }
+    if let Some(job) = &last {
+        job.fate().told = true;
+    }
+    if let Some(name) = options.value('p') {
+        call.shell.unset(name, None).map_err(|what| usage(&what))?;
+        if let Some(job) = last.as_ref().filter(|_| !all || options.has('n')) {
+            call.shell.assign(name, None, job.process().to_string()).map_err(|what| usage(&what))?;
+        }
+    }
+    Ok(if all && !options.has('n') { 0 } else { last.and_then(|job| job.ended()).unwrap_or(127) })
+}
+
+/// Waits for what a job does, or a signal.
+fn until<T>(call: &Call, done: impl Fn() -> Option<T>) -> io::Result<T> {
+    call.shell.tty.wait(|| call.io.job.is_cancelled() || done().is_some());
+    done().filter(|_| !call.io.job.is_cancelled()).ok_or_else(cancelled)
+}
+
+fn disown(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("ahr", "")?;
+    let mut jobs = Vec::new();
+    if options.has('a') || options.has('r') {
+        jobs.extend(call.shell.jobs().into_iter().filter(|job| options.has('a') || job.ended().is_none()));
+    } else {
+        let last = ["%%".to_string()];
+        for name in if options.rest.is_empty() { &last } else { options.rest.as_slice() } {
+            match named(call.shell.jobs(), name) {
+                Ok(job) => jobs.push(job),
+                Err(error) => call.complain(&format!("{name}: {error}")),
+            }
+        }
+    }
+    for job in jobs {
+        let mut fate = job.fate();
+        (fate.stays, fate.disowned) = (true, fate.disowned || !options.has('h'));
+    }
+    Ok(0)
 }
 
 const SIGNALS: [(&str, i32); 16] = [
@@ -595,11 +680,10 @@ fn send(call: &Call, target: &str, signal: i32) -> io::Result<()> {
     // The phone may have no process groups. 0, and a script's number after a `-`, mean the script with its background jobs.
     let name = target.strip_prefix('-').unwrap_or(target);
     let group = name != target || target == "0";
-    if let Some(found) = call.shell.jobs().into_iter().find(|job| job.is(name) && job.ended().is_none()) {
-        return stop(call, &found.job, signal);
-    }
-    if name.starts_with('%') {
-        return Err(io::Error::other("no such job"));
+    match named(call.shell.jobs(), name) {
+        Ok(job) if job.ended().is_none() => return stop(call, &job.job, signal),
+        _ if name.starts_with('%') => return Err(io::Error::other("no such job")),
+        _ => {}
     }
     let number = name.parse().map_err(|_| io::Error::other("is not a PID"))?;
     let number = if number == 0 { call.shell.process() } else { number };

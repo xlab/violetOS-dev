@@ -21,7 +21,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::Instant;
 use variables::{Elements, Key, SPACES, Variable};
@@ -72,7 +72,20 @@ pub struct Background {
     pub processes: Vec<i32>,
     pub source: String,
     pub job: Arc<Job>,
-    status: Arc<Mutex<Option<i32>>>,
+    fate: Arc<Mutex<Fate>>,
+}
+
+/// What has become of a job.
+#[derive(Clone, Copy, Default)]
+pub struct Fate {
+    /// What it ended with. None while it runs.
+    pub ended: Option<i32>,
+    /// `wait` or `jobs` has said so.
+    pub told: bool,
+    /// By `disown`: it does not end with the pane.
+    pub stays: bool,
+    /// Also by `disown`: only `wait` knows it, by its number.
+    pub disowned: bool,
 }
 
 impl Background {
@@ -81,16 +94,13 @@ impl Background {
         self.job.program().unwrap_or(self.job.number)
     }
 
-    pub fn is(&self, name: &str) -> bool {
-        match name.strip_prefix('%') {
-            Some(number) => number.parse() == Ok(self.number),
-            None => name.parse().is_ok_and(|number: i32| number == self.job.number || number == self.process()),
-        }
+    pub fn fate(&self) -> MutexGuard<'_, Fate> {
+        self.fate.lock().unwrap()
     }
 
     /// What it ended with. None while it runs.
     pub fn ended(&self) -> Option<i32> {
-        *self.status.lock().unwrap()
+        self.fate().ended
     }
 }
 
@@ -738,17 +748,17 @@ impl Shell {
         1
     }
 
-    /// The jobs that `%N` and `jobs` mean: those of this shell come first, then those of the ones it is a subshell of.
+    /// The jobs that `%N` and `jobs` mean, the newest first: those of this shell, then those of the ones it is a subshell of.
     pub fn jobs(&self) -> Vec<Background> {
         let all = self.background.lock().unwrap();
-        let mut known: Vec<_> = all.iter().filter_map(|job| Some((self.family.distance(&job.owner)?, job.clone()))).collect();
+        let mut known: Vec<_> = all.iter().rev().filter_map(|job| Some((self.family.distance(&job.owner)?, job.clone()))).collect();
         known.sort_by_key(|(distance, _)| *distance);
         known.into_iter().map(|(_, job)| job).collect()
     }
 
     /// The jobs that `wait` waits for: a subshell has none of its parent's, and may be one of them itself.
     pub fn own_jobs(&self) -> Vec<Background> {
-        self.jobs().into_iter().chain(self.last_job.clone()).filter(|job| self.family.distance(&job.owner) == Some(0)).collect()
+        self.last_job.clone().into_iter().chain(self.jobs()).filter(|job| self.family.distance(&job.owner) == Some(0)).collect()
     }
 
     /// Its own jobs that ended, each only once.
@@ -760,8 +770,8 @@ impl Shell {
         if self.depth == DEEPEST {
             return self.too_deep(io);
         }
-        let status = Arc::new(Mutex::new(None));
-        let number = self.jobs().iter().map(|job| job.number).max().unwrap_or(0) + 1;
+        let fate = Arc::new(Mutex::new(Fate::default()));
+        let number = self.jobs().iter().filter(|job| !job.fate().told).map(|job| job.number).max().unwrap_or(0) + 1;
         let (mut shell, mut item_) = (Shell { place: Place::Last, ..self.apart() }, Item { background: false, ..item.clone() });
         if let (Pipeline { negate: false, timed: false, stages }, []) = (&mut item_.first, item_.rest.as_slice())
             && let [one] = stages.as_mut_slice()
@@ -771,11 +781,12 @@ impl Shell {
         let job = Job::numbered(shell.own_number());
         job.trap(Trapped { handled: 0, ..self.traps.trapped() });
         let mut streams = Streams { input: Input::Empty, job: job.clone(), ..io.clone() };
-        let done = status.clone();
+        let done = fate.clone();
         let (known, busy) = (job.known(&self.tty), job.busy(1));
         let started = stack::spawn(move || {
             shell.run(&[item_], &mut streams);
-            *done.lock().unwrap() = Some(shell.finish(&streams));
+            let status = shell.finish(&streams);
+            done.lock().unwrap().ended = Some(status);
             streams.job.is_program(None);
             drop((known, busy));
             shell.tty.wake();
@@ -784,7 +795,7 @@ impl Shell {
             self.complain(io, "no room for another job");
             return 1;
         }
-        let background = Background { number, owner: Arc::downgrade(self.family.0.last().unwrap()), processes: self.processes.clone(), source: item.source.clone(), job, status };
+        let background = Background { number, owner: Arc::downgrade(self.family.0.last().unwrap()), processes: self.processes.clone(), source: item.source.clone(), job, fate };
         self.last_job = Some(background.clone());
         let mut jobs = self.background.lock().unwrap();
         // Nobody can ask any more for one that ended when its shell has.
@@ -1738,7 +1749,12 @@ mod tests {
         check("background", &[
             ("sleep 60 & /bin/sleep 60 & jobs | cut -d ' ' -f 1-4", 0, "[1] running  sleep\n[2] running  /bin/sleep\n"),
             ("kill %1 $!; wait %1 %2; echo $?; wait; echo $?; kill %1", 1, "143\n0\nkill: %1: no such job\n"),
-            ("(exit 3) & wait %3; echo $?", 0, "3\n"),
+            ("(exit 3) & wait %1; echo $?; sleep 60 & sleep 60 & kill %-; wait %1; echo $?; kill %sleep; wait %%; echo $?; kill %no", 1, "3\n143\n143\nkill: %no: no such job\n"),
+            // Whoever counts them waits for one to go.
+            ("true & sleep 0.1; echo $(jobs) .; jobs; jobs", 0, ".\n[1] done  true  \n"),
+            ("for i in 1 2 3 4; do while (($(jobs -rp | wc -l) >= 2)); do wait -n; done; sleep 0.05 & done; (($(jobs -r | wc -l) <= 2)) && echo pool; jobs -s; wait", 0, "pool\n"),
+            ("(sleep 0.2; exit 3) & a=$!; (exit 4) & wait -n; echo $?; wait -n -p who; echo $? $((who == a)); wait -n; echo $?", 0, "4\n3 1\n127\n"),
+            ("sleep 60 & p=$!; disown; jobs; disown; echo $?; kill $p; wait $p; echo $?", 0, "1\n143\ndisown: %%: no such job\n"),
         ]);
     }
 
@@ -1784,7 +1800,7 @@ mod tests {
         check("own", &[
             ("( sleep 0.1 & wait; echo in ) & wait; echo out", 0, "in\nout\n"),
             ("f() { sleep 0.1 & wait; echo in; }; f & wait $!; (sleep 60 &); wait; echo out", 0, "in\nout\n"),
-            ("sleep 60 & sh -c 'sleep 0.1 & wait; echo built'; echo $(jobs | tail -n 1 | cut -d ' ' -f 1-5); kill $!", 0, "built\n[3] running sleep 60\n"),
+            ("sleep 60 & sh -c 'sleep 0.1 & wait; echo built'; echo $(jobs | tail -n 1 | cut -d ' ' -f 1-5); kill $!", 0, "built\n[1] running sleep 60\n"),
             ("(exit 3) & p=$!; (wait $p 2> /dev/null; echo $?); wait $p; echo $?", 0, "127\n3\n"),
         ]);
     }
