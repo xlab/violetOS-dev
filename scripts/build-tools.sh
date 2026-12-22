@@ -9,7 +9,8 @@
 #   tool.json   version, source (a git repository), commit, licenses (files there)
 #   *.patch     changes for the phone, applied in order
 #   build.sh    builds the sources in the current folder for aarch64-linux-musl,
-#               static, and copies its programs to $OUT; $RECIPE is the tool's folder
+#               static, and copies its programs to $OUT, or scripts for programs
+#               in /apps/vsh; $RECIPE is the tool's folder
 #
 #   TOOLS_CACHE   where sources and the compilers' caches stay (packs/tools/.cache)
 set -euo pipefail
@@ -58,5 +59,5 @@ for name; do
   chmod 755 "$fresh"
   rm -rf "$built"
   mv "$fresh" "$built"
-  ls -l "$built/bin"
+  ls -l "$built/bin" | sed 30q
 done

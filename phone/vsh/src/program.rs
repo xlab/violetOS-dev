@@ -13,12 +13,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-/// The usual small commands in one program, for those the shell does not have itself.
-const TOYBOX: &str = "/apps/vsh/toybox";
 const NOT_FOUND: i32 = 127;
 const NOT_RUNNABLE: i32 = 126;
 
@@ -79,10 +77,9 @@ impl Shell {
         folders.map(|folder| self.path(folder).join(name)).find(|path| path.is_file())
     }
 
-    /// A program by its bare name, which may be one of toybox's.
-    fn program(&self, name: &str) -> Option<(PathBuf, Vec<String>)> {
-        let toy = || toys().iter().any(|toy| toy == name).then(|| (TOYBOX.into(), vec![name.into()]));
-        self.search(name).map(|path| (path, Vec::new())).or_else(toy)
+    /// A script is none: it may ask this shell for what it does not know.
+    pub fn has_program(&self, name: &str) -> bool {
+        matches!(self.find(name), Ok(Found::Program(..)))
     }
 
     fn find(&self, name: &str) -> Result<Found, (i32, String)> {
@@ -90,11 +87,7 @@ impl Shell {
         let path = if name.contains('/') {
             self.path(name)
         } else {
-            match self.program(name) {
-                Some((path, before)) if before.is_empty() => path,
-                Some((path, before)) => return Ok(Found::Program(path, before)),
-                None => return Err((NOT_FOUND, "not found".into())),
-            }
+            self.search(name).ok_or((NOT_FOUND, "not found".into()))?
         };
         if path.is_dir() {
             return Err((NOT_RUNNABLE, "is a folder".into()));
@@ -120,12 +113,10 @@ impl Shell {
         if matches!(base, "sh" | "bash" | "ash" | "dash" | "vsh") {
             return Ok(Found::Script(path));
         }
-        let own = Path::new(&interpreter).is_file().then(|| (interpreter.clone().into(), Vec::new()));
-        let Some((program, mut arguments)) = own.or_else(|| self.program(base)) else {
+        let Some(program) = Some(PathBuf::from(&interpreter)).filter(|path| path.is_file()).or_else(|| self.search(base)) else {
             return Err((NOT_RUNNABLE, format!("the phone has no {interpreter}")));
         };
-        arguments.extend(words.chain([path.to_string_lossy().into_owned()]));
-        Ok(Found::Program(program, arguments))
+        Ok(Found::Program(program, words.chain([path.to_string_lossy().into_owned()]).collect()))
     }
 
     fn start(&self, name: &str, path: &Path, arguments: &[String], console: bool, io: &Streams) -> std::io::Result<i32> {
@@ -182,15 +173,6 @@ impl Shell {
         }
         Ok(code)
     }
-}
-
-/// The names toybox answers to, which it lists by itself.
-fn toys() -> &'static [String] {
-    static TOYS: OnceLock<Vec<String>> = OnceLock::new();
-    TOYS.get_or_init(|| {
-        let listed = Command::new(TOYBOX).output().map(|output| output.stdout).unwrap_or_default();
-        String::from_utf8_lossy(&listed).split_whitespace().map(String::from).collect()
-    })
 }
 
 /// What a program writes to, and our end when it is not a file by itself.

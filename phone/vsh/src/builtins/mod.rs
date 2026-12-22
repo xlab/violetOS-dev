@@ -59,6 +59,10 @@ pub fn run(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &
     let out = BufWriter::with_capacity(8192, Writer { to: io.out.clone(), job: io.job.clone() });
     let mut call = Call { shell, name: &words[0], args: &words[1..], io, out, failed: false };
     let result = (builtin.run)(&mut call).and_then(|status| call.out.flush().map(|()| status));
+    // The program of the same name may know what the one in the shell does not.
+    if matches!(&result, Err(error) if error.kind() == ErrorKind::Unsupported) && call.shell.has_program(call.name) {
+        return call.shell.fresh().external(words, io);
+    }
     let status = match result {
         _ if io.job.is_cancelled() => io.job.cancelled_status().unwrap_or(0),
         Ok(status) => status.max(call.failed as i32),
@@ -158,7 +162,7 @@ fn parse_options(args: &[String], flags: &str, valued: &str) -> io::Result<Optio
                     break;
                 }
                 if !flags.contains(letter) {
-                    return Err(usage(&format!("no option -{letter}")));
+                    return Err(unknown(&format!("no option -{letter}")));
                 }
                 options.flags.push(letter);
             }
@@ -196,6 +200,11 @@ pub fn number(text: &str) -> io::Result<usize> {
 
 pub fn usage(text: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, text.to_string())
+}
+
+/// Something that the command in the shell cannot do. It says so before it does anything else.
+pub fn unknown(text: &str) -> io::Error {
+    io::Error::new(ErrorKind::Unsupported, text.to_string())
 }
 
 /// 1.5K, 20M

@@ -879,6 +879,7 @@ mod tests {
             ("until true; do echo never; done; echo $?", 0, "0\n"),
             ("(cd /; x=in; pwd); echo ${x:-out}; { x=in; }; echo $x", 0, "/\nout\nin\n"),
             ("(exit 3); echo $?; (exit 4) || echo no", 0, "3\nno\n"),
+            ("f() { f; }; f", 1, "too many commands within commands\n"),
             ("exit 5; echo not reached", 5, ""),
         ]);
     }

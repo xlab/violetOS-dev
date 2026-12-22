@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # toybox, the usual small commands in one program: https://landley.net/toybox
-# The shell runs those it does not have itself (phone/vsh/src/program.rs).
+# Each has a file of its own too, so that programs find it. The shell uses those for
+# what it does not do itself.
 set -euo pipefail
 {
   tr -s ' \n' '\n\n' <"$RECIPE/commands.txt" | tr a-z A-Z | sed 's/.*/CONFIG_&=y/'
@@ -14,3 +15,6 @@ export CC=$PWD/cc.sh HOSTCC=clang STRIP=llvm-strip
 # The phone loads code and data only when they are 64 KiB apart.
 make toybox LDFLAGS="--static -Wl,-z,max-page-size=65536"
 cp toybox "$OUT/"
+for name in $(cat "$RECIPE/commands.txt"); do
+  printf '#!/apps/vsh/toybox\n' >"$OUT/$name"
+done

@@ -1,6 +1,6 @@
 //! find: names in folders below a path.
 
-use super::{Call, number, usage};
+use super::{Call, number, unknown};
 use crate::glob::{self, Pattern};
 use std::io::{self, Write};
 use std::path::Path;
@@ -19,18 +19,21 @@ pub fn find(call: &mut Call) -> io::Result<i32> {
     let (mut paths, mut wanted) = (Vec::new(), Wanted::default());
     let mut args = call.args.iter();
     while let Some(arg) = args.next() {
+        if matches!(arg.as_str(), "!" | "(") {
+            return Err(unknown(&format!("no test {arg}")));
+        }
         if !arg.starts_with('-') {
             paths.push(arg.clone());
             continue;
         }
-        let value = args.next().ok_or_else(|| usage(&format!("{arg} needs a value")))?;
+        let value = args.next().ok_or_else(|| unknown(&format!("{arg} needs a value")))?;
         match arg.as_str() {
             "-name" => wanted.names.push((glob::plain(value), false)),
             "-iname" => wanted.names.push((glob::plain(&value.to_lowercase()), true)),
             "-type" if matches!(value.as_str(), "f" | "d") => wanted.kind = value.chars().next(),
             "-size" => wanted.size = Some(size(value)?),
             "-maxdepth" => wanted.depth = Some(number(value)?),
-            _ => return Err(usage(&format!("no test {arg} {value}"))),
+            _ => return Err(unknown(&format!("no test {arg} {value}"))),
         }
     }
     if paths.is_empty() {
@@ -45,7 +48,7 @@ pub fn find(call: &mut Call) -> io::Result<i32> {
 
 /// "+10k", "-1M", "+100c": more or less than so many bytes.
 fn size(text: &str) -> io::Result<(bool, u64)> {
-    let wrong = || usage("-size needs +N or -N, with c, k or M");
+    let wrong = || unknown("-size needs +N or -N, with c, k or M");
     let (more, digits) = if let Some(rest) = text.strip_prefix('+') { (true, rest) } else { (false, text.strip_prefix('-').ok_or_else(wrong)?) };
     let unit = match digits.chars().last() {
         Some('c') => 1,

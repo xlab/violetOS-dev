@@ -149,7 +149,7 @@ function readTools() {
     }
     for (const name of readdirSync(join(built, 'bin')).sort()) {
       const data = readFileSync(join(built, 'bin', name));
-      checkProgram(data, name);
+      if (data.toString('latin1', 0, 2) !== '#!') checkProgram(data, name);
       programs.push({name, data});
     }
     notices.push(readFileSync(join(built, 'NOTICE'), 'utf8'));

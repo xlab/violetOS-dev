@@ -1,7 +1,7 @@
 //! The shell itself: folders, variables, jobs, time.
 
 use super::printf::{echo, printf};
-use super::{Builtin, Call, help, number, pause, usage};
+use super::{Builtin, Call, help, number, pause, unknown, usage};
 use crate::phone;
 use crate::pane::ending;
 use crate::parse::escape::in_quotes;
@@ -257,7 +257,7 @@ fn which(call: &mut Call) -> io::Result<i32> {
 
 fn sleep(call: &mut Call) -> io::Result<i32> {
     let time = call.args.first().and_then(|arg| arg.trim_end_matches('s').parse().ok());
-    let time = time.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()).ok_or_else(|| usage("needs a number of seconds"))?;
+    let time = time.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()).ok_or_else(|| unknown("needs a number of seconds"))?;
     pause(call, time)?;
     Ok(0)
 }
@@ -265,7 +265,7 @@ fn sleep(call: &mut Call) -> io::Result<i32> {
 fn date(call: &mut Call) -> io::Result<i32> {
     let utc = call.args.iter().any(|arg| arg == "-u");
     let format = match call.args.iter().find(|arg| *arg != "-u") {
-        Some(arg) => arg.strip_prefix('+').ok_or_else(|| usage("the clock is set by the phone; +FORMAT shows it"))?,
+        Some(arg) => arg.strip_prefix('+').ok_or_else(|| unknown("the clock is set by the phone; +FORMAT shows it"))?,
         None => "%a %b %e %H:%M:%S %Z %Y",
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;

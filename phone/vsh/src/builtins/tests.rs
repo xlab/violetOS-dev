@@ -35,6 +35,7 @@ fn searching() {
         ("grep -E 'one|three' d/f | grep -F -e e. ; echo $?; grep '(' d/f; grep -E '(' d/f 2> /dev/null; echo $?", 0, "1\n1\n"),
         ("grep -w tw d/f; echo two-tw | grep -wo tw; grep -vc e d/f", 0, "tw\n1\n"),
         ("find d; find d -type f -name 'f*'; find d -maxdepth 1 -type d; find . -iname 'E*' -type d", 0, "d\nd/e\nd/e/g\nd/f\nd/z\nd/f\nd\nd/e\n./d/e\n"),
+        ("find d ! -type d -name '[gz]' | sort", 0, "d/e/g\nd/z\n"),
         ("find d -type f -size +5c; find nowhere", 1, "d/f\nfind: nowhere: No such file or directory\n"),
     ]);
 }
@@ -60,10 +61,12 @@ fn session() {
         ("alias hi='echo hello |'; alias hi; unalias hi; hi", 127, "alias hi='echo hello |'\nhi: not found\n"),
         ("which cd cat; which nosuch", 1, "cd: in the shell\ncat: in the shell\n"),
         ("TZ=UTC0 date +%Z; TZ=CET-1 date +%z", 0, "UTC\n+0100\n"),
-        ("sleep x; sleep 0.01 && echo ok", 0, "ok\nsleep: needs a number of seconds\n"),
+        ("sleep 0.01 && echo ok; sleep 0s", 0, "ok\n"),
         ("printf 'a b  c\\nrest\\n' | { read x y; echo \"$y,$x\"; cat; }", 0, "b  c,a\nrest\n"),
         ("sh -c 'echo $0 $1; exit 4' me you; echo $?", 0, "me you\n4\n"),
-        ("ls -Z", 1, "ls: no option -Z\n"),
+        ("jobs -Z", 1, "jobs: no option -Z\n"),
+        // What only the program of the same name can do.
+        ("TZ=UTC0 date -r 0 +%Y", 0, "1970\n"),
         ("[ 1 -lt 2 -a a != b ] && test ! -e /nowhere && echo yes; [ 1 -lt x ]; [ a", 2, "yes\n[: \"x\" is not a number\n[: needs a ] at the end\n"),
         ("help cut", 0, "cut -d CHARACTER -f LIST | -c LIST  [FILE]..\n"),
     ]);
