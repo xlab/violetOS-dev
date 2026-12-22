@@ -10,3 +10,12 @@ export function OutLink({href, className, children}: {href: string; className?: 
     </a>
   );
 }
+
+/** The same in a sentence. */
+export function TextLink({href, children}: {href: string; children: ReactNode}) {
+  return (
+    <a href={href} className="app-text-link" target="_blank" rel="noreferrer">
+      {children}
+    </a>
+  );
+}

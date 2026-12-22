@@ -1,3 +1,5 @@
+import {TextLink} from './out-link';
+
 /** Where the code is. */
 export const TINYARM = 'https://trylle.com/xlab/tinyarm';
 export const THIS_SITE = 'https://github.com/xlab/violetOS-dev';
@@ -6,11 +8,7 @@ export const WHAT_TINYARM_IS = 'the fastest and most correct AArch64 WebAssembly
 
 /** Its name, as a link in a sentence. */
 export function TinyArm() {
-  return (
-    <a className="app-text-link" href={TINYARM} target="_blank" rel="noreferrer">
-      TinyARM
-    </a>
-  );
+  return <TextLink href={TINYARM}>TinyARM</TextLink>;
 }
 
 /** Trylle's logo: white in the dark theme, black in the light one. */

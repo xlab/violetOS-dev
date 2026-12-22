@@ -5,7 +5,7 @@ import {manifestUrl} from '../../vm/packs';
 import {REPOSITORY} from '../agent/prompts';
 import {appearance, autostart, ringPlace, usePref, type Appearance, type Pref, type RingPlace} from '../state/prefs';
 import {Dialog} from '../ui/dialog';
-import {OutLink} from '../ui/out-link';
+import {OutLink, TextLink} from '../ui/out-link';
 import {THIS_SITE, TINYARM, TrylleLogo, WHAT_TINYARM_IS} from '../ui/sources';
 
 const SECTIONS = {Look, Phone, About} as const;
@@ -138,6 +138,9 @@ function About() {
             Licences of the phone’s image
           </OutLink>
         )}
+      </p>
+      <p className="app-disclaimer">
+        VioletOS.dev is a community project made by <TextLink href="https://x.com/its_xlab">@its_xlab</TextLink>, the VioletOS trademark if any belongs to rightful owners!
       </p>
     </>
   );
