@@ -75,6 +75,12 @@ fn arguments_from_the_input() {
         ("printf '1 \"2 3\" 4\\\\ 5\\n6' | xargs printf '[%s]'; echo a b c | xargs -n 2; echo | xargs echo none; echo | xargs -r echo none", 0, "[1][2 3][4 5][6]a b\nc\nnone\n"),
         ("printf 'a b\\n c\\n' | xargs -I{} echo '<{}>' {}; printf 'a b\\0c' | xargs -0 -n1 echo; printf a,b | xargs -d, -t echo", 0, "<a b> a b\n<c> c\na b\nc\na b\necho a b\n"),
         ("echo 1 2 | xargs -n1 false; echo $?; echo 1 | xargs nosuch; echo $?; echo f | xargs /bin/echo -n -- ; seq 30000 | xargs | wc -l", 0, "123\n127\n-- f3\nnosuch: not found\n"),
+        ("printf 'a \"b c\"\\n\\nd \\ne\\nf\\n' | xargs -L1 printf '<%s>'; echo; printf 'a b\\nc d\\ne\\n' | xargs -L 2 echo; printf '\"a b\" c \\n' | xargs -I_ echo '<_>'", 0,
+            "<a><b c><d><e><f>\na b c d\ne\n<a b c >\n"),
+        ("printf 'a\\nEND\\nb\\n' | xargs -E END echo; printf 'a b\\nc END d\\ne\\n' | xargs -L1 -E END echo; seq 3 | xargs -n1 -I X echo -X; seq 9 | xargs -s 12 echo", 0,
+            "a\na b\nc\n-1\n-2\n-3\n1 2 3\n4 5 6\n7 8 9\n"),
+        ("echo \"it's\" | xargs echo; printf 'a\\302\\240b\\r c' | xargs -n1 echo | xxd", 0,
+            "00000000: 61c2 a062 0d0a 630a                      a..b..c.\nxargs: a ' without its other one; -0 or -d takes quotes as they are\n"),
     ]);
 }
 
