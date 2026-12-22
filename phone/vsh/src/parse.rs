@@ -4,6 +4,7 @@ mod braces;
 pub mod escape;
 mod lex;
 
+use crate::stack;
 use lex::{Lexer, Token, Tokens, unquoted};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -206,17 +207,34 @@ pub enum Error {
 
 pub type Aliases = BTreeMap<String, String>;
 
-pub fn parse(text: &str, aliases: &Aliases) -> Result<List, Error> {
-    let text: Vec<char> = text.chars().collect();
-    parse_tokens(Lexer::new(&text).tokens()?, &text, aliases)
+/// Commands within commands, words within words: what is deeper could not be copied or thrown away either, which takes
+/// some of the stack for each.
+const DEEPEST: usize = 200;
+
+pub const TOO_DEEP: &str = "too many commands within commands";
+
+/// One more than `nested`, if there may be.
+fn deeper(nested: usize) -> Result<usize, Error> {
+    if nested < DEEPEST && stack::has_room() { Ok(nested + 1) } else { Err(Error::Syntax(TOO_DEEP.into())) }
 }
 
-/// `text`: what the tokens' places count in.
-pub fn parse_tokens(tokens: Tokens, text: &[char], aliases: &Aliases) -> Result<List, Error> {
-    let mut parser = Parser { tokens, at: 0, aliases, expanded: Vec::new(), text, line: (0, 1) };
+pub fn parse(text: &str, aliases: &Aliases) -> Result<List, Error> {
+    parse_nested(text, aliases).map(|(list, _)| list)
+}
+
+/// With how deep it is nested.
+fn parse_nested(text: &str, aliases: &Aliases) -> Result<(List, usize), Error> {
+    let text: Vec<char> = text.chars().collect();
+    let mut lexer = Lexer::new(&text);
+    parse_tokens(lexer.tokens()?, &text, aliases, lexer.nested)
+}
+
+/// `text`: what the tokens' places count in. `nested`: how deep their words are.
+fn parse_tokens(tokens: Tokens, text: &[char], aliases: &Aliases, nested: usize) -> Result<(List, usize), Error> {
+    let mut parser = Parser { tokens, at: 0, aliases, expanded: Vec::new(), text, line: (0, 1), depth: 0, nested, deepest: 0 };
     let list = parser.list()?;
     match parser.peek() {
-        Token::End => Ok(list),
+        Token::End => Ok((list, parser.deepest)),
         other => Err(unexpected(other)),
     }
 }
@@ -287,6 +305,11 @@ struct Parser<'a> {
     text: &'a [char],
     /// Where the lines were last counted: (place in the text, line)
     line: (usize, usize),
+    /// Commands around the one being read.
+    depth: usize,
+    /// How deep the words are nested, and with these the commands.
+    nested: usize,
+    deepest: usize,
 }
 
 /// Words that end a list where a command could begin.
@@ -406,6 +429,14 @@ impl Parser<'_> {
     }
 
     fn command(&mut self) -> Result<Command, Error> {
+        self.depth += 1;
+        self.holds(0)?;
+        let command = self.any_command();
+        self.depth -= 1;
+        command
+    }
+
+    fn any_command(&mut self) -> Result<Command, Error> {
         if let Some(function) = self.function()? {
             return Ok(Command { body: function, redirects: Vec::new() });
         }
@@ -443,7 +474,7 @@ impl Parser<'_> {
             Body::Condition(condition)
         } else if let Token::Sum(text) = self.peek().clone() {
             self.at += 1;
-            Body::Sum(unquoted(&text)?)
+            Body::Sum(self.unquoted(&text)?)
         } else {
             return self.simple();
         };
@@ -478,11 +509,24 @@ impl Parser<'_> {
         Ok(Some(Body::Function { name, function: Arc::new(Function { body, text }) }))
     }
 
+    fn unquoted(&mut self, text: &str) -> Result<Word, Error> {
+        let (word, nested) = unquoted(text)?;
+        self.holds(nested)?;
+        Ok(word)
+    }
+
+    /// A word that is nested so deep.
+    fn holds(&mut self, nested: usize) -> Result<(), Error> {
+        self.nested = self.nested.max(nested);
+        self.deepest = self.deepest.max(deeper(self.depth - 1 + self.nested)?);
+        Ok(())
+    }
+
     fn for_loop(&mut self) -> Result<Body, Error> {
         let name = match self.next() {
             Token::Word(word) if word.plain().is_some_and(is_name) => word.plain().unwrap().to_string(),
             Token::Sum(text) => {
-                let parts = text.split(';').map(unquoted).collect::<Result<Vec<_>, _>>()?;
+                let parts = text.split(';').map(|part| self.unquoted(part)).collect::<Result<Vec<_>, _>>()?;
                 let Ok([start, mut test, step]) = <[Word; 3]>::try_from(parts) else {
                     return Err(Error::Syntax("for (( )) needs three parts".into()));
                 };
@@ -597,7 +641,10 @@ impl Parser<'_> {
             let Some(alias) = self.aliases.get(name) else { break };
             self.expanded.push(name.to_string());
             let start = *start;
-            let mut tokens = Lexer::new(&alias.chars().collect::<Vec<_>>()).tokens()?;
+            let alias: Vec<char> = alias.chars().collect();
+            let mut lexer = Lexer::new(&alias);
+            let mut tokens = lexer.tokens()?;
+            self.holds(lexer.nested)?;
             tokens.pop();
             tokens.iter_mut().for_each(|token| token.1 = start);
             self.tokens.splice(self.at..=self.at, tokens);

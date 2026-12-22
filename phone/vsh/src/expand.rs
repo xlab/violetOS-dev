@@ -1,8 +1,9 @@
 //! From words as written to the strings a command gets.
 
 use crate::glob::{self, Pattern};
-use crate::parse::{Body, Change, Command, Index, List, Parameter, Part, Pipeline, Target, Word, is_name};
+use crate::parse::{Body, Change, Command, Index, List, Parameter, Part, Pipeline, TOO_DEEP, Target, Word, is_name};
 use crate::shell::{Leave, Shell, why};
+use crate::stack;
 use crate::streams::{Output, Reader, Streams};
 use crate::shell::sum;
 use crate::shell::variables::{Key, SPACES};
@@ -110,6 +111,9 @@ impl Shell {
     }
 
     fn parameter<'a>(&mut self, parameter: &'a Parameter, io: &Streams) -> Result<Found<'a>, String> {
+        if !stack::has_room() {
+            return Err(self.fatal(TOO_DEEP.into()));
+        }
         let Parameter { name, index, change } = parameter;
         let many = matches!(index, Some(Index::Each | Index::Joined));
         let key = if let Some(Index::At(word)) = index { Some(self.key_of(name, word, io)?) } else { None };
@@ -185,7 +189,7 @@ impl Shell {
     }
 
     /// An error that ends the shell; only the line where somebody types.
-    fn fatal(&mut self, what: String) -> String {
+    pub fn fatal(&mut self, what: String) -> String {
         if self.tty.unattended {
             self.leave = Some(Leave::Exit(1));
         }

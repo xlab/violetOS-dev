@@ -9,7 +9,8 @@ use crate::parse::escape::quote;
 use crate::glob::{self, characters};
 use crate::history::History;
 use crate::job::Job;
-use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Next, Pipeline, Redirect, Simple, Target, Value, Word, parse};
+use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Next, Pipeline, Redirect, Simple, TOO_DEEP, Target, Value, Word, parse};
+use crate::stack;
 use crate::streams::{End, Input, Output, Streams, descriptor, pipe};
 use crate::tty::Tty;
 use std::collections::BTreeMap;
@@ -22,10 +23,8 @@ use std::thread;
 use std::time::Instant;
 use variables::{Elements, Key, SPACES, Variable};
 
-/// Threads that run commands: a deep nest of `$(...)` and `( )` fits.
-const STACK: usize = 512 << 10;
-/// Commands within commands and calls within calls, before the thread's stack ends.
-const DEEPEST: usize = 200;
+/// Threads that a thread comes from: the phone has 250 of them for all panes, and `f() { f | cat; }` may not take all.
+const DEEPEST: usize = 120;
 
 /// Something that leaves the commands around it.
 #[derive(Clone, Copy, PartialEq)]
@@ -193,6 +192,7 @@ pub struct Shell {
     pub loops: usize,
     /// Somebody looks at the status, as `if` does: a failure does not end the shell.
     guarded: bool,
+    /// The threads that this one comes from.
     depth: usize,
     /// Of the command that runs, in its script.
     pub line: usize,
@@ -366,15 +366,30 @@ impl Shell {
         status
     }
 
+    /// A subshell for another thread.
+    fn apart(&self) -> Shell {
+        Shell { depth: self.depth + 1, ..self.clone() }
+    }
+
+    fn too_deep(&mut self, io: &Streams) -> i32 {
+        let what = self.fatal(TOO_DEEP.into());
+        self.complain(io, &what);
+        self.leave.get_or_insert(Leave::Line);
+        1
+    }
+
     fn start_background(&mut self, item: &Item, io: &Streams) -> i32 {
+        if self.depth == DEEPEST {
+            return self.too_deep(io);
+        }
         let job = Job::new();
         let status = Arc::new(Mutex::new(None));
         let mut jobs = self.background.lock().unwrap();
         let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
-        let (mut shell, item_) = (self.clone(), Item { background: false, ..item.clone() });
+        let (mut shell, item_) = (self.apart(), Item { background: false, ..item.clone() });
         let mut streams = Streams { input: Input::Empty, job: job.clone(), ..io.clone() };
         let done = status.clone();
-        let started = thread::Builder::new().stack_size(STACK).spawn(move || {
+        let started = stack::spawn(move || {
             shell.run(&[item_], &mut streams);
             *done.lock().unwrap() = Some(shell.finish(&streams));
             streams.job.begins_with(None);
@@ -425,6 +440,9 @@ impl Shell {
 
     /// Every stage is a subshell on a thread of its own.
     fn stages(&mut self, stages: &[Command], io: &Streams) -> i32 {
+        if self.depth == DEEPEST {
+            return self.too_deep(io);
+        }
         let (last, others) = stages.split_last().unwrap();
         let run = |mut shell: Shell, stage: &Command, mut streams: Streams| {
             shell.status = shell.command(stage, &mut streams);
@@ -440,8 +458,8 @@ impl Shell {
                 };
                 let input = std::mem::replace(&mut input, Input::File(Arc::new(reader)));
                 let streams = Streams { input, out: Output::File(Arc::new(writer)), ..io.clone() };
-                let shell = self.clone();
-                match thread::Builder::new().stack_size(STACK).spawn_scoped(scope, move || run(shell, stage, streams)) {
+                let shell = self.apart();
+                match stack::spawn_scoped(scope, move || run(shell, stage, streams)) {
                     Ok(thread) => running.push(thread),
                     Err(_) => {
                         self.complain(io, "no room for another command");
@@ -459,12 +477,9 @@ impl Shell {
     }
 
     fn command(&mut self, command: &Command, io: &mut Streams) -> i32 {
-        if self.depth == DEEPEST {
-            self.complain(io, "too many commands within commands");
-            self.leave = Some(Leave::Exit(1));
-            return 1;
+        if !stack::has_room() {
+            return self.too_deep(io);
         }
-        self.depth += 1;
         let files = self.files.len();
         let result = match &command.body {
             Body::Simple(simple) => self.simple(simple, &command.redirects, io),
@@ -477,7 +492,6 @@ impl Shell {
                 }
             },
         };
-        self.depth -= 1;
         for file in self.files.drain(files..) {
             let _ = std::fs::remove_file(file);
         }
@@ -805,20 +819,23 @@ impl Shell {
     fn document(&mut self, word: &Word, io: &Streams) -> Result<File, String> {
         let text = self.text(word, io)?;
         let (reader, mut writer) = pipe().map_err(|error| why(&error))?;
-        thread::spawn(move || drop(writer.write_all(text.as_bytes())));
+        thread::Builder::new().spawn(move || drop(writer.write_all(text.as_bytes()))).map_err(|error| why(&error))?;
         Ok(reader)
     }
 
     /// `< <(...)`: a pipe that these commands write to.
-    fn output(&self, list: &List, io: &Streams) -> Result<File, String> {
+    fn output(&mut self, list: &List, io: &Streams) -> Result<File, String> {
+        if self.depth == DEEPEST {
+            return Err(self.fatal(TOO_DEEP.into()));
+        }
         let (reader, writer) = pipe().map_err(|error| why(&error))?;
-        let (mut shell, list) = (self.clone(), list.clone());
+        let (mut shell, list) = (self.apart(), list.clone());
         let mut streams = Streams { out: Output::File(Arc::new(writer)), ..io.clone() };
         let run = move || {
             shell.run(&list.0, &mut streams);
             shell.finish(&streams);
         };
-        thread::Builder::new().stack_size(STACK).spawn(run).map_err(|error| why(&error))?;
+        stack::spawn(run).map_err(|error| why(&error))?;
         Ok(reader)
     }
 }
@@ -885,6 +902,52 @@ mod tests {
             ("(exit 3); echo $?; (exit 4) || echo no", 0, "3\nno\n"),
             ("f() { f; }; f", 1, "too many commands within commands\n"),
             ("exit 5; echo not reached", 5, ""),
+        ]);
+    }
+
+    /// At the end of a thread's stack the app would be gone, with every pane.
+    #[test]
+    fn recursion_ends_in_an_error() {
+        let mut shell = shell(&folder("recursion"));
+        run_in(&mut shell, "printf '. ./src' > src; printf 'sh ./scr' > scr; T='sh -c \"$T\"'; export T; E='eval \"$E\"'");
+        for body in [
+            "f", "x=$(f)", "eval f", "( f )", "f | cat", "true | f", "cat <(f)", "cat < <(f)", "echo ${x:-$(f)}", "[[ a == $(f) ]]", "((a[0$(f)]++))",
+            "while f; do break; done", ". ./src", "sh ./scr", "sh -c \"$T\"", "eval \"$E\"", "command eval f",
+        ] {
+            let (_, out, err) = run_in(&mut shell, &format!("( f() {{ {body}\n}}; f; ); echo; echo end"));
+            assert!(out.ends_with("\nend\n") && err.contains("too many commands within commands\n"), "{body}: {err}");
+        }
+        for (before, open, inside, close, after, error) in [
+            ("echo ", "$(", "", ")", "", "commands"),
+            ("", "\"${x:-", "", "}\"", "", "commands"),
+            ("echo ", "$((", "1", "))", "", "commands"),
+            ("", "{ ", "a; ", "}; ", "", "commands"),
+            ("", "( ", "a", " )", "", "commands"),
+            ("", "if a; then ", "a; ", "fi; ", "", "commands"),
+            ("", "f() ", "{ a; }", "", "", "commands"),
+            ("", "a <(", "a", ")", "", "commands"),
+            ("[[ ", "( ", "a", " )", " ]]", "commands"),
+            ("[[ ", "! ", "a", "", " ]]", "commands"),
+            ("echo ", "{a,", "b", "}", "", "words"),
+            ("test ", "! ", "a", "", "", "tests"),
+        ] {
+            let levels = if error == "commands" { 300 } else { 9999 };
+            let text = format!("{before}{}{inside}{}{after}", open.repeat(levels), close.repeat(levels));
+            let (_, _, err) = run_in(&mut shell, &text);
+            assert!(err.contains(&format!("too many {error}")) && err.lines().count() == 1, "{open}: {err}");
+        }
+        let (_, out, err) = run_in(&mut shell, &format!("echo $(({}1{})); echo no", "-(".repeat(9999), ")".repeat(9999)));
+        assert!(out.is_empty() && err.contains("a sum too deep"), "{err}");
+    }
+
+    /// What a correct script may need.
+    #[test]
+    fn a_hundred_calls_deep() {
+        check("calls", &[
+            ("sum() { if [ $1 = 0 ]; then echo 0; else echo $(($1 + $(sum $(($1 - 1))))); fi; }; sum 100", 0, "5050\n"),
+            ("sum() { local n=$1 r; case $n in 0) r=0 ;; *) for r in $(sum $((n - 1))); do r=$((r + n)); done ;; esac; echo $r; }; sum 100", 0, "5050\n"),
+            ("down() { [ $1 = 0 ] || { echo $1 | cat; eval 'down $(($1 - 1))'; }; }; down 100 | wc -l | tr -d ' '", 0, "100\n"),
+            ("pass() { if [ $1 = 0 ]; then cat; else pass $(($1 - 1)) | cat; fi; }; echo through | pass 100", 0, "through\n"),
         ]);
     }
 

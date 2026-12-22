@@ -2,6 +2,7 @@
 
 use super::Call;
 use crate::shell::Shell;
+use crate::stack;
 use crate::streams::{Input, Output, Streams};
 use std::fs::File;
 use std::io::{self, IsTerminal};
@@ -102,6 +103,9 @@ fn integer(text: &str, _: &mut Shell) -> Result<i64, String> {
 }
 
 fn evaluate(call: &mut Call, args: &[&str]) -> Result<bool, String> {
+    if !stack::has_room() {
+        return Err("too many tests in one".into());
+    }
     // Three words with an operator in the middle are never anything else.
     if let [left, operator, right] = args
         && BINARY_TESTS.contains(operator)

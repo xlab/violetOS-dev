@@ -4,7 +4,7 @@
 use crate::builtins::{BINARY_TESTS, is_unary_test};
 use crate::parse::braces;
 use crate::parse::escape::unescape;
-use crate::parse::{Aliases, Change, Condition, Element, Error, Index, List, Parameter, Part, Target, Word, is_name, parse, parse_tokens, push, start_at_home};
+use crate::parse::{Aliases, Change, Condition, Element, Error, Index, List, Parameter, Part, Target, Word, deeper, is_name, parse_nested, parse_tokens, push, start_at_home};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
@@ -28,6 +28,8 @@ pub struct Lexer<'a> {
     at: usize,
     /// Here-documents whose text begins after the next newline: (token, end mark, quoted, strip tabs)
     documents: Vec<(usize, String, bool, bool)>,
+    /// How many things within things the words have so far.
+    pub nested: usize,
 }
 
 /// What a `)` or an `esac` has yet to close.
@@ -58,7 +60,16 @@ fn no_descriptor(number: &str) -> Error {
 
 impl<'a> Lexer<'a> {
     pub fn new(text: &'a [char]) -> Lexer<'a> {
-        Lexer { text, at: 0, documents: Vec::new() }
+        Lexer { text, at: 0, documents: Vec::new(), nested: 0 }
+    }
+
+    /// Reads what may hold more of its kind.
+    fn nest<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        deeper(0)?;
+        let beside = std::mem::take(&mut self.nested);
+        let result = read(self)?;
+        self.nested = deeper(self.nested)?.max(beside);
+        Ok(result)
     }
 
     fn peek(&self, ahead: usize) -> Option<char> {
@@ -127,7 +138,7 @@ impl<'a> Lexer<'a> {
                 command = true;
             } else if command && !in_pattern && self.starts("[[") && self.peek(2).is_none_or(char::is_whitespace) {
                 self.at += 2;
-                let condition = self.either()?;
+                let condition = self.nest(Self::either)?;
                 if !self.mark("]]") {
                     return Err(self.unexpected_in_condition());
                 }
@@ -289,7 +300,7 @@ impl<'a> Lexer<'a> {
                 body.push_str(line);
                 body.push('\n');
             }
-            let word = if quoted { Word(vec![Part::Text { text: body, quoted: true }]) } else { unquoted(&body)? };
+            let word = if quoted { Word(vec![Part::Text { text: body, quoted: true }]) } else { self.unquoted(&body)? };
             if let Token::Redirect(_, target) = &mut tokens[token].0 {
                 *target = Target::Text(word);
             }
@@ -373,11 +384,11 @@ impl<'a> Lexer<'a> {
     /// After a `$`.
     fn dollar(&mut self, word: &mut Word, quoted: bool) -> Result<(), Error> {
         if self.starts("((") && let Some(text) = self.sum()? {
-            word.0.push(Part::Sum { expression: unquoted(&text)?, quoted });
+            word.0.push(Part::Sum { expression: self.nest(|lexer| lexer.unquoted(&text))?, quoted });
         } else if self.eat("(") {
             word.0.push(Part::Command { list: self.commands()?, quoted });
         } else if self.eat("{") {
-            word.0.push(Part::Variable { parameter: Box::new(self.braced(quoted)?), quoted });
+            word.0.push(Part::Variable { parameter: Box::new(self.nest(|lexer| lexer.braced(quoted))?), quoted });
         } else if !quoted && self.eat("'") {
             let start = self.at;
             while self.peek(0).ok_or(Error::Incomplete)? != '\'' {
@@ -482,11 +493,15 @@ impl<'a> Lexer<'a> {
 
     /// The commands of a `$(` or `<(`, with its `)`.
     fn commands(&mut self) -> Result<List, Error> {
-        let documents = std::mem::take(&mut self.documents);
-        let tokens = self.tokens_to(Some(')'))?;
-        self.at += 1;
-        self.documents = documents;
-        parse_tokens(tokens, self.text, &Aliases::new())
+        self.nest(|lexer| {
+            let documents = std::mem::take(&mut lexer.documents);
+            let tokens = lexer.tokens_to(Some(')'))?;
+            lexer.at += 1;
+            lexer.documents = documents;
+            let list;
+            (list, lexer.nested) = parse_tokens(tokens, lexer.text, &Aliases::new(), lexer.nested)?;
+            Ok(list)
+        })
     }
 
     /// What is in `((...))`. None when these are two `(`, and each has its own `)`.
@@ -532,7 +547,12 @@ impl<'a> Lexer<'a> {
                 _ => text.push(c),
             }
         }
-        word.0.push(Part::Command { list: parse(&text, &Aliases::new())?, quoted });
+        let list = self.nest(|lexer| {
+            let list;
+            (list, lexer.nested) = parse_nested(&text, &Aliases::new())?;
+            Ok(list)
+        })?;
+        word.0.push(Part::Command { list, quoted });
         Ok(())
     }
 
@@ -558,6 +578,7 @@ impl<'a> Lexer<'a> {
         let mut left = self.both()?;
         while self.mark("||") {
             left = Condition::Either(Box::new(left), Box::new(self.both()?));
+            self.nested = deeper(self.nested)?;
         }
         Ok(left)
     }
@@ -566,12 +587,14 @@ impl<'a> Lexer<'a> {
         let mut left = self.test()?;
         while self.mark("&&") {
             left = Condition::Both(Box::new(left), Box::new(self.test()?));
+            self.nested = deeper(self.nested)?;
         }
         Ok(left)
     }
 
     fn test(&mut self) -> Result<Condition, Error> {
         if self.mark("(") {
+            self.nested = deeper(self.nested)?;
             let inner = self.either()?;
             return if self.mark(")") { Ok(inner) } else { Err(self.unexpected_in_condition()) };
         }
@@ -580,6 +603,7 @@ impl<'a> Lexer<'a> {
         }
         let first = self.operand()?;
         if first.plain() == Some("!") {
+            self.nested = deeper(self.nested)?;
             return Ok(Condition::Not(Box::new(self.test()?)));
         }
         self.skip_space();
@@ -635,9 +659,17 @@ impl<'a> Lexer<'a> {
         }
         if word.0.is_empty() || depth > 0 { Err(self.unexpected_in_condition()) } else { Ok(word) }
     }
+
+    fn unquoted(&mut self, text: &str) -> Result<Word, Error> {
+        let (word, nested) = unquoted(text)?;
+        self.nested = self.nested.max(nested);
+        Ok(word)
+    }
 }
 
-/// A here-document or a sum: text in which only `$`, backquotes and `\` mean something.
-pub fn unquoted(text: &str) -> Result<Word, Error> {
-    Lexer::new(&text.chars().collect::<Vec<_>>()).quoted("")
+/// A here-document or a sum: text in which only `$`, backquotes and `\` mean something. With how deep it is nested.
+pub fn unquoted(text: &str) -> Result<(Word, usize), Error> {
+    let text: Vec<char> = text.chars().collect();
+    let mut lexer = Lexer::new(&text);
+    Ok((lexer.quoted("")?, lexer.nested))
 }

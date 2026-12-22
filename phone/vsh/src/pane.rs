@@ -9,14 +9,13 @@ use crate::link::{Outbox, Panes};
 use crate::parse::{Error, List, parse};
 use crate::phone;
 use crate::shell::{Leave, Shell, describe};
+use crate::stack;
 use crate::streams::{Input, Output, Streams};
 use crate::tty::{Keys, Tty};
 use crate::width;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::thread;
 
-const STACK: usize = 512 << 10;
 const CONTINUED: &str = "> ";
 /// The terminal says where a paste begins and ends, so that its lines do not run one by one.
 const PASTE_ON: &str = "\x1b[?2004h";
@@ -43,7 +42,7 @@ pub fn start(number: u16, open: Open, outbox: &Arc<Outbox>, panes: &Panes) {
             outbox.send(EXIT, number, &status.to_le_bytes());
         }
     };
-    if thread::Builder::new().stack_size(STACK).spawn(run).is_err() {
+    if stack::spawn(run).is_err() {
         panes.lock().unwrap().remove(&number);
         outbox.send(OPENED, number, &(libc::EAGAIN as u32).to_le_bytes());
     }
@@ -264,6 +263,7 @@ fn percent(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     #[test]

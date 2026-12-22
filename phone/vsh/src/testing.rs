@@ -4,6 +4,7 @@ use crate::history::History;
 use crate::job::Job;
 use crate::link::Outbox;
 use crate::shell::Shell;
+use crate::stack;
 use crate::streams::{Input, Output, Streams};
 use crate::tty::Tty;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,8 @@ pub fn shell(home: &Path) -> Shell {
 pub fn run_in(shell: &mut Shell, line: &str) -> (i32, String, String) {
     let (out, err) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
     let io = Streams::new(Input::Empty, Output::Text(out.clone()), Output::Text(err.clone()), Job::new());
-    let status = shell.run_text(line, &io);
+    // On a thread such as a pane has.
+    let status = std::thread::scope(|scope| stack::spawn_scoped(scope, || shell.run_text(line, &io)).unwrap().join().unwrap());
     let text = |bytes: &Mutex<Vec<u8>>| String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
     (status, text(&out), text(&err))
 }

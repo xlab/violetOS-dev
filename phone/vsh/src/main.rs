@@ -16,6 +16,7 @@ mod parse;
 mod phone;
 mod program;
 mod shell;
+mod stack;
 mod standalone;
 mod streams;
 #[cfg(test)]
@@ -32,7 +33,7 @@ const RETRY: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(4), Du
 fn main() {
     let arguments: Vec<String> = std::env::args_os().skip(1).map(|word| word.to_string_lossy().into_owned()).collect();
     if !arguments.is_empty() {
-        std::process::exit(standalone::run(arguments));
+        std::process::exit(stack::spawn(|| standalone::run(arguments)).map_or(1, |shell| shell.join().unwrap_or(1)));
     }
     let host = if phone::is_phone() {
         phone::keep_alive();
