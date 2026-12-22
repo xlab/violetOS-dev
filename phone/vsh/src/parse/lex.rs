@@ -191,7 +191,9 @@ impl<'a> Lexer<'a> {
                     }
                     _ => {}
                 }
-                *command = (*command && BEFORE_COMMANDS.contains(&plain)) || plain == "{";
+                // The options of `time` are before a command too.
+                let timed = matches!(plain, "-p" | "--") && matches!(tokens.last(), Some((Token::Word(word), _)) if matches!(word.plain(), Some("time" | "-p")));
+                *command = (*command && (timed || BEFORE_COMMANDS.contains(&plain))) || plain == "{";
                 tokens.push((self.array(word)?, start));
             }
         }

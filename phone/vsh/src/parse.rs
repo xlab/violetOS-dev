@@ -96,7 +96,8 @@ pub struct Item {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pipeline {
     pub negate: bool,
-    pub timed: bool,
+    /// `time`; true after `time -p`.
+    pub timed: Option<bool>,
     pub stages: Vec<Command>,
 }
 
@@ -555,15 +556,21 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn pipeline(&mut self) -> Result<Pipeline, Error> {
-        let mut pipeline = Pipeline { negate: false, timed: false, stages: Vec::new() };
+        let mut pipeline = Pipeline { negate: false, timed: None, stages: Vec::new() };
         loop {
             if self.keyword("!") {
                 pipeline.negate = !pipeline.negate;
             } else if self.keyword("time") {
-                pipeline.timed = true;
+                pipeline.timed = Some(self.keyword("-p"));
+                self.keyword("--");
             } else {
                 break;
             }
+        }
+        // `time` alone is a command too.
+        if pipeline.timed.is_some() && matches!(self.peek(), Token::Newline | Token::End | Token::Operator(";" | ")")) {
+            pipeline.stages.push(Command { body: Body::Simple(Simple::default()), redirects: Vec::new() });
+            return Ok(pipeline);
         }
         loop {
             let mut stage = self.command()?;

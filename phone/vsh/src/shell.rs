@@ -2,6 +2,7 @@
 
 mod condition;
 pub mod sum;
+mod timing;
 pub mod variables;
 
 use crate::builtins;
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Instant;
+use timing::Clock;
 use variables::{Elements, Key, SPACES, Variable};
 
 /// Threads that a thread comes from: the phone has 250 of them for all panes, and `f() { f | cat; }` may not take all.
@@ -768,8 +770,8 @@ impl Shell {
     }
 
     fn pipeline(&mut self, pipeline: &Pipeline, io: &mut Streams) -> i32 {
-        let started = Instant::now();
-        let status = self.before(pipeline.timed, |shell| shell.guard(pipeline.negate, |shell| match pipeline.stages.as_slice() {
+        let started = pipeline.timed.map(|_| Clock::now());
+        let status = self.before(pipeline.timed.is_some(), |shell| shell.guard(pipeline.negate, |shell| match pipeline.stages.as_slice() {
             [one] => shell.command(one, io),
             stages => shell.stages(stages, io),
         }));
@@ -777,8 +779,8 @@ impl Shell {
             self.statuses = vec![status];
         }
         self.status = if pipeline.negate { (status == 0) as i32 } else { status };
-        if pipeline.timed {
-            self.complain(io, &format!("{:.3} s", started.elapsed().as_secs_f64()));
+        if let (Some(started), Some(posix)) = (started, pipeline.timed) {
+            self.tell_time(&started, posix, io);
         }
         let unopened = std::mem::take(&mut self.unopened);
         if pipeline.negate {
@@ -1411,6 +1413,7 @@ mod tests {
             ("until true; do echo never; done; echo $?", 0, "0\n"),
             ("(cd /; x=in; pwd); echo ${x:-out}; { x=in; }; echo $x", 0, "/\nout\nin\n"),
             ("(exit 3); echo $?; (exit 4) || echo no", 0, "3\nno\n"),
+            ("{ time -p case a in a) false;; esac; } 2>&1 | cut -d ' ' -f 1; TIMEFORMAT=%%; time -- [[ a = b ]]; echo $?; time; (TIMEFORMAT=; time true)", 0, "real\nuser\nsys\n1\n%\n%\n"),
             ("f() { f; }; f", 1, "too many commands within commands\n"),
             ("exit 5; echo not reached", 5, ""),
         ]);
