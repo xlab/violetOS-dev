@@ -897,6 +897,16 @@ mod tests {
         ]);
     }
 
+    #[test]
+    fn home_folders() {
+        check("home", &[
+            ("HOME=/h; p=/a:~/b:~; echo $p; p=~:~/b\"$p\"~/c; echo $p; export q=$p:~/d; echo ${q##*:}", 0, "/a:/h/b:/h\n/h:/h/b/a:/h/b:/h~/c\n/h/d\n"),
+            ("p=a:\"~/b\":\\~/c:~d/e:~$q; echo $p; echo a:~/b x=~/b:~ 'y'=~/b --p=~/b; f() { local r=~:~; echo $r; }; f", 0,
+                "a:~/b:~/c:~d/e:~/h:/h/b/a:/h/b:/h~/c:/h/d\na:~/b x=/h/b:/h y=~/b --p=~/b\n/h:/h\n"),
+            ("p=${NO:-a:~/b}; echo $p; for p in x=~/b; do echo $p; done; p+=:~; echo $p; a=(x:~/b); echo $a", 0, "a:/h/b\nx=/h/b\nx=/h/b:/h\nx:~/b\n"),
+        ]);
+    }
+
     /// The word of `${name:-word}` is split like a value, but for what is quoted in it.
     #[test]
     fn words_for_a_missing_value() {

@@ -277,8 +277,42 @@ pub fn start_at_home(word: &mut Word) {
         && (rest.starts_with('/') || (rest.is_empty() && alone))
     {
         *text = rest.into();
-        word.0.insert(0, Part::Variable { parameter: Box::new(Parameter::named("HOME".into())), quoted: true });
+        word.0.insert(0, home());
     }
+}
+
+fn home() -> Part {
+    Part::Variable { parameter: Box::new(Parameter::named("HOME".into())), quoted: true }
+}
+
+/// In what is assigned also after each `:`, as in `PATH=$PATH:~/bin`. Whether there were any.
+fn homes(value: &mut Word) -> bool {
+    let (parts, mut found) = (std::mem::take(&mut value.0), false);
+    let last = parts.len().saturating_sub(1);
+    for (at, mut part) in parts.into_iter().enumerate() {
+        match &mut part {
+            Part::Text { text, quoted: false } => {
+                for (i, piece) in text.split_inclusive(':').enumerate() {
+                    let rest = piece.strip_prefix('~').filter(|_| i > 0 || at == 0);
+                    let rest = rest.filter(|rest| rest.starts_with(['/', ':']) || (rest.is_empty() && at == last));
+                    if rest.is_some() {
+                        value.0.push(home());
+                        found = true;
+                    }
+                    rest.unwrap_or(piece).chars().for_each(|c| push(value, c, false));
+                }
+                continue;
+            }
+            Part::Variable { parameter, quoted: false } => {
+                if let Some(Change::Default { word, .. }) = &mut parameter.change {
+                    found |= homes(word);
+                }
+            }
+            _ => {}
+        }
+        value.0.push(part);
+    }
+    found
 }
 
 struct Parser<'a> {
@@ -503,7 +537,7 @@ impl Parser<'_> {
         if self.keyword("in") {
             while let Token::Word(word) = self.peek().clone() {
                 self.at += 1;
-                words.extend(braces::expand(word)?);
+                words.extend(braces::expand(argument(word))?);
             }
             if !self.eat(";") && *self.peek() != Token::Newline {
                 return Err(unexpected(self.peek()));
@@ -577,7 +611,7 @@ impl Parser<'_> {
                     } else if declares {
                         simple.words.push(undivided(word));
                     } else {
-                        simple.words.extend(braces::expand(word)?);
+                        simple.words.extend(braces::expand(argument(word))?);
                     }
                 }
                 _ => break,
@@ -612,7 +646,7 @@ impl Parser<'_> {
 /// `NAME=value`, `NAME+=value`, `NAME[index]=value`: the name must be plain text.
 fn assignment(word: &Word) -> Option<Assignment> {
     let (mut target, mut value) = word.split('=')?;
-    start_at_home(&mut value);
+    homes(&mut value);
     let mut append = false;
     if let Part::Text { text, quoted: false } = target.0.last_mut()?
         && text.ends_with('+')
@@ -628,6 +662,17 @@ fn assignment(word: &Word) -> Option<Assignment> {
     }
     let name = target.plain().filter(|name| is_name(name))?.to_string();
     Some(Assignment { name, index, append, value: Value::Text(value) })
+}
+
+/// `make PREFIX=~/x` assigns nothing, but its folder is meant like that.
+fn argument(word: Word) -> Word {
+    let Some((mut whole, mut value)) = word.split('=').filter(|_| assignment(&word).is_some()) else { return word };
+    if !homes(&mut value) {
+        return word;
+    }
+    push(&mut whole, '=', false);
+    whole.0.extend(value.0);
+    whole
 }
 
 /// `NAME=value` after `export` and its like: one word, whatever the value holds.
