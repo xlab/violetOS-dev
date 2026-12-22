@@ -114,6 +114,14 @@ fn it_ends_itself() {
     assert_eq!((status(child.wait().unwrap()), output.as_str()), (-15, ""));
 }
 
+#[test]
+fn exec_puts_a_program_in_its_place() {
+    let (status, text, _) = run(&["-c", "trap 'echo no' EXIT; cd /usr; echo $$; X=1 exec /bin/sh -c 'echo $$; echo $PWD$X; exit 3'"], "");
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(status == 3 && lines.len() == 3 && lines[0] == lines[1] && lines[2] == "/usr1", "{text}");
+    assert_eq!(run(&["-c", "exec cat < <(sleep 0.1; echo a)"], "").1, "a\n");
+}
+
 /// It is one for the whole process, so whoever changes it for itself puts it back.
 #[test]
 fn a_umask_of_ones_own() {

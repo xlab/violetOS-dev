@@ -353,7 +353,7 @@ pub struct Shell {
     /// When `$SECONDS` was 0.
     pub started: Instant,
     /// What `<(...)` wrote for the commands that run now.
-    files: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
     family: Family,
     /// `$$` last, before it `$PPID`: a script has a number of its own (job.rs).
     pub processes: Vec<i32>,
@@ -1377,7 +1377,9 @@ impl Shell {
         let (reader, writer) = pipe().map_err(|error| why(&error))?;
         let (mut shell, list) = (Shell { place: Place::Aside, ..self.apart() }, list.clone());
         let mut streams = shell.inside(Streams { out: Output::File(Arc::new(writer)), ..io.clone() });
+        let busy = io.job.busy(1);
         let run = move || {
+            let _busy = busy;
             shell.run(&list.0, &mut streams);
             shell.finish(&streams);
         };

@@ -368,10 +368,19 @@ fn exec(call: &mut Call) -> io::Result<i32> {
     if call.args.is_empty() {
         return Ok(0);
     }
+    // The program takes the shell's place, so nothing is left of its traps.
+    let traps = call.shell.traps.clone();
+    let traps = std::mem::replace(&mut call.shell.traps, traps);
+    call.shell.changed_traps(&call.io.job);
+    if super::find(stands_in(&call.args[0])).is_none() {
+        call.shell.become_program(call.args, call.io);
+    }
     let status = call.shell.invoke_own(call.args, call.io);
-    if status != NOT_RUNNABLE && status != NOT_FOUND {
-        // The program has taken the shell's place.
-        call.shell.traps.exit = None;
+    if matches!(status, NOT_RUNNABLE | NOT_FOUND) {
+        call.shell.traps = traps;
+        call.shell.changed_traps(&call.io.job);
+    } else {
+        call.shell.traps.umask = traps.umask;
     }
     call.shell.leave = Some(Leave::Exit(status));
     Ok(status)
