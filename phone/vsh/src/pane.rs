@@ -132,7 +132,7 @@ fn converse(shell: &mut Shell) -> i32 {
         }
         let _ = print(&format!("\x1b]133;C;cmdline_url={}\x07", percent(&text)));
         io.job = Job::new();
-        shell.changed_traps(&io);
+        shell.changed_traps(&io.job);
         tty.begin(&io.job);
         set_zone(shell);
         shell.run_lines(&list, &mut io);

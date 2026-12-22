@@ -21,7 +21,7 @@ pub use test::{BINARY_TESTS, is_unary_test, test_word, test_words};
 
 use crate::bytes::encode;
 use crate::job::cancelled;
-use crate::shell::{Leave, Shell, why};
+use crate::shell::{Shell, why};
 use crate::streams::{Input, Reader, Streams, Writer};
 use std::fmt;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
@@ -68,6 +68,8 @@ pub struct Call<'a> {
     pub io: &'a mut Streams,
     pub out: Out,
     failed: bool,
+    /// It is part of the shell, not a program: a trap does not cut it off.
+    is_shell: bool,
 }
 
 /// Where it writes: bytes as they are, and what `write!` makes, which is text, as the bytes it stands for.
@@ -90,15 +92,17 @@ impl Write for Out {
 pub fn run(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &mut Streams) -> i32 {
     // These run something else, which says what the job is; sleep only passes the time.
     let goes_on = matches!(builtin.name, "eval" | "source" | "." | "command" | "builtin" | "exec" | "env" | "sh" | "sleep");
-    if !goes_on && shell.is_last() {
+    // And these may ask what this very job is.
+    if (!goes_on && shell.is_last()) || matches!(builtin.name, "jobs" | "kill" | "wait") {
         shell.is_more_than_a_program(io);
     }
     shell.before(!goes_on, |shell| run_here(shell, builtin, words, io))
 }
 
 fn run_here(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &mut Streams) -> i32 {
-    let out = Out(BufWriter::with_capacity(8192, Writer::new(io.out.clone(), &io.job)));
-    let mut call = Call { shell, name: &words[0], args: &words[1..], io, out, failed: false };
+    let (is_shell, writer) = (is_of_the_shell(builtin.name), Writer::new(io.out.clone(), &io.job));
+    let out = Out(BufWriter::with_capacity(8192, if is_shell { writer.of_the_shell() } else { writer }));
+    let mut call = Call { shell, name: &words[0], args: &words[1..], io, out, failed: false, is_shell };
     let result = (builtin.run)(&mut call).and_then(|status| call.out.flush().map(|()| status));
     // The program of the same name may know what the one in the shell does not.
     if matches!(&result, Err(error) if error.kind() == ErrorKind::Unsupported) && call.shell.has_program(call.name) {
@@ -110,15 +114,19 @@ fn run_here(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: 
         return call.shell.fresh().external(words, call.io);
     }
     let status = match result {
-        // `kill $$` itself has done well.
-        _ if call.io.job.is_cancelled() && builtin.name != "kill" => call.io.job.cancelled_status().unwrap_or(0),
         Ok(status) => status.max(call.failed as i32),
+        // It had more to do when a signal came.
+        Err(_) if call.io.job.is_cancelled() => call.io.job.cancelled_status().unwrap_or(1),
         // Whoever read this has gone: SIGPIPE says nothing, and ends a program or the shell itself.
-        Err(error) if error.kind() == ErrorKind::BrokenPipe && !call.shell.traps.pipe => {
-            if is_of_the_shell(builtin.name) && !call.shell.is_typed_into() {
-                call.shell.leave = Some(Leave::Exit(128 + libc::SIGPIPE));
+        Err(error) if error.kind() == ErrorKind::BrokenPipe && !call.io.job.ignores(libc::SIGPIPE) => {
+            let is_trapped = is_shell && call.io.job.takes(libc::SIGPIPE);
+            if is_trapped {
+                call.complain(&why(&error));
             }
-            128 + libc::SIGPIPE
+            if is_shell && !call.shell.is_typed_into() {
+                call.io.job.tell(libc::SIGPIPE, false);
+            }
+            if is_trapped { 1 } else { 128 + libc::SIGPIPE }
         }
         Err(error) => {
             call.complain(&why(&error));
@@ -151,7 +159,12 @@ impl Call<'_> {
     }
 
     pub fn input(&self) -> Reader {
-        Reader::new(self.io.input.clone(), &self.io.job)
+        self.reader(self.io.input.clone())
+    }
+
+    pub fn reader(&self, from: Input) -> Reader {
+        let reader = Reader::new(from, &self.io.job);
+        if self.is_shell { reader.of_the_shell() } else { reader }
     }
 
     /// A file by its name, or the input for "-".
@@ -165,7 +178,7 @@ impl Call<'_> {
         {
             return Err(io::Error::other("is a folder"));
         }
-        Ok(Reader::new(from, &self.io.job))
+        Ok(self.reader(from))
     }
 
     /// `each` for every file named, or for the input when none is.

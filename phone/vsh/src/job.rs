@@ -1,11 +1,14 @@
-//! What one command line (or one `&`) runs: processes, and built-ins that look
-//! at `cancelled`. The phone has no process groups, so each process is signalled
-//! by itself; what it started in turn is not reached.
+//! What a shell runs: processes, and built-ins that look at `is_cancelled`. The phone has no process groups, so each
+//! process is signalled by itself; what it started in turn is not reached.
+//!
+//! Each shell has a job of its own, also a subshell or a script, though these are threads. So a signal is to each of
+//! them what it is to a process: they all get it, and each does with it what its own traps say.
 
+use crate::signals::{self, kill};
 use crate::tty::Tty;
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -15,13 +18,21 @@ const PATIENCE: Duration = Duration::from_millis(500);
 const STARTING: Duration = Duration::from_secs(2);
 
 pub struct Job {
-    /// What `$!` calls it when it is more than a program, and `$$` when it is a script. No process has such a number:
-    /// a PID is below 2^22.
+    /// What `$!` calls it when it is more than a program, `$$` when it is a script and `$BASHPID` when it is a subshell.
+    /// No process has such a number: a PID is below 2^22.
     pub number: i32,
-    /// That of the script or line which started this one as a script of its own. What ends that ends this too.
+    /// That of the shell which this one is in. What ends that ends this too.
     outer: Option<Arc<Job>>,
-    /// The signal that ends it, or 0.
-    ending: AtomicI32,
+    /// Signals that its shell has still to see to, as bits: they end what it runs, and it too without a trap for them.
+    pending: AtomicU64,
+    /// Those of them that were for the shell alone, as far as it knows. There is a trap, so what runs may come to its end.
+    alone: AtomicU64,
+    /// And those of these that what runs has got since.
+    passed: AtomicU64,
+    /// It took a ^C and went on, so the shell around it does too.
+    survived: AtomicBool,
+    /// How many signals had come from outside when it last heard of one, or when it began (signals.rs).
+    heard: AtomicUsize,
     /// How many threads of the shell it needs to go on.
     busy: AtomicIsize,
     state: Mutex<State>,
@@ -33,28 +44,35 @@ pub struct Job {
 pub struct Trapped {
     /// `trap '' TERM`: nothing takes any notice of them.
     pub ignored: u64,
-    /// They end what runs now, but not the shell: it goes on with `Job::go_on`.
+    /// They end what runs now, but not the shell.
     pub handled: u64,
 }
 
 impl Trapped {
     pub fn add(set: &mut u64, signal: i32) {
-        *set |= 1 << signal;
+        *set |= bit(signal);
     }
+}
 
-    fn has(set: u64, signal: i32) -> bool {
-        set >> signal & 1 == 1
-    }
+fn bit(signal: i32) -> u64 {
+    if (1..=64).contains(&signal) { 1 << (signal - 1) } else { 0 }
+}
+
+/// The one that counts most: KILL, then the lowest.
+fn first(set: u64) -> Option<i32> {
+    if set & bit(libc::SIGKILL) != 0 { Some(libc::SIGKILL) } else { (set != 0).then(|| set.trailing_zeros() as i32 + 1) }
 }
 
 #[derive(Default)]
 struct State {
     trapped: Trapped,
     pids: Vec<i32>,
-    /// The scripts in it.
+    /// The shells in it.
     inner: Vec<Weak<Job>>,
     /// The program that is all there is to it, or None: it is more than that.
     program: Option<Option<i32>>,
+    /// `kill` was told to end its program, which says nothing about this shell.
+    killed: bool,
     /// The first ^C since a program last wrote something.
     unanswered: Option<Instant>,
 }
@@ -109,7 +127,7 @@ pub fn new_number() -> i32 {
 
 impl Default for Job {
     fn default() -> Job {
-        Job { number: new_number(), outer: None, ending: 0.into(), busy: 0.into(), state: Mutex::default(), changed: Condvar::new() }
+        Job::with(new_number(), None)
     }
 }
 
@@ -118,24 +136,48 @@ impl Job {
         Arc::default()
     }
 
-    /// One for a script in this job, or for what is done after this one (`trap ... EXIT`): only what comes from now on ends it.
-    pub fn within(self: &Arc<Job>, after: bool) -> Arc<Job> {
-        let mut state = self.state.lock().unwrap();
-        let job = Arc::new(Job { outer: Some(self.clone()), ..Job::default() });
-        if !after {
-            job.ending.store(self.ending.load(SeqCst), SeqCst);
+    fn with(number: i32, outer: Option<Arc<Job>>) -> Job {
+        Job {
+            number,
+            outer,
+            pending: 0.into(),
+            alone: 0.into(),
+            passed: 0.into(),
+            survived: false.into(),
+            heard: signals::heard().into(),
+            busy: 0.into(),
+            state: Mutex::default(),
+            changed: Condvar::new(),
         }
+    }
+
+    pub fn numbered(number: i32) -> Arc<Job> {
+        Arc::new(Job::with(number, None))
+    }
+
+    /// One for a subshell or a script in this job. What ends this one ends that too, and it ignores the same signals.
+    pub fn within(self: &Arc<Job>, number: i32) -> Arc<Job> {
+        let job = Arc::new(Job::with(number, Some(self.clone())));
+        let mut state = self.state.lock().unwrap();
+        job.trap(Trapped { handled: 0, ..state.trapped });
+        job.pending.store(self.pending.load(SeqCst) & !state.trapped.handled, SeqCst);
         state.inner.retain(|job| job.strong_count() > 0);
         state.inner.push(Arc::downgrade(&job));
         job
     }
 
-    /// Itself, or what a script is run for in the end.
+    /// The one in it with this number.
+    pub fn find(&self, number: i32) -> Option<Arc<Job>> {
+        let inner: Vec<_> = self.state.lock().unwrap().inner.iter().filter_map(Weak::upgrade).collect();
+        inner.into_iter().find_map(|job| if job.number == number { Some(job) } else { job.find(number) })
+    }
+
+    /// Itself, or that of the first shell around it.
     pub fn root(&self) -> &Job {
         self.outer.as_ref().map_or(self, |outer| outer.root())
     }
 
-    /// Changes this job and the scripts in it. Whoever waits here looks again.
+    /// Changes this job and those in it. Whoever waits here looks again.
     fn all(&self, change: &mut dyn FnMut(&Job, &mut State)) {
         let mut state = self.state.lock().unwrap();
         change(self, &mut state);
@@ -159,43 +201,100 @@ impl Job {
         self.busy.load(SeqCst) > 0
     }
 
+    /// Whether what it runs is to end.
     pub fn is_cancelled(&self) -> bool {
-        self.ending.load(SeqCst) != 0
+        self.pending.load(SeqCst) != 0
+    }
+
+    pub fn has(&self, signal: i32) -> bool {
+        self.pending.load(SeqCst) & bit(signal) != 0
     }
 
     /// 130 after ^C: what a command that a signal ended ends with.
     pub fn cancelled_status(&self) -> Option<i32> {
-        self.signalled().map(|signal| 128 + signal)
+        first(self.pending.load(SeqCst)).map(|signal| 128 + signal)
     }
 
     /// For the loops of built-ins: Err once the user pressed ^C.
     pub fn check(&self) -> io::Result<()> {
-        if self.is_cancelled() { Err(cancelled()) } else { Ok(()) }
+        let pending = self.pending.load(SeqCst);
+        if pending & (!self.alone.load(SeqCst) | self.passed.load(SeqCst)) == 0 { Ok(()) } else { Err(cancelled()) }
     }
 
-    /// The signal that ends it.
-    pub fn signalled(&self) -> Option<i32> {
-        Some(self.ending.load(SeqCst)).filter(|&signal| signal != 0)
+    /// Whether a command that ended with this did so only because the shell takes a signal: it has not failed.
+    pub fn has_cut_off(&self, status: i32) -> bool {
+        self.pending.load(SeqCst) & self.alone.load(SeqCst) & bit(status - 128) != 0
+    }
+
+    /// A program has got that signal from elsewhere, so it was not for this shell alone, nor for those around it.
+    pub fn is_for_all(&self, signal: i32) {
+        self.alone.fetch_and(!bit(signal), SeqCst);
+        if let Some(outer) = &self.outer {
+            outer.is_for_all(signal);
+        }
+    }
+
+    /// The signal that ends its shell: there is no trap for it.
+    pub fn ended_by(&self) -> Option<i32> {
+        let pending = self.pending.load(SeqCst);
+        if pending == 0 { None } else { first(pending & !self.trapped().handled) }
+    }
+
+    pub fn ended_status(&self) -> Option<i32> {
+        self.ended_by().map(|signal| 128 + signal)
+    }
+
+    /// `check` for what a trap does not cut off: `echo` has been called, so its line comes.
+    pub fn check_ended(&self) -> io::Result<()> {
+        if self.ended_by().is_some() { Err(cancelled()) } else { Ok(()) }
+    }
+
+    /// The signals that there are traps for. Its shell runs those now, and goes on.
+    pub fn take_trapped(&self) -> Vec<i32> {
+        let (handled, mut signals) = (self.trapped().handled, Vec::new());
+        while let Some(signal) = first(self.pending.load(SeqCst) & handled) {
+            self.goes_on(signal);
+            signals.push(signal);
+        }
+        self.answer();
+        signals
+    }
+
+    fn goes_on(&self, signal: i32) {
+        let before = self.pending.fetch_and(!bit(signal), SeqCst);
+        if signal == libc::SIGINT && before & bit(signal) != 0 {
+            self.survived.store(true, SeqCst);
+        }
+    }
+
+    /// For what is done at the end (`trap ... EXIT`): only what comes from now on ends it. What there was until now.
+    pub fn begin_again(&self) -> u64 {
+        self.pending.swap(0, SeqCst)
+    }
+
+    pub fn end_again(&self, pending: u64) {
+        self.pending.fetch_or(pending, SeqCst);
     }
 
     /// A program took the ^C and went on, or ended in its own way: the line goes on too, unless there is a trap for that.
     pub fn resume(&self) {
-        if self.signalled() == Some(libc::SIGINT) && !self.takes(libc::SIGINT) {
-            self.go_on(libc::SIGINT);
+        if !self.takes(libc::SIGINT) {
+            self.goes_on(libc::SIGINT);
         }
         self.answer();
     }
 
-    /// The signal ended only what ran when it came. After ^C that is so for the whole line.
-    pub fn go_on(&self, signal: i32) {
-        let job = if signal == libc::SIGINT { self.root() } else { self };
-        job.all(&mut |job, _| {
-            let _ = job.ending.compare_exchange(signal, 0, SeqCst, SeqCst);
-        });
-        self.answer();
+    /// Its shell has ended. After a ^C the one around it does as after a program.
+    pub fn leave(&self) {
+        if let Some(outer) = &self.outer
+            && self.survived.load(SeqCst)
+            && !self.has(libc::SIGINT)
+        {
+            outer.resume();
+        }
     }
 
-    pub fn trapped(&self) -> Trapped {
+    fn trapped(&self) -> Trapped {
         self.state.lock().unwrap().trapped
     }
 
@@ -206,7 +305,16 @@ impl Job {
     /// Whether there is a trap for the signal.
     pub fn takes(&self, signal: i32) -> bool {
         let Trapped { ignored, handled } = self.trapped();
-        Trapped::has(ignored | handled, signal)
+        (ignored | handled) & bit(signal) != 0
+    }
+
+    /// Whether that runs commands.
+    pub fn handles(&self, signal: i32) -> bool {
+        self.trapped().handled & bit(signal) != 0
+    }
+
+    pub fn ignores(&self, signal: i32) -> bool {
+        self.trapped().ignored & bit(signal) != 0
     }
 
     /// Says whether a program is all there is to it. Only the first call counts.
@@ -224,8 +332,10 @@ impl Job {
 
     pub fn add(&self, pid: i32) {
         self.state.lock().unwrap().pids.push(pid);
-        if self.is_cancelled() {
-            kill(pid, libc::SIGINT);
+        if let Some(signal) = first(self.pending.load(SeqCst))
+            && !signals::will_pass_on(signal)
+        {
+            let _ = kill(pid, signal);
         }
     }
 
@@ -273,30 +383,87 @@ impl Job {
         self.changed.notify_all();
     }
 
+    /// The signal is for its shell. `alone`: what that runs does not know of it.
+    pub fn tell(&self, signal: i32, alone: bool) {
+        self.take(signal, alone, &self.state.lock().unwrap());
+        self.changed.notify_all();
+    }
+
+    /// False: its shell takes no notice.
+    fn take(&self, signal: i32, alone: bool, state: &State) -> bool {
+        if state.trapped.ignored & bit(signal) != 0 {
+            return false;
+        }
+        if !alone {
+            self.alone.fetch_and(!bit(signal), SeqCst);
+        } else if !self.has(signal) {
+            self.alone.fetch_or(bit(signal), SeqCst);
+            self.passed.fetch_and(!bit(signal), SeqCst);
+        }
+        if !matches!(signal, libc::SIGCHLD | libc::SIGCONT | libc::SIGWINCH | libc::SIGTSTP | libc::SIGSTOP) {
+            self.pending.fetch_or(bit(signal), SeqCst);
+        }
+        true
+    }
+
+    /// Everything in it gets the signal, now.
     pub fn signal(&self, signal: i32) {
-        let ends = !matches!(signal, 0 | libc::SIGCHLD | libc::SIGCONT | libc::SIGWINCH | libc::SIGTSTP | libc::SIGSTOP);
         self.all(&mut |job, state| {
-            if Trapped::has(state.trapped.ignored, signal) {
-                return;
-            }
-            if ends {
-                job.ending.store(signal, SeqCst);
-            }
-            for &pid in &state.pids {
-                kill(pid, signal);
+            if job.take(signal, false, state) {
+                state.pids.iter().for_each(|&pid| drop(kill(pid, signal)));
             }
         });
     }
 
+    /// The signal came from outside, as the `count`th: it is told to each shell once.
+    pub fn hear(&self, signal: i32, count: usize, alone: bool) {
+        if self.heard.fetch_max(count, SeqCst) < count {
+            self.tell(signal, alone);
+        }
+    }
+
+    /// The same for all shells in it.
+    pub fn hear_all(&self, signal: i32, count: usize) {
+        self.all(&mut |job, state| {
+            if job.heard.fetch_max(count, SeqCst) < count {
+                job.take(signal, false, state);
+            }
+        });
+    }
+
+    /// What still runs since that signal came gets it as well: the shells, and the `programs` if they have not got it.
+    pub fn pass_on(&self, signal: i32, count: usize, programs: bool) {
+        let state = self.state.lock().unwrap();
+        if !self.has(signal) {
+            return;
+        }
+        self.passed.fetch_or(bit(signal), SeqCst);
+        if programs {
+            state.pids.iter().for_each(|&pid| drop(kill(pid, signal)));
+        }
+        for job in state.inner.iter().filter_map(Weak::upgrade) {
+            job.hear(signal, count, false);
+            job.pass_on(signal, count, programs);
+        }
+    }
+
+    /// `kill` ends the program that is all there is to it.
+    pub fn end_program(&self, pid: i32, signal: i32) -> io::Result<()> {
+        self.state.lock().unwrap().killed |= signal != 0;
+        kill(pid, signal)
+    }
+
+    /// Whether it is known why a program of it was ended by a signal.
+    pub fn is_ending(&self) -> bool {
+        self.is_cancelled() || self.root().state.lock().unwrap().killed
+    }
+
+    /// Any signal ends it, also one with a trap: nothing is lost.
     pub fn sleep(&self, time: Duration) -> io::Result<()> {
         let state = self.state.lock().unwrap();
         let _ = self.changed.wait_timeout_while(state, time, |_| !self.is_cancelled()).unwrap();
-        self.check()
+        if self.is_cancelled() { Err(cancelled()) } else { Ok(()) }
     }
-}
-
-fn kill(pid: i32, signal: i32) {
-    unsafe { libc::kill(pid, signal) };
 }
 
 #[cfg(test)]

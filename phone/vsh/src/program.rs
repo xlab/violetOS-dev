@@ -4,6 +4,7 @@
 use crate::bytes::{decode, from_os, to_os};
 use crate::job::Job;
 use crate::shell::{Shell, stands_in, why};
+use crate::signals;
 use crate::standalone::Request;
 use crate::streams::{Input, Output, Streams, arrives, pipe};
 use crate::tty::Tty;
@@ -13,7 +14,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, Weak};
@@ -175,6 +176,7 @@ impl Shell {
 
         let status = child.wait();
         io.job.remove(pid);
+        signals::after(status.as_ref().ok().and_then(ExitStatus::signal), &io.job);
         if let Some(typing) = typing {
             typing.stop();
         }
@@ -393,10 +395,4 @@ impl StdinPipe {
 
 fn set_nonblocking(file: &File) {
     unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
-}
-
-/// Signals every process of a job that is not in front, and wakes its built-ins.
-pub fn signal(job: &Job, tty: &Tty, signal: i32) {
-    job.signal(signal);
-    tty.wake();
 }

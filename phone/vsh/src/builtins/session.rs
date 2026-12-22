@@ -8,7 +8,7 @@ use crate::phone;
 use crate::pane::ending;
 use crate::parse::escape::in_quotes;
 use crate::job::{Job, Process, known};
-use crate::program;
+use crate::signals;
 use crate::shell::{Leave, Shell, why};
 use crate::standalone::{Request, Source};
 use crate::streams::Input;
@@ -16,6 +16,7 @@ use crate::tty::RESET_MODES;
 use crate::shell::variables::Variable;
 use std::ffi::CString;
 use std::io::{self, Write};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const BUILTINS: &[Builtin] = &[
@@ -390,8 +391,11 @@ fn sleep(call: &mut Call) -> io::Result<i32> {
     let time = time.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()).ok_or_else(|| unknown("needs a number of seconds"))?;
     // Nobody misses it when the shell ends before it, if nothing comes after it.
     let _free = call.shell.is_last().then(|| call.io.job.busy(-1));
-    pause(call, time)?;
-    Ok(0)
+    match pause(call, time) {
+        // The trap was not to wait for it, but the program would not have failed: `while sleep 10` goes on. After ^C it does not.
+        Err(_) if call.io.job.check().is_ok() && !call.io.job.has(libc::SIGINT) => Ok(0),
+        result => result.map(|()| 0),
+    }
 }
 
 fn date(call: &mut Call) -> io::Result<i32> {
@@ -588,7 +592,7 @@ fn kill(call: &mut Call) -> io::Result<i32> {
 }
 
 fn send(call: &Call, target: &str, signal: i32) -> io::Result<()> {
-    // The phone has no process groups. 0, and a script's number after a `-`, mean the script with its background jobs.
+    // The phone may have no process groups. 0, and a script's number after a `-`, mean the script with its background jobs.
     let name = target.strip_prefix('-').unwrap_or(target);
     let group = name != target || target == "0";
     if let Some(found) = call.shell.jobs().into_iter().find(|job| job.is(name) && job.ended().is_none()) {
@@ -601,17 +605,28 @@ fn send(call: &Call, target: &str, signal: i32) -> io::Result<()> {
     let number = if number == 0 { call.shell.process() } else { number };
     let this_process = number == std::process::id() as i32;
     let process = known(number);
+    let all = call.shell.background.lock().unwrap().clone();
     if group && matches!(process, Some(Process::Job(..))) {
-        let jobs = call.shell.background.lock().unwrap().clone();
-        for job in jobs.iter().filter(|job| job.processes.contains(&number) && job.ended().is_none()) {
-            let _ = stop(call, &job.job, signal);
+        let jobs = || all.iter().filter(|job| job.processes.contains(&number) && job.ended().is_none()).map(|job| &job.job);
+        // This reaches what the programs have started too, and this process.
+        if this_process && signals::send(if target == "0" { 0 } else { -number }, signal).is_ok() {
+            jobs().for_each(|job| job.hear_all(signal, signals::heard()));
+            call.shell.tty.wake();
+            return Ok(());
+        }
+        for job in jobs() {
+            let _ = stop(call, job, signal);
         }
     }
     match process {
         Some(Process::Job(job, tty)) if !this_process || signal != libc::SIGKILL => {
-            program::signal(&job, &tty, signal);
-            // For what its programs have started in turn.
-            if group && this_process { system(0, signal) } else { Ok(()) }
+            if group { job.signal(signal) } else { signals::tell(&job, &tty, signal) }
+            tty.wake();
+            Ok(())
+        }
+        Some(Process::Pane(tty)) if call.io.job.takes(signal) => {
+            tty.signal(signal);
+            Ok(())
         }
         // It takes no notice of these, as bash does not when somebody types into it.
         Some(Process::Pane(_)) if matches!(signal, 0 | libc::SIGINT | libc::SIGQUIT | libc::SIGTERM | libc::SIGCHLD) => Ok(()),
@@ -619,23 +634,26 @@ fn send(call: &Call, target: &str, signal: i32) -> io::Result<()> {
             tty.close();
             Ok(())
         }
-        _ => system(if group { -number } else { number }, signal),
+        // `$BASHPID` is only known here.
+        _ => match call.io.job.root().find(number).or_else(|| all.iter().find_map(|job| job.job.find(number))) {
+            Some(job) => {
+                signals::tell(&job, &call.shell.tty, signal);
+                Ok(())
+            }
+            None => signals::kill(if group { -number } else { number }, signal),
+        },
     }
 }
 
 /// A job that is a program may do something else than end, but not for KILL.
-fn stop(call: &Call, job: &Job, signal: i32) -> io::Result<()> {
+fn stop(call: &Call, job: &Arc<Job>, signal: i32) -> io::Result<()> {
     match job.program() {
-        Some(pid) if signal != libc::SIGKILL => system(pid, signal),
+        Some(pid) if signal != libc::SIGKILL => job.end_program(pid, signal),
         _ => {
-            program::signal(job, &call.shell.tty, signal);
+            signals::tell(job, &call.shell.tty, signal);
             Ok(())
         }
     }
-}
-
-fn system(pid: i32, signal: i32) -> io::Result<()> {
-    if unsafe { libc::kill(pid, signal) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// `break` and `continue`

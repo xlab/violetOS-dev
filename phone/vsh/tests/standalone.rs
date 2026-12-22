@@ -2,9 +2,9 @@
 
 use std::ffi::OsStr;
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::os::unix::ffi::OsStrExt;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 fn shell(arguments: &[&str]) -> Command {
@@ -14,13 +14,18 @@ fn shell(arguments: &[&str]) -> Command {
     command
 }
 
+/// `-15` when SIGTERM ended it.
+fn status(status: ExitStatus) -> i32 {
+    status.code().unwrap_or_else(|| -status.signal().unwrap())
+}
+
 /// (status, what it wrote to 1, what it wrote to 2)
 fn run(arguments: &[&str], input: &str) -> (i32, String, String) {
     let mut child = shell(arguments).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
     let output = child.wait_with_output().unwrap();
     let text = |bytes| String::from_utf8(bytes).unwrap();
-    (output.status.code().unwrap_or(-1), text(output.stdout), text(output.stderr))
+    (status(output.status), text(output.stdout), text(output.stderr))
 }
 
 #[test]
@@ -72,7 +77,7 @@ fn what_it_leaves_in_the_background() {
 fn it_ends_when_nobody_reads_what_it_writes() {
     let mut child = shell(&["-c", "while true; do echo a; done"]).stdout(Stdio::piped()).spawn().unwrap();
     child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
-    assert_eq!(child.wait().unwrap().code(), Some(141));
+    assert_eq!(status(child.wait().unwrap()), -13);
 }
 
 #[test]
@@ -101,12 +106,12 @@ fn what_it_does_not_understand() {
 
 #[test]
 fn it_ends_itself() {
-    assert_eq!(run(&["-c", "trap 'echo bye' EXIT; kill $$; echo no"], ""), (143, "bye\n".into(), String::new()));
+    assert_eq!(run(&["-c", "trap 'echo bye' EXIT; kill $$; echo no"], ""), (-15, "bye\n".into(), String::new()));
     // With all that it has started: `kill 0` is for its process group, so it gets one of its own.
     let mut child = shell(&["-c", "/bin/sh -c 'sleep 61 & sleep 61' & sleep 0.2; kill 0; echo no"]).process_group(0).stdout(Stdio::piped()).spawn().unwrap();
     let mut output = String::new();
     child.stdout.take().unwrap().read_to_string(&mut output).unwrap();
-    assert_eq!((child.wait().unwrap().code(), output.as_str()), (Some(143), ""));
+    assert_eq!((status(child.wait().unwrap()), output.as_str()), (-15, ""));
 }
 
 /// It is one for the whole process, so whoever changes it for itself puts it back.
@@ -132,15 +137,37 @@ fn ending_it_ends_what_it_runs() {
         // The output ends only when nothing holds it any more.
         let mut rest = String::new();
         output.read_to_string(&mut rest).unwrap();
-        assert_eq!((child.wait().unwrap().code(), rest.as_str()), (Some(143), ""), "{line}");
+        assert_eq!((status(child.wait().unwrap()), rest.as_str()), (-15, ""), "{line}");
         assert!(started.elapsed() < Duration::from_secs(5), "{line}");
+    }
+}
+
+/// As ^C in a terminal does, or whoever ends all that it has started: each gets it once, and nothing follows.
+#[test]
+fn a_signal_for_the_whole_group() {
+    let nested = format!("{} /bin/bash -c 'trap \"sleep 0.2; echo inner\" EXIT; echo; /bin/sleep 61; echo no'; echo no", env!("CARGO_BIN_EXE_vsh"));
+    for (line, expected) in [
+        ("echo; /bin/sleep 61 || echo no; echo no", (-15, "")),
+        ("trap 'echo outer; exit 3' TERM; echo; /bin/sleep 61; echo no", (3, "outer\n")),
+        ("set -e; trap 'echo on' TERM; echo; /bin/sleep 61; echo no", (143, "on\n")),
+        ("trap 'echo outer; exit 3' TERM; (trap 'echo inner; exit 4' TERM; echo; /bin/sleep 61); echo no", (3, "inner\nouter\n")),
+        (&nested, (-15, "inner\n")),
+    ] {
+        let mut child = shell(&["-c", line]).process_group(0).stdout(Stdio::piped()).spawn().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        output.read_exact(&mut [0]).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
+        let mut rest = String::new();
+        output.read_to_string(&mut rest).unwrap();
+        assert_eq!((status(child.wait().unwrap()), rest.as_str()), expected, "{line}");
     }
 }
 
 /// A trap takes the signal each time it comes. One that is ignored is so by the programs too.
 #[test]
 fn traps_for_signals_from_outside() {
-    let line = "trap 'echo $n; n=$((n + 1)); [ $n -lt 3 ] || exit 7' TERM USR1; n=0; echo; while :; do /bin/sleep 61; done";
+    let line = "trap 'echo $n; n=$((n + 1)); [ $n -lt 3 ] || exit 7' TERM USR1; n=0; echo; while :; do sleep 61; done";
     for signal in [libc::SIGTERM, libc::SIGUSR1] {
         let mut child = shell(&["-c", line]).stdout(Stdio::piped()).spawn().unwrap();
         let mut output = child.stdout.take().unwrap();
@@ -152,8 +179,8 @@ fn traps_for_signals_from_outside() {
             output.read_exact(&mut shown).unwrap();
             assert_eq!(&shown, n, "{signal}");
         }
-        assert_eq!(child.wait().unwrap().code(), Some(7));
+        assert_eq!(status(child.wait().unwrap()), 7);
     }
     let line = "trap '' HUP TERM; /bin/sh -c 'kill -HUP $$; kill -TERM $$; echo on'; kill -TERM $$; echo $?; trap - HUP; kill -HUP $$; echo no";
-    assert_eq!(run(&["-c", line], ""), (129, "on\n0\n".into(), String::new()));
+    assert_eq!(run(&["-c", line], ""), (-1, "on\n0\n".into(), String::new()));
 }
