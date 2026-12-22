@@ -245,6 +245,7 @@ fn as_bash_has_it() {
         ("mkdir -p sub; cd sub; echo 'basename $PWD' > ../where; chmod +x ../where; ../where; sh ../where; sh -c 'basename $PWD'; env | grep -c ^PWD=.*/sub$", 0, "sub\nsub\nsub\n1\n"),
         ("if false; then ${x!}; ${x@Z}; fi; echo ${x@Z}\necho on; echo \"${x!\"}\"}\"", 1, "on\n${x@Z} is not supported\n${x!\"}\"} is not supported\n"),
         ("env -u HOME sh -c 'echo ${HOME-none}'; uptime -p | grep -c minute", 0, "none\n1\n"),
+        ("kill -l 15; kill -l TERM 143 0; kill -l 999; ulimit -n 64 && ulimit -n && times | wc -l && complete -F f g && bind x", 0, "TERM\n15\nTERM\nEXIT\nunlimited\n2\nkill: no signal 999\n"),
         // The phone would take an empty path for its root.
         ("rm -rv ''; echo $?", 0, "1\nrm: an empty name, and options that the shell does not know: nothing is done\n"),
     ]);

@@ -51,7 +51,12 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "jobs", usage: "[-p] [-r | -s] [%JOB]..  commands started with &; $! is the last", run: jobs },
     Builtin { name: "wait", usage: "[-n] [-p NAME] [%JOB | PID]..  until they end; -n: until one does", run: wait },
     Builtin { name: "disown", usage: "[-h] [-a | -r | %JOB | PID]..  jobs that do not end with the pane", run: disown },
-    Builtin { name: "kill", usage: "[-SIGNAL | -s SIGNAL] PID | %JOB ..  0: this script and its jobs", run: kill },
+    Builtin { name: "kill", usage: "[-SIGNAL | -s SIGNAL] PID | %JOB ..  0: this script and its jobs; -l: the signals", run: kill },
+    Builtin { name: "times", usage: " what the shell and its programs took of the processor", run: times },
+    Builtin { name: "ulimit", usage: "[-HS] [-a | -LETTER] [LIMIT]  the phone has no limits to set", run: ulimit },
+    Builtin { name: "bind", usage: " accepted, and does nothing", run: |_| Ok(0) },
+    Builtin { name: "complete", usage: " likewise", run: |_| Ok(0) },
+    Builtin { name: "compopt", usage: " likewise", run: |_| Ok(0) },
     Builtin { name: "break", usage: "[N]", run: |call| leave(call, Leave::Break) },
     Builtin { name: "continue", usage: "[N]", run: |call| leave(call, Leave::Continue) },
     Builtin { name: "exit", usage: "[STATUS]", run: exit },
@@ -622,27 +627,41 @@ fn disown(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
-const SIGNALS: [(&str, i32); 16] = [
+const SIGNALS: [(&str, i32); 29] = [
     ("HUP", libc::SIGHUP),
     ("INT", libc::SIGINT),
     ("QUIT", libc::SIGQUIT),
+    ("ILL", libc::SIGILL),
+    ("TRAP", libc::SIGTRAP),
     ("ABRT", libc::SIGABRT),
-    ("SEGV", libc::SIGSEGV),
-    ("PIPE", libc::SIGPIPE),
-    ("CONT", libc::SIGCONT),
-    ("STOP", libc::SIGSTOP),
-    ("TSTP", libc::SIGTSTP),
-    ("WINCH", libc::SIGWINCH),
+    ("BUS", libc::SIGBUS),
+    ("FPE", libc::SIGFPE),
     ("KILL", libc::SIGKILL),
     ("USR1", libc::SIGUSR1),
+    ("SEGV", libc::SIGSEGV),
     ("USR2", libc::SIGUSR2),
+    ("PIPE", libc::SIGPIPE),
     ("ALRM", libc::SIGALRM),
     ("TERM", libc::SIGTERM),
     ("CHLD", libc::SIGCHLD),
+    ("CONT", libc::SIGCONT),
+    ("STOP", libc::SIGSTOP),
+    ("TSTP", libc::SIGTSTP),
+    ("TTIN", libc::SIGTTIN),
+    ("TTOU", libc::SIGTTOU),
+    ("URG", libc::SIGURG),
+    ("XCPU", libc::SIGXCPU),
+    ("XFSZ", libc::SIGXFSZ),
+    ("VTALRM", libc::SIGVTALRM),
+    ("PROF", libc::SIGPROF),
+    ("WINCH", libc::SIGWINCH),
+    ("IO", libc::SIGIO),
+    ("SYS", libc::SIGSYS),
 ];
 
-/// "TERM", "term" or "15"
+/// "TERM", "term", "SIGTERM" or "15"
 pub fn signal_number(name: &str) -> Option<i32> {
+    let name = name.strip_prefix("SIG").or(name.strip_prefix("sig")).unwrap_or(name);
     let known = SIGNALS.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, number)| *number);
     known.or_else(|| name.parse().ok().filter(|number| (0..=64).contains(number)))
 }
@@ -651,17 +670,43 @@ pub fn signal_name(number: i32) -> String {
     SIGNALS.iter().find(|(_, known)| *known == number).map_or_else(|| number.to_string(), |(name, _)| name.to_string())
 }
 
+/// `kill -l`: all, or the name for a number, also of a status, and the number for a name.
+fn show_signals(call: &mut Call, asked: &[String]) -> io::Result<i32> {
+    if asked.is_empty() {
+        let mut all = SIGNALS;
+        all.sort_by_key(|(_, number)| *number);
+        for row in all.chunks(5) {
+            writeln!(call.out, "{}", row.iter().map(|(name, number)| format!("{number:>2}) SIG{name:<8}")).collect::<String>().trim_end())?;
+        }
+    }
+    for name in asked {
+        match (name.parse::<i32>(), signal_number(name)) {
+            (Ok(0), _) => writeln!(call.out, "EXIT")?,
+            (Ok(number), _) => match SIGNALS.iter().find(|(_, known)| *known == number || known + 128 == number) {
+                Some((name, _)) => writeln!(call.out, "{name}")?,
+                None => call.complain(&format!("no signal {name}")),
+            },
+            (_, Some(number)) => writeln!(call.out, "{number}")?,
+            _ => call.complain(&format!("no signal {name}")),
+        }
+    }
+    Ok(0)
+}
+
 fn kill(call: &mut Call) -> io::Result<i32> {
     let (mut signal, mut targets) = (libc::SIGTERM, call.args);
     if let [flag, rest @ ..] = targets
         && let Some(mut name) = flag.strip_prefix('-').filter(|name| *name != "-")
     {
         targets = rest;
+        if matches!(name, "l" | "L") {
+            return show_signals(call, targets);
+        }
         if matches!(name, "s" | "n") {
             let (next, rest) = rest.split_first().ok_or_else(|| usage(&format!("{flag} needs a signal")))?;
             (name, targets) = (next, rest);
         }
-        signal = signal_number(name.strip_prefix("SIG").or(name.strip_prefix("sig")).unwrap_or(name)).ok_or_else(|| usage(&format!("no signal {name}")))?;
+        signal = signal_number(name).ok_or_else(|| usage(&format!("no signal {name}")))?;
     }
     if targets.first().is_some_and(|target| target == "--") {
         targets = &targets[1..];
@@ -738,6 +783,40 @@ fn stop(call: &Call, job: &Arc<Job>, signal: i32) -> io::Result<()> {
             Ok(())
         }
     }
+}
+
+/// First the shell, then its programs: as the user, and in the system.
+fn times(call: &mut Call) -> io::Result<i32> {
+    for who in [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN] {
+        let mut used: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(who, &mut used) };
+        let text = |time: libc::timeval| format!("{}m{}.{:03}s", time.tv_sec / 60, time.tv_sec % 60, time.tv_usec / 1000);
+        writeln!(call.out, "{} {}", text(used.ru_utime), text(used.ru_stime))?;
+    }
+    Ok(0)
+}
+
+const LIMITS: [(char, &str); 9] = [
+    ('c', "core file size"),
+    ('d', "data seg size"),
+    ('f', "file size"),
+    ('l', "max locked memory"),
+    ('n', "open files"),
+    ('s', "stack size"),
+    ('t', "cpu time"),
+    ('u', "max user processes"),
+    ('v', "virtual memory"),
+];
+
+fn ulimit(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("HSacdflnstuvmx", "")?;
+    for (letter, name) in LIMITS.iter().filter(|_| options.has('a')) {
+        writeln!(call.out, "{name:<20} (-{letter}) unlimited")?;
+    }
+    if options.rest.is_empty() && !options.has('a') {
+        writeln!(call.out, "unlimited")?;
+    }
+    Ok(0)
 }
 
 /// `break` and `continue`
