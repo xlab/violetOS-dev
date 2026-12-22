@@ -303,6 +303,8 @@ pub struct Shell {
     pub statuses: Vec<i32>,
     /// Of the last `$(...)`: what `NAME=$(command)` ends with.
     pub substituted: i32,
+    /// `$_`: of the last command.
+    pub last_word: String,
     pub leave: Option<Leave>,
     /// Functions that run, the innermost last.
     pub calls: Vec<Call>,
@@ -355,6 +357,7 @@ impl Shell {
             status: 0,
             statuses: Vec::new(),
             substituted: 0,
+            last_word: String::new(),
             leave: None,
             calls: Vec::new(),
             sources: Vec::new(),
@@ -376,7 +379,8 @@ impl Shell {
             tty,
             history,
         };
-        for (name, value) in environment {
+        // `_` says how whoever started this was called.
+        for (name, value) in environment.into_iter().filter(|(name, _)| name != "_") {
             shell.export(&name, value);
         }
         shell.export("HOME", home.into());
@@ -977,20 +981,27 @@ impl Shell {
         Ok(status)
     }
 
-    fn simple(&mut self, simple: &Simple, redirects: &[Redirect], outer: &mut Streams) -> Result<i32, String> {
-        let io = &mut *outer;
+    fn simple(&mut self, simple: &Simple, redirects: &[Redirect], io: &mut Streams) -> Result<i32, String> {
         self.substituted = 0;
-        let words = self.words(&simple.words, io)?;
+        let mut words = self.words(&simple.words, io)?;
         if words.is_empty() {
             for assignment in &simple.assignments {
                 self.give(assignment, io)?;
             }
+            self.last_word.clear();
             if let Err(error) = self.redirect(redirects, io) {
                 self.complain(io, &error);
                 return Ok(1);
             }
             return Ok(self.substituted);
         }
+        let result = self.run_words(&words, simple, redirects, io);
+        self.last_word = words.pop().unwrap_or_default();
+        result
+    }
+
+    fn run_words(&mut self, words: &[String], simple: &Simple, redirects: &[Redirect], outer: &mut Streams) -> Result<i32, String> {
+        let io = &mut *outer;
         let mut arrays = Vec::new();
         for (name, values) in &simple.arrays {
             arrays.push((name, self.elements(values, io)?));
@@ -1034,7 +1045,7 @@ impl Shell {
             *io = streams;
         }
         let io = redirected.as_mut().map_or(io, |(streams, _)| streams);
-        let status = if self.stops(io) { io.job.cancelled_status().unwrap_or(self.status) } else { self.invoke(&words, io) };
+        let status = if self.stops(io) { io.job.cancelled_status().unwrap_or(self.status) } else { self.invoke(words, io) };
         if let Some((streams, changed)) = redirected {
             outer.follow(streams, &changed);
         }
@@ -1402,6 +1413,15 @@ mod tests {
         ]);
     }
 
+    #[test]
+    fn the_last_word_of_the_last_command() {
+        check("last", &[
+            ("mkdir -p x/y && cd $_ && basename $PWD; f() { echo $1 $_; }; : y; f 'p q'; echo \"[$_]\"; nosuch u 2> /dev/null; echo $_", 0, "y\np q y\n[p q]\nu\n"),
+            ("echo a; x=1; echo \"[$_]\"; true a; [[ b ]]; (echo c); echo $_; for _ in d e; do echo $_; done; read -r x _ <<< 'f g'; echo $x$_", 0, "a\n[]\nc\na\nd\ne\nf_\n"),
+            ("echo '[ $_ = $0 ] && echo run || echo read' > s; _=no sh s; . ./s; sh -uc 'echo $_'; /usr/bin/env | grep ^_=", 0, "run\nread\nsh\n_=/usr/bin/env\n"),
+        ]);
+    }
+
     /// A mistake in a test is no answer but no; a mistake in a word ends the line.
     #[test]
     fn mistakes_in_tests() {
@@ -1579,7 +1599,7 @@ mod tests {
             ("f() { local -A in=([k]=v); echo ${in[k]}; }; f; echo ${in-gone}", 0, "v\ngone\n"),
             ("a=([3]=c [1]=a d); echo ${!a[@]} ${a[-1]} ${a[a[1]=3]}; a[-9]=x", 1, "1 2 3 c c\na: no such index\n"),
             ("readonly r=(p q); echo ${r[1]}; r[0]=x", 1, "q\nr is readonly\n"),
-            ("i=0; while ((i < 20000)); do b[i]=$i; ((i++)); done; echo ${#b[@]}", 0, "20000\n"),
+            ("for ((i = 0; i < 20000; i++)); do b[${#b[@]}]=$i; done; echo ${#b[@]} ${#b[*]} ${#none[@]}; set a b; echo ${#@}", 0, "20000 20000 0\n2\n"),
         ]);
     }
 

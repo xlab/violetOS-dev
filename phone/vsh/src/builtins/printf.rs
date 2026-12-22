@@ -42,7 +42,9 @@ pub fn printf(call: &mut Call) -> io::Result<i32> {
         }
     }
     if let Some(name) = name {
-        call.shell.assign_to(name, decode(&out)).map_err(|what| usage(&what))?;
+        // A variable ends at a zero, as in C.
+        let text = decode(out.split(|&byte| byte == 0).next().unwrap_or_default());
+        call.shell.assign_to(name, text).map_err(|what| usage(&what))?;
     }
     Ok(0)
 }

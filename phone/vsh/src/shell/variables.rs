@@ -95,6 +95,10 @@ impl Shell {
     }
 
     fn put(&mut self, name: &str, key: Option<Key>, mut value: String) -> Result<(), String> {
+        if name == "_" {
+            self.last_word = value;
+            return Ok(());
+        }
         if self.variables.get(name).is_some_and(|variable| variable.integer) {
             value = sum::evaluate(&value, self)?.to_string();
         }
@@ -243,6 +247,7 @@ impl Shell {
             "#" => (self.arguments.len() - 1).to_string(),
             "!" => return self.last_job.as_ref().map(|job| job.process().to_string()),
             "-" => self.options.letters(self.interactive),
+            "_" => self.last_word.clone(),
             "PPID" => self.processes.iter().nth_back(1).copied().unwrap_or_else(|| unsafe { libc::getppid() }).to_string(),
             "UID" | "EUID" => unsafe { libc::getuid() }.to_string(),
             "OSTYPE" => "linux".into(),

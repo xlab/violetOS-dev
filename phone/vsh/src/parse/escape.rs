@@ -1,12 +1,18 @@
 //! `\n` and its like to characters, and text to what the shell reads back.
 
-use crate::bytes::encode;
+use crate::bytes::{decode, encode};
 use std::iter::Peekable;
 use std::str::Chars;
 
 /// (what the text says, whether a `\c` ended it)
 pub fn unescape(text: &str) -> (Vec<u8>, bool) {
     characters(text, 2, true)
+}
+
+/// The same as a text of the shell, which ends at a zero as in C: no program could be given one.
+pub fn unescape_text(text: &str) -> String {
+    let bytes = unescape(text).0;
+    decode(bytes.split(|&byte| byte == 0).next().unwrap_or_default())
 }
 
 /// The same for `%b`, where the 0 of `\0101` is not one of the three digits.

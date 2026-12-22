@@ -665,6 +665,10 @@ fn read_line(input: &mut Reader, end: u8, most: usize, exact: bool, escapes: boo
     // Bytes that the last character has yet to get.
     let mut missing = 0;
     while !ended && input.read(&mut byte)? > 0 {
+        // No program could be given a zero.
+        if byte[0] == 0 && (end != 0 || exact) {
+            continue;
+        }
         if escaped {
             escaped = false;
             if byte[0] == b'\n' {
@@ -723,7 +727,7 @@ fn mapfile(call: &mut Call) -> io::Result<i32> {
     let mut bytes = Vec::new();
     input(call, &options)?.read_to_end(&mut bytes)?;
     let text = decode(&bytes);
-    let lines = text.split_inclusive(end).map(|line| if options.has('t') { line.strip_suffix(end).unwrap_or(line) } else { line }.to_string());
+    let lines = text.split_inclusive(end).map(|line| if options.has('t') { line.strip_suffix(end).unwrap_or(line) } else { line }.replace('\0', ""));
     let name = options.rest.first().map_or("MAPFILE", String::as_str);
     call.shell.assign_array(name, lines.collect()).map_err(wrong)?;
     Ok(0)

@@ -219,6 +219,9 @@ fn reading_a_part() {
         ("printf 'hello world\\nmore' | { read -N 12 a b; echo \"[$a][$b]\"; read -N 9; echo $? $REPLY; }", 0, "[hello world\n][]\n1 more\n"),
         ("printf 'x\\ny\\n' > f; { read -t 0 && read a; read b; echo $a $b; } < f; sleep 0.5 | { read -t 0; echo $?; }", 0, "x y\n1\n"),
         ("printf -vx '%s-' 1 2; printf -v y -- %s z; echo $x$y", 0, "1-2-z\n"),
+        // No variable holds a zero, which no program could be given.
+        ("printf 'a\\0b\\nc\\\\\\0d\\n' > z; { read x; read y; } < z; mapfile -t l < z; printf 'ab\\0c' | { read -N 3 n; /bin/echo $x $y ${l[0]} ${#n}; }", 0, "ab cd ab 3\n"),
+        ("printf 'a\\0b c\\0' | while read -rd '' x; do echo $x; done; printf -v x 'a\\0b'; e='a\\0b'; echo ${#x} ${e@E} $'a\\0b'c", 0, "a\nb c\n1 a ac\n"),
     ]);
 }
 

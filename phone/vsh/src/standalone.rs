@@ -139,6 +139,8 @@ impl Request {
     pub fn run(self, shell: &mut Shell, io: &mut Streams) -> i32 {
         (shell.arguments, shell.options) = (self.arguments, self.options);
         shell.given = matches!(self.from, Source::Command(_));
+        // Not another name, or a script would think that somebody reads it with `source`.
+        shell.last_word = shell.arguments[0].clone();
         match self.from {
             Source::Command(text) => shell.include(&text, io),
             Source::Input => shell.run_input(io),

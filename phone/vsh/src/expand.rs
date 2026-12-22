@@ -2,7 +2,7 @@
 
 use crate::bytes;
 use crate::glob::{self, Pattern};
-use crate::parse::escape::{always_quoted, unescape};
+use crate::parse::escape::{always_quoted, unescape_text};
 use crate::parse::{Body, Change, Command, Index, List, Parameter, Part, Pipeline, TOO_DEEP, Target, Word, is_name, unquoted};
 use crate::program::NOT_FOUND;
 use crate::shell::{Leave, Shell, describe, why};
@@ -164,6 +164,8 @@ impl Shell {
         let key = if let Some(Index::At(word)) = index { Some(self.key_of(name, word, io)?) } else { None };
         let mut values: Vec<String> = match (many, change) {
             (true, Some(Change::Keys)) => self.array(name).iter().flat_map(|array| array.keys()).map(Key::to_string).collect(),
+            // Not one by one: `for ((i = 0; i < ${#a[@]}; i++))` asks each time.
+            (true, Some(Change::Length)) => vec![self.array(name).map_or(0, |array| array.len()).to_string()],
             (true, Some(Change::Names)) => self.variables.keys().filter(|known| known.starts_with(name.as_str())).cloned().collect(),
             (true, _) => self.array(name).iter().flat_map(|array| array.values()).cloned().collect(),
             _ => self.element(name, key.as_ref()).into_iter().collect(),
@@ -190,7 +192,8 @@ impl Shell {
         }
         match change {
             None | Some(Change::Default { .. } | Change::Keys | Change::Names | Change::Unknown(_)) => {}
-            Some(Change::Length) => values = vec![if many { values.len() } else { values.concat().chars().count() }.to_string()],
+            Some(Change::Length) if many => {}
+            Some(Change::Length) => values = vec![values.concat().chars().count().to_string()],
             Some(Change::Trim { from_end, most, pattern }) => {
                 let pattern = self.pattern(pattern, io)?;
                 values.iter_mut().for_each(|value| *value = trim(value, &pattern, *from_end, *most));
@@ -222,7 +225,7 @@ impl Shell {
                 'U' => change_case(value, true, true, |_| true),
                 'u' => change_case(value, true, false, |_| true),
                 'L' => change_case(value, false, true, |_| true),
-                'E' => *value = bytes::decode(&unescape(value).0),
+                'E' => *value = unescape_text(value),
                 _ => *value = always_quoted(value),
             }),
         }

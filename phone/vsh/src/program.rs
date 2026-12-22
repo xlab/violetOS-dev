@@ -129,7 +129,7 @@ impl Shell {
         command.args(arguments.iter().map(|word| to_os(word))).env_clear();
         command.envs(self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (to_os(name), to_os(&variable.value))));
         let (cols, rows) = self.tty.size();
-        command.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string());
+        command.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string()).env("_", path);
 
         let mut typing = None;
         match &io.input {
