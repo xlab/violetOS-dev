@@ -1,0 +1,14 @@
+diff --git a/src/tools/web/url_policy.zig b/src/tools/web/url_policy.zig
+index ee6631b..2201834 100644
+--- a/src/tools/web/url_policy.zig
++++ b/src/tools/web/url_policy.zig
+@@ -493,7 +493,8 @@ fn isPublicIpv4(bytes: [4]u8) bool {
+         .{ .prefix = .{ 192, 0, 2, 0 }, .bits = 24 },
+         .{ .prefix = .{ 192, 88, 99, 0 }, .bits = 24 },
+         .{ .prefix = .{ 192, 168, 0, 0 }, .bits = 16 },
+-        .{ .prefix = .{ 198, 18, 0, 0 }, .bits = 15 },
++        // VioletOS: not 198.18.0.0/15. The phone gives every name an address there, and the
++        // network beyond it looks the name up and refuses private addresses itself.
+         .{ .prefix = .{ 198, 51, 100, 0 }, .bits = 24 },
+         .{ .prefix = .{ 203, 0, 113, 0 }, .bits = 24 },
+         .{ .prefix = .{ 224, 0, 0, 0 }, .bits = 4 },

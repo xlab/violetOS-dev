@@ -11,6 +11,8 @@
 FROM scratch AS downloads
 ADD --checksum=sha256:9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8 \
     https://ziglang.org/download/0.17.0/zig-aarch64-linux-0.17.0.tar.xz /zig.tar.xz
+ADD --checksum=sha256:a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 \
+    https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz /zig-tools.tar.xz
 ADD --checksum=sha256:47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420 \
     https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-arm64.tar.xz /node.tar.xz
 ADD --checksum=sha256:eb57341b8b54fddaeededb15dbb77cc30a11750cecca301bfda02478fdff3a00 \
@@ -69,8 +71,9 @@ RUN --mount=type=bind,from=downloads,target=/dl \
       --target aarch64-unknown-none --target aarch64-unknown-linux-musl
 
 RUN --mount=type=bind,from=downloads,target=/dl \
-    mkdir -p /opt/zig-0.17.0 /opt/node /opt/pnpm; \
+    mkdir -p /opt/zig-0.17.0 /opt/zig-0.17.1 /opt/node /opt/pnpm; \
     tar -xf /dl/zig.tar.xz -C /opt/zig-0.17.0 --strip-components=1; \
+    tar -xf /dl/zig-tools.tar.xz -C /opt/zig-0.17.1 --strip-components=1; \
     tar -xf /dl/go.tar.gz -C /opt; \
     tar -xf /dl/node.tar.xz -C /opt/node --strip-components=1; \
     tar -xf /dl/pnpm.tgz -C /opt/pnpm --strip-components=1; \

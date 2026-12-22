@@ -1,0 +1,6 @@
+awk basename base32 base64 bc bunzip2 bzcat cal cat chmod cksum cmp comm count cp cpio crc32 cut date dd diff dirname
+dos2unix du echo egrep env expand expr factor fgrep file find fmt fold getconf getopt grep gunzip gzip head hexdump
+host httpd iconv id install link ln ls md5sum mkdir mkfifo mktemp more mv netcat nice nl nohup nproc od paste patch
+pidof printenv printf pwd pwgen readelf readlink realpath rev rm rmdir sed seq sha1sum sha256sum sha512sum shred shuf
+sleep sort split stat strings tac tail tar tee test time timeout touch tr truncate tsort uname unicode uniq unix2dos
+unlink uudecode uuencode uuidgen vi watch wc wget which whoami xargs xxd xzcat yes zcat
