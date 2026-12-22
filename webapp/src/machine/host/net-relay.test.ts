@@ -238,22 +238,27 @@ describe('refusals', () => {
 describe('tunnel', () => {
   class FakeSocket {
     static all: FakeSocket[] = [];
-    sent: number[][] = [];
+    /** Bytes as numbers, text as it is. */
+    sent: (number[] | string)[] = [];
     bufferedAmount = 0;
     closed = false;
-    onopen!: () => void;
-    onmessage!: (event: {data: ArrayBuffer}) => void;
-    onclose!: () => void;
+    onmessage!: (event: {data: ArrayBuffer | string}) => void;
+    onclose!: (event: {reason: string}) => void;
     readonly url: string;
-    constructor(url: URL) {
+    readonly protocol: string;
+    constructor(url: URL, protocol: string) {
       this.url = url.href;
+      this.protocol = protocol;
       FakeSocket.all.push(this);
     }
-    send(bytes: Uint8Array) {
-      this.sent.push([...bytes]);
+    send(message: Uint8Array | string) {
+      this.sent.push(typeof message === 'string' ? message : [...message]);
     }
     close() {
       this.closed = true;
+    }
+    says(message: Uint8Array<ArrayBuffer> | string) {
+      this.onmessage({data: typeof message === 'string' ? message : message.buffer});
     }
   }
   const connect = () => {
@@ -264,14 +269,23 @@ describe('tunnel', () => {
     relay.pass(0);
     return {socket, web: FakeSocket.all.at(-1)!};
   };
+  const open = () => {
+    const pair = connect();
+    pair.web.says('open');
+    relay.pass(1);
+    expect(pair.socket.state()).toEqual([OPEN, 0]);
+    pair.web.sent = [];
+    return pair;
+  };
   beforeEach(() => vi.stubGlobal('WebSocket', FakeSocket));
   afterEach(() => vi.unstubAllGlobals());
 
   it('connects, carries bytes and half-closes with an empty message', () => {
     const {socket, web} = connect();
     expect(web.url).toBe('wss://tunnel.example/tcp?host=example.com&port=443');
+    expect(web.protocol).toBe('violet-tcp');
     expect(socket.state()).toEqual([1, 0]);
-    web.onopen();
+    web.says('open');
     relay.pass(1);
     expect(socket.state()).toEqual([OPEN, 0]);
     expect(web.sent).toEqual([[1, 2, 3]]);
@@ -283,25 +297,91 @@ describe('tunnel', () => {
     socket.shutdownSend();
     relay.pass(3);
     expect(web.sent).toEqual([[1, 2, 3], [4], []]);
-    web.onmessage({data: Uint8Array.of(9, 8).buffer});
-    web.onclose();
+    web.says('');
+    web.says(Uint8Array.of(9, 8));
+    web.says(new Uint8Array());
+    web.onclose({reason: ''});
     relay.pass(4);
     expect(socket.state()).toEqual([PEER_CLOSED, 0]);
     expect([...socket.receive()]).toEqual([9, 8]);
+    relay.pass(5);
+    expect(socket.state()).toEqual([PEER_CLOSED, 0]);
     expect(logs).toEqual([]);
+  });
+
+  it.each([
+    ['no-name', 2, 'there is no such name'],
+    ['refused', 111, 'the other side refused'],
+    ['timeout', 110, 'no answer'],
+    ['unreachable', 113, 'cannot be reached'],
+    ['forbidden', 13, 'the tunnel does not connect there'],
+    ['busy', 111, 'too many connections through the tunnel'],
+    ['something new', 111, 'something new'],
+  ])('tells the phone and the log what "%s" means', (answer, errno, why) => {
+    const {socket, web} = connect();
+    web.says(answer);
+    web.onclose({reason: ''});
+    expect(socket.state()).toEqual([FAILED, errno]);
+    expect(logs).toEqual([`net: example.com:443: ${why}`]);
   });
 
   it('refuses when the tunnel does not open, unless the slot moved on', () => {
     const {socket, web} = connect();
-    web.onclose();
+    web.onclose({reason: ''});
     expect(socket.state()).toEqual([FAILED, 111]);
 
     const again = connect();
     again.socket.close();
     relay.pass(1);
     expect(again.web.closed).toBe(true);
-    again.web.onopen();
+    again.web.says('open');
+    again.web.onclose({reason: ''});
+    relay.pass(2);
     expect(again.socket.get(3)).toBe(0);
+    expect(logs).toEqual(['net: example.com:443: the tunnel did not connect']);
+  });
+
+  it('gives the phone all that came before it broke, and then an error, not an end', () => {
+    const {socket, web} = open();
+    web.says(pattern(20_000));
+    web.onclose({reason: 'it was open for too long'});
+    relay.pass(2);
+    relay.pass(3);
+    expect(socket.state()).toEqual([OPEN, 0]);
+    expect(socket.receive()).toEqual(pattern(16384));
+    relay.pass(4);
+    expect(socket.state()).toEqual([OPEN, 0]);
+    relay.pass(5);
+    expect(socket.state()).toEqual([FAILED, 104]);
+    expect(socket.receive()).toEqual(pattern(20_000 - 16384, 16384));
+    expect(logs).toEqual(['net: example.com:443: cut off: it was open for too long']);
+  });
+
+  it('tells a phone that still sends that the tunnel broke', () => {
+    const {socket, web} = open();
+    web.says(new Uint8Array());
+    relay.pass(2);
+    expect(socket.state()).toEqual([PEER_CLOSED, 0]);
+    web.onclose({reason: ''});
+    socket.send(Uint8Array.of(1));
+    relay.pass(3);
+    expect(socket.state()).toEqual([FAILED, 104]);
+    expect(web.sent).toEqual([]);
+  });
+
+  it('says how much the phone has read, not how much came', () => {
+    const {socket, web} = open();
+    for (let i = 0; i < 20; i++) web.says(pattern(16384));
+    for (let i = 0; i < 7; i++) {
+      relay.pass(i);
+      socket.receive();
+    }
+    expect(web.sent).toEqual([]);
+    for (let i = 0; i < 13; i++) {
+      relay.pass(i);
+      socket.receive();
+    }
+    expect(web.sent).toEqual([String(8 * 16384), String(8 * 16384)]);
   });
 });
 

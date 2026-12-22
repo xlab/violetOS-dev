@@ -7,7 +7,7 @@ export interface NetRelayOptions {
   now?(): number;
   /** By 'name:port'. */
   endpoints: ReadonlyMap<string, Endpoint>;
-  /** WebSocket URL of a TCP tunnel for every other destination, or null for none. */
+  /** WebSocket URL of a TCP tunnel for every other destination (docs/network.md), or null for none. */
   tunnelUrl: string | null;
   log(line: string): void;
 }
@@ -48,10 +48,14 @@ const PEER_CLOSED = 3;
 const FAILED = 4;
 
 const ENOENT = 2;
+const EACCES = 13;
 const EINVAL = 22;
 const EOPNOTSUPP = 95;
 const ENETUNREACH = 101;
+const ECONNRESET = 104;
+const ETIMEDOUT = 110;
 const ECONNREFUSED = 111;
+const EHOSTUNREACH = 113;
 
 const PHONE_ADDRESS = 0x0a00_020f;
 const FIRST_UDP_PORT = 49152;
@@ -60,7 +64,7 @@ const FIRST_UDP_PORT = 49152;
 export function createNetRelay(ram: GuestRam, {endpoints, tunnelUrl, log, now = Date.now}: NetRelayOptions): HostService {
   const slots = Array.from({length: SLOTS}, (_, index) => new Slot(ram, index));
   const uses = new Map<Slot, Stream | Datagrams>();
-  const refused = new Set<string>();
+  const reported = new Set<string>();
 
   function connect(slot: Slot) {
     const name = slot.name();
@@ -68,17 +72,20 @@ export function createNetRelay(ram: GuestRam, {endpoints, tunnelUrl, log, now = 
     const port = slot.get(PORT) & 0xffff;
     const stream = new Stream(slot);
     uses.set(slot, stream);
-    const refuse = (errno: number, why: string) => {
+    const report = (why: string) => {
       const line = `net: ${host}:${port}: ${why}`;
-      if (!stream.fail(errno) || refused.has(line)) return;
-      refused.add(line);
+      if (reported.has(line)) return;
+      reported.add(line);
       log(line);
+    };
+    const refuse = (errno: number, why: string) => {
+      if (stream.fail(errno)) report(why);
     };
     const endpoint = endpoints.get(`${host}:${port}`);
     if (endpoint) stream.open(endpoint(stream));
     else if (name.endsWith('.violet')) refuse(ECONNREFUSED, 'nothing answers this name here');
     else if (isAddress(name)) refuse(ENOENT, 'an address was given as a name');
-    else if (tunnelUrl) dialTunnel(stream, tunnelUrl, host, port, () => refuse(ECONNREFUSED, 'the tunnel did not connect'));
+    else if (tunnelUrl) dialTunnel(stream, tunnelUrl, host, port, {refuse, report});
     else refuse(ENETUNREACH, 'no way out of this page');
   }
 
@@ -203,6 +210,8 @@ class Slot {
  *  whatever its other side still does then reaches nothing. */
 class Stream implements ConnSink {
   onDrop: (() => void) | null = null;
+  /** Told how many bytes went to the phone. */
+  onRead: ((bytes: number) => void) | null = null;
   readonly #slot: Slot;
   readonly #inbound: Uint8Array[] = [];
   #queued = 0;
@@ -210,6 +219,7 @@ class Stream implements ConnSink {
   #state = CONNECTING;
   #peerEnded = false;
   #phoneEnded = false;
+  #broken = false;
 
   constructor(slot: Slot) {
     this.#slot = slot;
@@ -227,6 +237,13 @@ class Stream implements ConnSink {
 
   end(): void {
     this.#peerEnded = true;
+  }
+
+  /** The connection is gone. True when that cut something off: the phone then gets an error after the last
+   *  byte, because an end would say that this was all. */
+  break(): boolean {
+    this.#broken = !(this.#peerEnded && this.#phoneEnded);
+    return this.#broken && (this.#state === OPEN || this.#state === PEER_CLOSED);
   }
 
   open(conn: Conn): void {
@@ -252,9 +269,13 @@ class Stream implements ConnSink {
 
   pump(): boolean {
     if (this.#state !== OPEN && this.#state !== PEER_CLOSED) return false;
-    const sent = this.#pumpOut();
+    const sent = !this.#broken && this.#pumpOut();
     const received = this.#state === OPEN && this.#pumpIn();
-    return sent || received;
+    if (sent || received || !this.#broken || this.#inbound.length) return sent || received;
+    // In a pass without bytes: the phone looks for bytes first and at the state after that.
+    this.#state = FAILED;
+    this.#slot.fail(ECONNRESET);
+    return true;
   }
 
   #pumpOut(): boolean {
@@ -272,9 +293,9 @@ class Stream implements ConnSink {
 
   #pumpIn(): boolean {
     const slot = this.#slot;
-    let head = slot.get(RX_HEAD);
+    const start = slot.get(RX_HEAD);
+    let head = start;
     let room = slot.room(head);
-    let moved = false;
     while (room > 0 && this.#inbound.length) {
       const next = this.#inbound[0];
       const bytes = next.subarray(0, room);
@@ -284,9 +305,10 @@ class Stream implements ConnSink {
       head = (head + bytes.length) >>> 0;
       room -= bytes.length;
       this.#queued -= bytes.length;
-      moved = true;
     }
     slot.set(RX_HEAD, head);
+    let moved = head !== start;
+    if (moved) this.onRead?.((head - start) >>> 0);
     if (this.#peerEnded && !this.#inbound.length) {
       this.#state = PEER_CLOSED;
       slot.set(STATE, PEER_CLOSED);
@@ -302,32 +324,62 @@ class Stream implements ConnSink {
   }
 }
 
+const TUNNEL_PROTOCOL = 'violet-tcp';
 const TUNNEL_BACKLOG = 256 * 1024;
+/** Much less than the tunnel sends without hearing from us. */
+const TUNNEL_REPORT = 128 * 1024;
 
-/** A TCP connection through a WebSocket: every message is binary, and an empty
- *  one says that this side sends no more. */
-function dialTunnel(stream: Stream, tunnelUrl: string, host: string, port: number, refuse: () => void): void {
+/** What the tunnel answers in place of 'open'. */
+const TUNNEL_REFUSALS: Record<string, [errno: number, why: string]> = {
+  'no-name': [ENOENT, 'there is no such name'],
+  refused: [ECONNREFUSED, 'the other side refused'],
+  timeout: [ETIMEDOUT, 'no answer'],
+  unreachable: [EHOSTUNREACH, 'cannot be reached'],
+  forbidden: [EACCES, 'the tunnel does not connect there'],
+  busy: [ECONNREFUSED, 'too many connections through the tunnel'],
+};
+
+interface Reports {
+  refuse(errno: number, why: string): void;
+  report(why: string): void;
+}
+
+/** A TCP connection through a WebSocket (docs/network.md). A message of bytes is data, and an empty one says that this
+ *  side sends no more. Text is about the connection: from the tunnel first what became of it and then, now and then,
+ *  nothing, to stay alive; from us how many bytes the phone has read. */
+function dialTunnel(stream: Stream, tunnelUrl: string, host: string, port: number, {refuse, report}: Reports): void {
   const url = new URL(tunnelUrl);
   url.searchParams.set('host', host);
   url.searchParams.set('port', String(port));
-  const socket = new WebSocket(url);
+  // Chrome opens one WebSocket to a server at a time. In this protocol it is open before the other side
+  // answers, so a host that is slow to answer does not hold up the phone's other connections.
+  const socket = new WebSocket(url, TUNNEL_PROTOCOL);
   socket.binaryType = 'arraybuffer';
-  socket.onopen = () =>
-    stream.open({
-      onData(bytes: Uint8Array<ArrayBuffer>) {
-        if (socket.bufferedAmount > TUNNEL_BACKLOG) return 0;
-        socket.send(bytes);
-        return bytes.length;
-      },
-      onEnd: () => socket.send(new Uint8Array()),
-    });
-  socket.onmessage = ({data}: MessageEvent<ArrayBuffer>) => {
-    if (data.byteLength) stream.send(new Uint8Array(data));
+  let unreported = 0;
+  const conn: Conn = {
+    onData(bytes: Uint8Array<ArrayBuffer>) {
+      if (socket.bufferedAmount > TUNNEL_BACKLOG) return 0;
+      socket.send(bytes);
+      return bytes.length;
+    },
+    onEnd: () => socket.send(new Uint8Array()),
+  };
+  socket.onmessage = ({data}: MessageEvent<ArrayBuffer | string>) => {
+    if (data === 'open') stream.open(conn);
+    else if (typeof data === 'string') {
+      if (data) refuse(...(TUNNEL_REFUSALS[data] ?? [ECONNREFUSED, data]));
+    } else if (data.byteLength) stream.send(new Uint8Array(data));
     else stream.end();
   };
-  socket.onclose = () => {
-    refuse();
-    stream.end();
+  stream.onRead = bytes => {
+    unreported += bytes;
+    if (unreported < TUNNEL_REPORT) return;
+    socket.send(String(unreported));
+    unreported = 0;
+  };
+  socket.onclose = ({reason}) => {
+    refuse(ECONNREFUSED, 'the tunnel did not connect');
+    if (stream.break()) report(reason ? `cut off: ${reason}` : 'cut off');
   };
   stream.onDrop = () => socket.close();
 }
