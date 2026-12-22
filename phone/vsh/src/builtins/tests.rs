@@ -128,6 +128,8 @@ fn names() {
         ("echo 1 > a; echo 2 > b; for f in a b; do mv $f new/; cp $f new/; done; cat a b; ls", 0,
             "1\n2\na\nb\np\nmv: new/ is not a folder\ncp: new/ is not a folder\nmv: new/ is not a folder\ncp: new/ is not a folder\n"),
         ("mkdir d; cp -r p/. d; cd p; cp -r . ../e; cp a ../d/; cd ..; ls d e; mv e/ f/; cat f/keep", 0, "d:\nkeep\n\ne:\nkeep\nk\ncp: a: No such file or directory\n"),
+        ("cp a/ c; mv a/ c; rm -f a/; touch a/ c/; cat a; ls c", 1,
+            "1\ncp: a/: Not a directory\nmv: a/: Not a directory\nrm: a/: Not a directory\ntouch: a/: Not a directory\ntouch: c/: No such file or directory\nls: c: No such file or directory\n"),
     ]);
 }
 

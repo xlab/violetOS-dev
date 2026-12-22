@@ -215,12 +215,21 @@ fn last(name: &str) -> &str {
     name.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
 }
 
+/// `NAME/` is a folder or nothing, never a file.
+fn no_file_with_slash(call: &Call, name: &str) -> io::Result<()> {
+    let path = call.shell.path(name);
+    if !name.ends_with('/') || path.is_dir() {
+        return Ok(());
+    }
+    fs::symlink_metadata(&path).and(Err(io::Error::from_raw_os_error(libc::ENOTDIR)))
+}
+
 /// Neither `.` nor `..`, and not everything: a variable without a value makes `/` of "$FOLDER/".
 fn protect(call: &Call, name: &str) -> io::Result<()> {
     match last(name) {
         "." | ".." => Err(usage("is not to be moved or removed")),
         _ if call.shell.path(name) == Path::new("/") => Err(usage("is not to be moved or removed")),
-        _ => Ok(()),
+        _ => no_file_with_slash(call, name),
     }
 }
 
@@ -246,7 +255,7 @@ fn cp(call: &mut Call) -> io::Result<i32> {
         let from = call.shell.path(name);
         // What is in FOLDER/. goes there without a folder of its own.
         let to = if inside && !matches!(last(name), "." | "..") { to.join(from.file_name().unwrap_or_default()) } else { to.clone() };
-        let result = if from.is_dir() && !deep { Err(usage("is a folder; -r copies it")) } else { copy(call, &from, &to) };
+        let result = if from.is_dir() && !deep { Err(usage("is a folder; -r copies it")) } else { no_file_with_slash(call, name).and_then(|()| copy(call, &from, &to)) };
         call.about(name, result)?;
     }
     Ok(0)
@@ -344,8 +353,12 @@ fn rmdir(call: &mut Call) -> io::Result<i32> {
 }
 
 fn touch(call: &mut Call) -> io::Result<i32> {
-    for name in call.args {
-        let file = OpenOptions::new().append(true).create(true).open(call.shell.path(name));
+    let options = call.options("", "")?;
+    if options.rest.is_empty() {
+        return Err(usage("needs a name"));
+    }
+    for name in &options.rest {
+        let file = no_file_with_slash(call, name).and_then(|()| OpenOptions::new().append(true).create(true).open(call.shell.path(name)));
         call.about(name, file.and_then(|file| file.set_modified(SystemTime::now())))?;
     }
     Ok(0)
