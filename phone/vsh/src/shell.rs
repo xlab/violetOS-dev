@@ -396,6 +396,7 @@ impl Shell {
         }
         (shell.cwd, shell.depth, shell.background, shell.traps) = (self.cwd.clone(), self.depth, self.background.clone(), Traps { outer: Vec::new(), ..self.traps.clone() });
         (shell.place, shell.processes) = (self.place_of_a_subshell(), self.processes.clone());
+        shell.export("PWD", shell.cwd.clone());
         shell
     }
 

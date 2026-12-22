@@ -242,6 +242,7 @@ fn as_bash_has_it() {
         ("printf '%b|' '\\101' '\\1010'; echo -e '\\101 \\0101'; printf '%ld %5.1lf %zu\\n' 1 4.5 6", 0, "A|A0|\\101 A\n1   4.5 6\n"),
         ("set -e; set -o | grep -E '^(errexit|xtrace)'; set +o | grep errexit; eval \"$(set +o)\"; echo $-; set -u; eval \"$(set +o)\"; echo $-", 0, "errexit        \ton\nxtrace         \toff\nset -o errexit\nhB\nhuB\n"),
         ("[ $BASHPID = $$ ]; echo $?; ([ $BASHPID = $$ ]; echo $?)", 0, "0\n1\n"),
+        ("mkdir -p sub; cd sub; echo 'basename $PWD' > ../where; chmod +x ../where; ../where; sh ../where; sh -c 'basename $PWD'; env | grep -c ^PWD=.*/sub$", 0, "sub\nsub\nsub\n1\n"),
         ("if false; then ${x!}; ${x@Z}; fi; echo ${x@Z}\necho on; echo \"${x!\"}\"}\"", 1, "on\n${x@Z} is not supported\n${x!\"}\"} is not supported\n"),
         ("env -u HOME sh -c 'echo ${HOME-none}'; uptime -p | grep -c minute", 0, "none\n1\n"),
         // The phone would take an empty path for its root.
