@@ -1,0 +1,33 @@
+# The image with every build tool (image/builder), which the other jobs pull.
+name: Builder image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+    paths:
+      - "image/builder/**"
+      - "scripts/builder-image.sh"
+      - "scripts/ci/docker-oidc-login.sh"
+      - ".github/workflows/builder-image.yml"
+
+env:
+  IMAGE_REGISTRY: container.cloud/xlab
+
+jobs:
+  builder-image:
+    name: Build and push the builder image
+    runs-on: ubuntu-latest-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to container.cloud
+        env:
+          CONTAINER_CLOUD_BOT_TOKEN: ${{ secrets.CONTAINER_CLOUD_BOT_TOKEN }}
+          TRYLLE_BOT_TOKEN: ${{ secrets.TRYLLE_BOT_TOKEN }}
+          CONTAINER_CLOUD_USERNAME: ${{ secrets.CONTAINER_CLOUD_USERNAME }}
+          CONTAINER_CLOUD_PASSWORD: ${{ secrets.CONTAINER_CLOUD_PASSWORD }}
+        run: bash scripts/ci/docker-oidc-login.sh "${IMAGE_REGISTRY}" --mode push
+      - name: Build and push, unless the registry has it
+        run: scripts/builder-image.sh --push

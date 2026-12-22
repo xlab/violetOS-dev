@@ -1,0 +1,8 @@
+{
+  "name": "violetos-builder-wrangler",
+  "private": true,
+  "description": "wrangler for the job that puts the site online, with every package it needs locked",
+  "dependencies": {
+    "wrangler": "4.176.0"
+  }
+}

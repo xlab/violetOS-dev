@@ -1,0 +1,4 @@
+# Their install scripts only fetch what the packages already have for this system.
+allowBuilds:
+  esbuild: false
+  workerd: false
