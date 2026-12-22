@@ -16,7 +16,7 @@ pub fn plain(text: &str) -> Pattern {
 
 /// `[[:space:]]` in a pattern, `[:space:]` for `tr`.
 #[allow(clippy::type_complexity)]
-pub const CLASSES: [(&str, fn(&char) -> bool); 11] = [
+pub const CLASSES: [(&str, fn(&char) -> bool); 12] = [
     ("[:alpha:]", |c| c.is_alphabetic()),
     ("[:digit:]", |c| c.is_ascii_digit()),
     ("[:alnum:]", |c| c.is_alphanumeric()),
@@ -27,6 +27,7 @@ pub const CLASSES: [(&str, fn(&char) -> bool); 11] = [
     ("[:punct:]", |c| c.is_ascii_punctuation()),
     ("[:cntrl:]", |c| c.is_control()),
     ("[:print:]", |c| !c.is_control()),
+    ("[:graph:]", |c| !c.is_control() && !c.is_whitespace()),
     ("[:xdigit:]", |c| c.is_ascii_hexdigit()),
 ];
 

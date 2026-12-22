@@ -1,7 +1,7 @@
 //! Commands that read text and write text.
 
 use super::regex::{Regex, literal};
-use super::{Builtin, Call, Options, number, pager, pause, usage};
+use super::{Builtin, Call, Options, number, pager, pause, unknown, usage};
 use crate::glob::CLASSES;
 use crate::streams::{Input, Reader};
 use std::collections::VecDeque;
@@ -19,7 +19,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "sort", usage: "[-n] [-r] [-u] [-f] [-k FIELD] [-t CHARACTER] [FILE]..", run: sort },
     Builtin { name: "uniq", usage: "[-c] [-d] [-u] [FILE]", run: uniq },
     Builtin { name: "cut", usage: "-d CHARACTER -f LIST | -c LIST  [FILE]..", run: cut },
-    Builtin { name: "tr", usage: "[-d] [-s] SET [SET]", run: tr },
+    Builtin { name: "tr", usage: "[-c] [-d] [-s] SET [SET]", run: tr },
     Builtin { name: "tee", usage: "[-a] FILE..", run: tee },
     Builtin { name: "wc", usage: "[-l] [-w] [-c] [FILE]..", run: wc },
     Builtin { name: "xxd", usage: "[-l BYTES] [-s START] [FILE]", run: xxd },
@@ -96,7 +96,7 @@ fn with_count(call: &Call, flags: &str) -> io::Result<Options> {
         Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => vec!["-n".to_string(), digits.into()],
         _ => vec![arg.clone()],
     }).collect();
-    super::parse_options(&args, flags, "nc")
+    super::parse_options(&args, flags, "nc", false)
 }
 
 fn title(call: &mut Call, options: &Options, name: &str, first: bool) -> io::Result<()> {
@@ -437,66 +437,148 @@ fn cut(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
-/// "a-z\n[:digit:]" as its characters.
-fn set(text: &str) -> Vec<char> {
-    let mut out = Vec::new();
-    let mut chars: VecDeque<char> = text.chars().collect();
-    while let Some(c) = chars.pop_front() {
-        let rest: String = std::iter::once(c).chain(chars.iter().copied()).collect();
+/// One character, or what a `\` makes of those after it: `\n`, `\101`.
+fn unescaped(chars: &mut VecDeque<char>) -> Option<char> {
+    let c = chars.pop_front()?;
+    if c != '\\' {
+        return Some(c);
+    }
+    Some(match chars.pop_front() {
+        Some('n') => '\n',
+        Some('t') => '\t',
+        Some('r') => '\r',
+        Some('a') => '\x07',
+        Some('b') => '\x08',
+        Some('f') => '\x0c',
+        Some('v') => '\x0b',
+        Some(digit @ '0'..='7') => {
+            let mut code = digit as u32 - '0' as u32;
+            for _ in 0..2 {
+                let Some(next) = chars.front().and_then(|c| c.to_digit(8)).filter(|next| code * 8 + next < 256) else { break };
+                chars.pop_front();
+                code = code * 8 + next;
+            }
+            char::from(code as u8)
+        }
+        Some(other) => other,
+        None => '\\',
+    })
+}
+
+/// "a-z\n[:digit:]" as its characters. In the second set `[x*3]` is three times x, and `[x*]` as many as `first` needs.
+fn set(mut chars: VecDeque<char>, first: Option<&[char]>) -> io::Result<Vec<char>> {
+    let (mut out, mut fill) = (Vec::new(), None);
+    while !chars.is_empty() {
+        let rest: String = chars.iter().collect();
         if let Some((name, is)) = CLASSES.into_iter().find(|(name, _)| rest.starts_with(name)) {
-            chars.drain(..name.len() - 1);
+            chars.drain(..name.len());
             out.extend((0..128u8).map(char::from).filter(is));
             continue;
         }
-        let c = if c != '\\' { c } else {
-            match chars.pop_front() {
-                Some('n') => '\n',
-                Some('t') => '\t',
-                Some('r') => '\r',
-                Some('0') | None => '\0',
-                Some(other) => other,
+        if rest.starts_with("[:") && rest.contains(":]") {
+            return Err(usage(&format!("no such class: {rest}")));
+        }
+        if let Some((c, count, length)) = repeated(&chars) {
+            let first = first.ok_or_else(|| usage("[x*] is for the second set"))?;
+            chars.drain(..length);
+            if count == 0 {
+                fill = Some((out.len(), c));
             }
-        };
+            out.extend(std::iter::repeat_n(c, count.min(first.len())));
+            continue;
+        }
+        let c = unescaped(&mut chars).unwrap_or_default();
         if chars.front() == Some(&'-') && chars.len() > 1 {
             chars.pop_front();
-            out.extend(c..=chars.pop_front().unwrap());
+            let last = unescaped(&mut chars).unwrap_or_default();
+            if last < c {
+                return Err(usage("a range ends before it begins"));
+            }
+            out.extend(c..=last);
         } else {
             out.push(c);
         }
     }
-    out
+    if let (Some((at, c)), Some(first)) = (fill, first) {
+        out.splice(at..at, std::iter::repeat_n(c, first.len().saturating_sub(out.len())));
+    }
+    Ok(out)
+}
+
+/// "[x*3]" at the front: x, 3, and how many characters say so. 0: as many as it takes.
+fn repeated(chars: &VecDeque<char>) -> Option<(char, usize, usize)> {
+    let mut rest = chars.clone();
+    let c = rest.pop_front().filter(|c| *c == '[').and_then(|_| unescaped(&mut rest))?;
+    if rest.pop_front() != Some('*') {
+        return None;
+    }
+    let digits: String = rest.iter().take_while(|c| c.is_ascii_digit()).collect();
+    rest.drain(..digits.len());
+    let count = if digits.is_empty() { 0 } else { usize::from_str_radix(&digits, if digits.starts_with('0') { 8 } else { 10 }).ok()? };
+    (rest.pop_front() == Some(']')).then_some((c, count, chars.len() - rest.len()))
+}
+
+/// Whether a set has `\200` or more in it.
+fn names_a_byte(set: &str) -> bool {
+    let mut chars: VecDeque<char> = set.chars().collect();
+    while let Some(&c) = chars.front() {
+        let number = c == '\\' && chars.get(1).is_some_and(char::is_ascii_digit);
+        if unescaped(&mut chars).is_some_and(|c| number && !c.is_ascii()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn tr(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("dsc", "")?;
-    let from = set(options.rest.first().ok_or_else(|| usage("needs a set of characters"))?);
-    let to = options.rest.get(1).map(|text| set(text)).unwrap_or_default();
-    if to.is_empty() && !options.has('d') && !options.has('s') {
+    let options = call.leading_options("dsc", "")?;
+    let (first, second) = match options.rest.as_slice() {
+        [] => return Err(usage("needs a set of characters")),
+        [first] => (first, None),
+        [first, second] => (first, Some(second)),
+        _ => return Err(unknown("takes two sets")),
+    };
+    let sets = |bytes: bool| {
+        let chars = |text: &str| -> VecDeque<char> { if bytes { text.bytes().map(char::from).collect() } else { text.chars().collect() } };
+        let from = set(chars(first), None)?;
+        let to = second.map_or(Ok(Vec::new()), |second| set(chars(second), Some(&from)))?;
+        Ok::<_, io::Error>((from, to))
+    };
+    // Bytes are for a line that is not UTF-8, and for sets that name one which is no character: `\377`.
+    let (characters, bytes) = (sets(false)?, sets(true)?);
+    let only_bytes = options.rest.iter().any(|set| names_a_byte(set));
+    if characters.1.is_empty() && !options.has('d') && !options.has('s') {
         return Err(usage("needs a second set"));
     }
-    let within = |c: char| from.contains(&c) != options.has('c');
-    let squeezed = if to.is_empty() { &from } else { &to };
     let mut last = None;
     each_line(call.input(), |line| {
-        let mut out = String::with_capacity(line.len());
-        for c in String::from_utf8_lossy(line).chars() {
-            let mut c = c;
+        let text = std::str::from_utf8(line).ok().filter(|_| !only_bytes);
+        let (from, to) = if text.is_some() { &characters } else { &bytes };
+        let within = |c: char| from.contains(&c) != options.has('c');
+        let squeezed = |c: char| if to.is_empty() { within(c) } else { to.contains(&c) };
+        let chars: Vec<char> = text.map_or_else(|| line.iter().copied().map(char::from).collect(), |text| text.chars().collect());
+        let mut out = Vec::with_capacity(line.len());
+        for mut c in chars {
             if within(c) {
                 if options.has('d') {
                     continue;
                 }
                 if !to.is_empty() {
-                    let at = from.iter().position(|&known| known == c).unwrap_or(usize::MAX);
+                    // The last of the same characters in a set counts.
+                    let at = from.iter().rposition(|&known| known == c).unwrap_or(usize::MAX);
                     c = to[at.min(to.len() - 1)];
                 }
             }
-            if options.has('s') && last == Some(c) && squeezed.contains(&c) {
+            if options.has('s') && last == Some(c) && squeezed(c) {
                 continue;
             }
             last = Some(c);
-            out.push(c);
+            match text {
+                Some(_) => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                None => out.push(c as u8),
+            }
         }
-        call.out.write_all(out.as_bytes())?;
+        call.out.write_all(&out)?;
         Ok(true)
     })?;
     Ok(0)

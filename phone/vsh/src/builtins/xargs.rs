@@ -12,7 +12,7 @@ const MOST_BYTES: usize = 64 << 10;
 
 pub fn xargs(call: &mut Call) -> io::Result<i32> {
     let (own, command) = call.args.split_at(own_arguments(call.args));
-    let options = parse_options(own, "0rtx", VALUED)?;
+    let options = parse_options(own, "0rtx", VALUED, false)?;
     let mut bytes = Vec::new();
     call.input().read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes);

@@ -26,6 +26,24 @@ fn text() {
 }
 
 #[test]
+fn characters() {
+    check("characters", &[
+        ("printf '105 lines\\r\\n' | tr -d '\\015'; printf 'a\\0b0c\\n' | tr '\\000' _; echo X | tr X '\\101'; printf 'a b' | tr '\\040' '\\012'", 0,
+            "105 lines\na_b0c\nA\na\nb"),
+        ("printf 'f\\fv\\va\\ab\\b' | tr -d '\\f\\v\\a\\b'; echo; printf 'hello World 123\\1\\n' | tr -cd '\\11\\12\\15\\40-\\176'; echo abcd | tr 'a-\\143' x", 0,
+            "fvab\nhello World 123\nxxxd\n"),
+        ("echo 'a4 a78' | tr '\\644\\78' xyz; echo 'c:\\d' | tr '\\' /; echo 1-2 | tr - _; echo 'a[b]' | tr '[]' '()'", 0, "ay a7z\nc:/d\n1_2\na(b)\n"),
+        ("echo 'some  words, here' | tr -cs 'A-Za-z' '[\\n*]'; echo abcdef | tr a-f '[x*3]y'; echo abcdef | tr a-f '[x*]z'; echo 'aa  bb' | tr -cs 'a-z\\n'", 0,
+            "some\nwords\nhere\nxxxyyy\nxxxxxz\naa bb\n"),
+        // What is not UTF-8 stays as it is, and a byte can be named.
+        ("printf 'a\\377b' | tr ab xy | xxd; printf 'a\\303\\251b\\377' | tr -d '\\200-\\377'; printf ' caf\\303\\251\\n' | tr \u{e9} e; printf 'a\\tb \\1c' | tr -cd '[:graph:]'", 0,
+            "00000000: 78ff 79                                  x.y\nab cafe\nabc"),
+        ("tr z-a x; tr '[:foo:]' x; tr '[x*]' y; tr a", 1,
+            "tr: a range ends before it begins\ntr: no such class: [:foo:]\ntr: [x*] is for the second set\ntr: needs a second set\n"),
+    ]);
+}
+
+#[test]
 fn arguments_from_the_input() {
     check("xargs", &[
         ("printf '1 \"2 3\" 4\\\\ 5\\n6' | xargs printf '[%s]'; echo a b c | xargs -n 2; echo | xargs echo none; echo | xargs -r echo none", 0, "[1][2 3][4 5][6]a b\nc\nnone\n"),
