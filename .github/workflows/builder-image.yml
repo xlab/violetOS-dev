@@ -18,16 +18,17 @@ jobs:
   builder-image:
     name: Build and push the builder image
     runs-on: ubuntu-latest-arm
+    # The bot's token lasts as long as the job. The registry takes it (docs/deploy-cloudflare.md).
+    bot: violetos-ci
+    permissions:
+      contents: write
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
       - name: Log in to container.cloud
         env:
-          CONTAINER_CLOUD_BOT_TOKEN: ${{ secrets.CONTAINER_CLOUD_BOT_TOKEN }}
           TRYLLE_BOT_TOKEN: ${{ secrets.TRYLLE_BOT_TOKEN }}
-          CONTAINER_CLOUD_USERNAME: ${{ secrets.CONTAINER_CLOUD_USERNAME }}
-          CONTAINER_CLOUD_PASSWORD: ${{ secrets.CONTAINER_CLOUD_PASSWORD }}
         run: bash scripts/ci/docker-oidc-login.sh "${IMAGE_REGISTRY}" --mode push
       - name: Build and push, unless the registry has it
         run: scripts/builder-image.sh --push

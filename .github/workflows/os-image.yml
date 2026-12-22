@@ -39,6 +39,10 @@ jobs:
   os-image:
     name: Build, try and publish the phone's image
     runs-on: ubuntu-latest-arm
+    # The bot's token lasts as long as the job. The registry takes it (docs/deploy-cloudflare.md).
+    bot: violetos-ci
+    permissions:
+      contents: read
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -47,10 +51,7 @@ jobs:
       - uses: docker/setup-buildx-action@v3
       - name: Log in to container.cloud
         env:
-          CONTAINER_CLOUD_BOT_TOKEN: ${{ secrets.CONTAINER_CLOUD_BOT_TOKEN }}
           TRYLLE_BOT_TOKEN: ${{ secrets.TRYLLE_BOT_TOKEN }}
-          CONTAINER_CLOUD_USERNAME: ${{ secrets.CONTAINER_CLOUD_USERNAME }}
-          CONTAINER_CLOUD_PASSWORD: ${{ secrets.CONTAINER_CLOUD_PASSWORD }}
         run: bash scripts/ci/docker-oidc-login.sh "${IMAGE_REGISTRY}" --mode pull
       - name: Get the builder image
         run: scripts/builder-image.sh --ensure

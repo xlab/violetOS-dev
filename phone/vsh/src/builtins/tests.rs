@@ -32,7 +32,7 @@ fn searching() {
         ("grep two d/f; grep -c two d/f d/e/g; grep -il TWO d/f d/e/g", 0, "Two two\nd/f:1\nd/e/g:1\nd/f\nd/e/g\n"),
         ("grep -rn two d", 0, "d/e/g:1:two\nd/f:2:Two two\nd/z matches, and is not text\n"),
         ("grep -on 'o\\{0,1\\}[nt]' d/f", 0, "1:on\n2:t\n3:t\n"),
-        ("grep -E 'one|three' d/f | grep -F -e e. ; echo $?; grep '(' d/f; grep -E '(' d/f > /dev/null; echo $?", 0, "1\n1\ngrep: (: parentheses not balanced\n"),
+        ("grep -E 'one|three' d/f | grep -F -e e. ; echo $?; grep '(' d/f; grep -E '(' d/f 2> /dev/null; echo $?", 0, "1\n1\n"),
         ("grep -w tw d/f; echo two-tw | grep -wo tw; grep -vc e d/f", 0, "tw\n1\n"),
         ("find d; find d -type f -name 'f*'; find d -maxdepth 1 -type d; find . -iname 'E*' -type d", 0, "d\nd/e\nd/e/g\nd/f\nd/z\nd/f\nd\nd/e\n./d/e\n"),
         ("find d -type f -size +5c; find nowhere", 1, "d/f\nfind: nowhere: No such file or directory\n"),

@@ -1,4 +1,4 @@
-# Types and unit tests of the page and of the phone's shell. The native boot of the
+# Types and unit tests of the page, the phone's shell and the network service. The native boot of the
 # phone is in os-image.yml, which has the image to boot.
 name: Test
 
@@ -17,16 +17,21 @@ env:
 
 jobs:
   test:
-    name: Page and shell
+    name: Page, shell and network
     runs-on: ubuntu-latest-arm
-    timeout-minutes: 30
+    # The bot's token lasts as long as the job. The registry takes it (docs/deploy-cloudflare.md).
+    bot: violetos-ci
+    permissions:
+      contents: read
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Check out TinyARM and WraithTerm
         run: git submodule update --init vendor/tinyarm vendor/wraithterm
+      # The registry answers no pull request: there the next step builds the image.
       - name: Log in to container.cloud
+        if: ${{ github.event_name != 'pull_request' }}
         env:
-          CONTAINER_CLOUD_BOT_TOKEN: ${{ secrets.CONTAINER_CLOUD_BOT_TOKEN }}
           TRYLLE_BOT_TOKEN: ${{ secrets.TRYLLE_BOT_TOKEN }}
         run: bash scripts/ci/docker-oidc-login.sh "${IMAGE_REGISTRY}" --mode pull
       - name: Get the builder image
@@ -34,4 +39,4 @@ jobs:
       - name: Build what the page loads
         run: scripts/builder-image.sh --run make wraithterm install tinyarm
       - name: Test
-        run: scripts/builder-image.sh --run make typecheck test-web test-vsh
+        run: scripts/builder-image.sh --run make typecheck test-web test-vsh test-tunnel test-worker

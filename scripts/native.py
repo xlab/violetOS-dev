@@ -163,7 +163,8 @@ class Machine:
         threading.Thread(target=self.watch, daemon=True).start()
 
     def note(self, text):
-        print(f"[{time.monotonic() - self.start:7.2f}] {text}", file=sys.stderr, flush=True)
+        # Not print: threads write here until the process ends, and Python aborts when one holds sys.stderr then.
+        os.write(2, f"[{time.monotonic() - self.start:7.2f}] {text}\n".encode())
 
     def running(self):
         return self.process.poll() is None
