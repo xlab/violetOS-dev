@@ -72,6 +72,17 @@
   stroke-width: 1.75;
 }
 
+.app-text-link {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--ink-faint);
+  text-underline-offset: 3px;
+}
+
+.app-text-link:hover {
+  text-decoration-color: currentColor;
+}
+
 .app-glass {
   display: inline-flex;
   flex: none;

@@ -5,8 +5,9 @@ VioletOS (seL4) booted by TinyARM in a web page that looks like Violet Agent for
 ## Rules
 
 1. `VioletOS/` and `vendor/*` are submodules: a change goes to their own repository first, then the pin moves here. TinyARM
-   changes go to its `f/jit` branch by pull request; `docs/VIRT.md` there describes the machine. WraithTerm is pinned to a release tag of the
-   VibeDuo fork. VioletOS's `AGENTS.md` forbids editing the primary checkout: use a worktree.
+   changes go to its `master` by pull request, and the pin is a release tag; `docs/VIRT.md` there describes the machine.
+   WraithTerm is pinned to a release tag of the VibeDuo fork. VioletOS's `AGENTS.md` forbids editing the primary checkout:
+   use a worktree.
 2. The phone's image stays unmodified except for `/apps/vsh`. Fix the host's half or TinyARM, not the image.
 3. A protocol's facts are in `docs/specs`. When the phone disagrees with a spec, the phone is right: fix the spec too.
 4. Every page that boots the phone needs cross-origin isolation (COOP `same-origin`, COEP `require-corp`). Assets from

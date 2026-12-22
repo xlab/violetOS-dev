@@ -39,6 +39,10 @@
   margin-top: 28px;
 }
 
+.app-links + .app-links {
+  margin-top: 8px;
+}
+
 /* ------------------------------------------------------------ apps and games */
 
 .app-posters {
