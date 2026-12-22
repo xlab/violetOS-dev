@@ -75,7 +75,7 @@ fn session() {
         ("sh -c 'echo $0 $1; exit 4' me you; echo $?", 0, "me you\n4\n"),
         ("jobs -Z", 1, "jobs: no option -Z\n"),
         // What only the program of the same name can do.
-        ("TZ=UTC0 date -r 0 +%Y", 0, "1970\n"),
+        ("find / -maxdepth 0 -user root", 0, "/\n"),
         ("[ 1 -lt 2 -a a != b ] && test ! -e /nowhere && echo yes; [ 1 -lt x ]; [ a", 2, "yes\n[: \"x\" is not a number\n[: needs a ] at the end\n"),
         ("help cut", 0, "cut -d CHARACTER -f LIST | -c LIST  [FILE]..\n"),
     ]);
