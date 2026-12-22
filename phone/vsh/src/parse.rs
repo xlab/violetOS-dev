@@ -5,7 +5,7 @@ pub mod escape;
 mod lex;
 
 pub use lex::unquoted;
-use lex::{Lexer, Token, Tokens};
+use lex::{Lexer, Place, Token, Tokens};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -207,7 +207,7 @@ pub enum Target {
     Output(List),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Error {
     /// More lines may complete it.
     Incomplete,
@@ -223,7 +223,7 @@ pub fn parse(text: &str, aliases: &Aliases) -> Result<List, Error> {
 
 /// `text`: what the tokens' places count in.
 pub fn parse_tokens(tokens: Tokens, text: &[char], aliases: &Aliases) -> Result<List, Error> {
-    let mut parser = Parser { tokens, at: 0, aliases, expanded: Vec::new(), text, line: (0, 1) };
+    let mut parser = Parser { tokens, at: 0, lines: None, aliases, expanded: Vec::new(), text, line: (0, 1) };
     let list = parser.list()?;
     match parser.peek() {
         Token::End => Ok(list),
@@ -231,9 +231,42 @@ pub fn parse_tokens(tokens: Tokens, text: &[char], aliases: &Aliases) -> Result<
     }
 }
 
+/// A script, which is read as it runs: a line may change what the next one means, or end it before text that is no
+/// script at all.
+pub struct Script<'a> {
+    lexer: Lexer<'a>,
+    place: Place,
+    /// Read, and not parsed yet.
+    tokens: Tokens,
+    line: (usize, usize),
+}
+
+impl<'a> Script<'a> {
+    pub fn new(text: &'a [char]) -> Script<'a> {
+        // As if a line had just ended: the first one is not read yet either.
+        Script { lexer: Lexer::new(text), place: Place::start(None), tokens: vec![(Token::Newline, 0)], line: (0, 1) }
+    }
+
+    /// The commands of the next line that has any, with the lines that they go on for. None at the end.
+    pub fn next(&mut self, aliases: &Aliases) -> Result<Option<List>, Error> {
+        let (tokens, text) = (std::mem::take(&mut self.tokens), self.lexer.text);
+        let lines = Some((&mut self.lexer, &mut self.place));
+        let mut parser = Parser { tokens, at: 0, lines, aliases, expanded: Vec::new(), text, line: self.line };
+        parser.skip_newlines();
+        let mut items = Vec::new();
+        while parser.item(&mut items)? && *parser.peek() != Token::Newline {}
+        if !matches!(parser.peek(), Token::Newline | Token::End) {
+            return Err(unexpected(parser.peek()));
+        }
+        (self.tokens, self.line) = (parser.tokens.split_off(parser.at), parser.line);
+        Ok(Some(List(items)).filter(|list| !list.0.is_empty()))
+    }
+}
+
 fn unexpected(token: &Token) -> Error {
     Error::Syntax(match token {
         Token::End => return Error::Incomplete,
+        Token::Wrong(error) => return error.clone(),
         Token::Newline => "unexpected end of line".into(),
         Token::Operator(text) => format!("unexpected {text}"),
         Token::Redirect(..) => "unexpected redirect".into(),
@@ -322,9 +355,11 @@ fn homes(value: &mut Word) -> bool {
     found
 }
 
-struct Parser<'a> {
+struct Parser<'a, 'b> {
     tokens: Tokens,
     at: usize,
+    /// Where the tokens after these come from. None when these are all.
+    lines: Option<(&'a mut Lexer<'b>, &'a mut Place)>,
     aliases: &'a Aliases,
     /// Aliases already replaced in the command being read: `alias ls='ls -l'` ends.
     expanded: Vec<String>,
@@ -338,14 +373,15 @@ const CLOSING: [&str; 8] = ["then", "elif", "else", "fi", "do", "done", "esac", 
 /// Commands whose arguments are assignments, which are not split.
 const DECLARING: [&str; 5] = ["local", "declare", "typeset", "readonly", "export"];
 
-impl Parser<'_> {
+impl Parser<'_, '_> {
     fn peek(&self) -> &Token {
         &self.tokens[self.at].0
     }
 
+    /// Past a line's end only `skip_newlines` goes.
     fn next(&mut self) -> Token {
         let token = self.peek().clone();
-        if token != Token::End {
+        if !matches!(token, Token::Newline | Token::End | Token::Wrong(_)) {
             self.at += 1;
         }
         token
@@ -370,6 +406,12 @@ impl Parser<'_> {
     fn skip_newlines(&mut self) {
         while *self.peek() == Token::Newline {
             self.at += 1;
+            if self.at == self.tokens.len()
+                && let Some((lexer, place)) = &mut self.lines
+                && let Err(error) = lexer.line(&mut self.tokens, place)
+            {
+                self.tokens.push((Token::Wrong(error), self.text.len()));
+            }
         }
     }
 
@@ -383,32 +425,35 @@ impl Parser<'_> {
     /// Commands up to something that closes them, or the end.
     fn list(&mut self) -> Result<List, Error> {
         let mut items = Vec::new();
-        loop {
+        self.skip_newlines();
+        while self.item(&mut items)? {
             self.skip_newlines();
-            match self.peek() {
-                Token::End | Token::Operator(")" | ";;" | ";&" | ";;&") => break,
-                Token::Word(word) if word.plain().is_some_and(|word| CLOSING.contains(&word)) => break,
-                _ => {}
-            }
-            let start = self.tokens[self.at].1;
-            let line = self.line(start);
-            let first = self.pipeline()?;
-            let mut rest = Vec::new();
-            loop {
-                let and = if self.eat("&&") { true } else if self.eat("||") { false } else { break };
-                self.skip_newlines();
-                rest.push((and, self.pipeline()?));
-            }
-            let end = self.tokens[self.at].1.max(start).min(self.text.len());
-            let source = self.text[start.min(end)..end].iter().collect::<String>().trim().to_string();
-            let background = self.eat("&");
-            let more = background || self.eat(";") || *self.peek() == Token::Newline;
-            items.push(Item { first, rest, background, ends_line: *self.peek() == Token::Newline, line, source });
-            if !more {
-                break;
-            }
         }
         Ok(List(items))
+    }
+
+    /// The next one, if there is one. Whether more may follow it.
+    fn item(&mut self, items: &mut Vec<Item>) -> Result<bool, Error> {
+        match self.peek() {
+            Token::End | Token::Operator(")" | ";;" | ";&" | ";;&") => return Ok(false),
+            Token::Word(word) if word.plain().is_some_and(|word| CLOSING.contains(&word)) => return Ok(false),
+            _ => {}
+        }
+        let start = self.tokens[self.at].1;
+        let line = self.line(start);
+        let first = self.pipeline()?;
+        let mut rest = Vec::new();
+        loop {
+            let and = if self.eat("&&") { true } else if self.eat("||") { false } else { break };
+            self.skip_newlines();
+            rest.push((and, self.pipeline()?));
+        }
+        let end = self.tokens[self.at].1.max(start).min(self.text.len());
+        let source = self.text[start.min(end)..end].iter().collect::<String>().trim().to_string();
+        let background = self.eat("&");
+        let more = background || self.eat(";") || *self.peek() == Token::Newline;
+        items.push(Item { first, rest, background, ends_line: *self.peek() == Token::Newline, line, source });
+        Ok(more)
     }
 
     /// A list that must not be empty.
@@ -536,7 +581,7 @@ impl Parser<'_> {
                 self.eat(";");
                 return Ok(Body::Count { start, test, step, body: self.for_body()? });
             }
-            Token::End => return Err(Error::Incomplete),
+            end @ (Token::End | Token::Wrong(_)) => return Err(unexpected(&end)),
             _ => return Err(Error::Syntax("for needs a name".into())),
         };
         self.skip_newlines();

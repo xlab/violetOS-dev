@@ -124,10 +124,10 @@ fn converse(shell: &mut Shell) -> i32 {
         }
         let _ = print(&format!("\x1b]133;C;cmdline_url={}\x07", percent(&text)));
         let job = Job::new();
-        let io = streams(shell, Input::Tty(tty.clone()), &job);
+        let mut io = streams(shell, Input::Tty(tty.clone()), &job);
         tty.begin(&job);
         set_zone(shell);
-        shell.run_lines(&list, &io);
+        shell.run_lines(&list, &mut io);
         tty.end();
         let edge = if tty.at_line_start() { "" } else { "\n" };
         if print(&format!("{edge}\x1b]133;D;{}\x07", shell.status)).is_err() {

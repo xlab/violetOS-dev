@@ -9,7 +9,7 @@ use crate::parse::escape::quote;
 use crate::glob::{self, characters};
 use crate::history::History;
 use crate::job::Job;
-use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Next, Pipeline, Redirect, Simple, Target, Value, Word, parse};
+use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Next, Pipeline, Redirect, Script, Simple, Target, Value, Word};
 use crate::streams::{End, Input, Output, Streams, descriptor, pipe};
 use crate::tty::Tty;
 use std::collections::BTreeMap;
@@ -305,26 +305,32 @@ impl Shell {
         self.finish(io)
     }
 
-    /// Runs a script's text as part of this shell.
+    /// Runs a script's text as part of this shell, each line before the next one is read.
     pub fn include(&mut self, text: &str, io: &Streams) -> i32 {
-        let line = self.line;
-        self.status = match parse(text, &self.aliases) {
-            Ok(list) if list.0.is_empty() || self.options.noexec => 0,
-            Ok(list) => self.run_lines(&list, io),
-            Err(error) => {
-                self.complain(io, &describe(&error));
-                2
+        let (line, mut io) = (self.line, io.clone());
+        let text: Vec<char> = text.chars().collect();
+        let mut script = Script::new(&text);
+        let mut status = 0;
+        while self.leave.is_none() && !io.job.is_cancelled() {
+            match script.next(&self.aliases) {
+                Ok(None) => break,
+                Ok(_) if self.options.noexec => {}
+                Ok(Some(list)) => status = self.run_lines(&list, &mut io),
+                Err(error) => {
+                    self.complain(&io, &describe(&error));
+                    status = 2;
+                    break;
+                }
             }
-        };
-        self.line = line;
+        }
+        (self.line, self.status) = (line, io.job.cancelled_status().unwrap_or(status));
         self.status
     }
 
     /// An error in a word or a sum ends its line; the next one runs.
-    pub fn run_lines(&mut self, list: &List, io: &Streams) -> i32 {
-        let mut io = io.clone();
+    pub fn run_lines(&mut self, list: &List, io: &mut Streams) -> i32 {
         for line in list.0.split_inclusive(|item| item.ends_line) {
-            self.run(line, &mut io);
+            self.run(line, io);
             if self.leave == Some(Leave::Line) {
                 self.leave = None;
             }
@@ -1010,6 +1016,36 @@ mod tests {
             ("printf '#!/usr/bin/env cat\\ntext\\n' > c; ./c", 0, "#!/usr/bin/env cat\ntext\n"),
             ("printf '\\0\\1' > z; ./z 2> /dev/null", 126, ""),
         ]);
+    }
+
+    /// What is after a line is not looked at before it has run.
+    #[test]
+    fn scripts_line_by_line() {
+        check("lines", &[
+            ("echo a; echo b\necho c; fi\necho d", 2, "a\nb\nunexpected fi\n"),
+            ("echo a\nselect x in y; do z; done\necho b", 2, "a\nselect is not supported\n"),
+            ("echo a\necho 'b", 2, "a\nthe line is not complete\n"),
+            ("if true; then\n  echo a; exit 3\nfi\n)) 'x `${", 3, "a\n"),
+            ("alias hi='echo hello'\nhi you; alias hi='echo again'; hi you\nhi; f() { echo f; }\nf; unalias hi\nhi", 127, "hello you\nhello you\nagain\nf\nhi: not found\n"),
+            ("alias two='echo 1\necho 2'; echo 0\ntwo; echo 3\necho 4", 0, "0\n1\n2\n3\n4\n"),
+            ("eval 'echo a\nfi\necho b'; echo $?; false; eval ''; echo $?; false; eval '# nothing'; echo $?; false; eval 'echo $?\n\n'", 0, "a\n2\n0\n0\n1\nunexpected fi\n"),
+            ("printf 'echo a\\nreturn 4\\n)))' > s; . ./s; echo $?; printf 'x=1\\n)))\\nx=2' > s; . ./s; echo $? $x; sh s; echo $?", 0, "a\n4\n2 1\n2\nunexpected )\nunexpected )\n"),
+            ("for i in 1 2 3; do eval 'echo $i\n[ $i = 2 ] && break\ncontinue\n)))'; echo no; done", 0, "1\n2\n"),
+            ("exec 3> f\necho a >&3\ntrap 'echo end' EXIT\ncat f - <<X |\n$(echo b)\nX\n\nsed s/^/-/ &&\n  # no more\necho and; echo $LINENO\necho $LINENO; ((", 2, "-a\n-b\nand\n10\nend\nthe line is not complete\n"),
+            ("set -n\necho a\nfi", 2, "unexpected fi\n"),
+        ]);
+    }
+
+    /// Every line is read once, however many there are and whatever is around them.
+    #[test]
+    fn long_scripts() {
+        let mut shell = shell(&folder("long"));
+        let lines = "x=$((x + 1)); [ $x ]\n".repeat(20000);
+        let started = std::time::Instant::now();
+        for text in [format!("x=0\n{lines}echo $x\nfi"), format!("x=0; {{\n{lines}}}\necho $x\nfi")] {
+            assert_eq!(run_in(&mut shell, &text), (2, "20000\n".into(), "unexpected fi\n".into()));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[test]

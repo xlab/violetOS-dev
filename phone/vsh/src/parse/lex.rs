@@ -18,13 +18,15 @@ pub enum Token {
     Redirect(u8, Target),
     Newline,
     End,
+    /// Here the text stops making sense.
+    Wrong(Error),
 }
 
 /// With where it starts in the text.
 pub type Tokens = Vec<(Token, usize)>;
 
 pub struct Lexer<'a> {
-    text: &'a [char],
+    pub text: &'a [char],
     at: usize,
     /// Here-documents whose text begins after the next newline: (token, end mark, quoted, strip tabs)
     documents: Vec<(usize, String, bool, bool)>,
@@ -38,6 +40,21 @@ enum Open {
     Pattern,
     /// Of `case`: the commands after them.
     Arm,
+}
+
+/// Where the lines so far have come to.
+pub struct Place {
+    open: Vec<Open>,
+    /// Whether a command may begin here, so that `[[` and `case` are more than words.
+    command: bool,
+    /// The `)` of a `$(`, or the end of the text.
+    end: Option<char>,
+}
+
+impl Place {
+    pub fn start(end: Option<char>) -> Place {
+        Place { open: Vec::new(), command: true, end }
+    }
 }
 
 const OPERATORS: [&str; 11] = [";;&", ";;", ";&", "&&", "||", "|&", ";", "&", "|", "(", ")"];
@@ -93,27 +110,33 @@ impl<'a> Lexer<'a> {
         self.tokens_to(None)
     }
 
-    /// `end`: the `)` of a `$(`.
     fn tokens_to(&mut self, end: Option<char>) -> Result<Tokens, Error> {
-        let mut tokens: Tokens = Vec::new();
-        let mut open = Vec::new();
-        // Whether a command may begin here, so that `[[` and `case` are more than words.
-        let mut command = true;
+        let (mut tokens, mut place) = (Tokens::new(), Place::start(end));
+        while !matches!(tokens.last(), Some((Token::End, _))) {
+            self.line(&mut tokens, &mut place)?;
+        }
+        Ok(tokens)
+    }
+
+    /// Adds the tokens of a line, or of more when quotes or a here-document go on after it. The last is Newline or End.
+    pub fn line(&mut self, tokens: &mut Tokens, place: &mut Place) -> Result<(), Error> {
+        let Place { open, command, end } = place;
         loop {
             self.skip_blanks();
             let start = self.at;
             let next = self.peek(0);
-            if (next == end && open.is_empty()) || next.is_none() {
+            if (next == *end && open.is_empty()) || next.is_none() {
                 break;
             }
             let in_pattern = open.last() == Some(&Open::Pattern);
             if self.eat("\n") {
-                self.fill_documents(&mut tokens)?;
+                self.fill_documents(tokens)?;
                 tokens.push((Token::Newline, start));
-                command = true;
+                *command = true;
+                return Ok(());
             } else if self.starts("((") && let Some(text) = self.sum()? {
                 tokens.push((Token::Sum(text), start));
-            } else if let Some(redirect) = self.redirect(&tokens)? {
+            } else if let Some(redirect) = self.redirect(tokens)? {
                 tokens.extend(redirect.into_iter().map(|token| (token, start)));
             } else if let Some(operator) = OPERATORS.into_iter().find(|operator| self.eat(operator)) {
                 match (operator, open.last_mut()) {
@@ -124,35 +147,35 @@ impl<'a> Lexer<'a> {
                     _ => {}
                 }
                 tokens.push((Token::Operator(operator), start));
-                command = true;
-            } else if command && !in_pattern && self.starts("[[") && self.peek(2).is_none_or(char::is_whitespace) {
+                *command = true;
+            } else if *command && !in_pattern && self.starts("[[") && self.peek(2).is_none_or(char::is_whitespace) {
                 self.at += 2;
                 let condition = self.either()?;
                 if !self.mark("]]") {
                     return Err(self.unexpected_in_condition());
                 }
                 tokens.push((Token::Condition(condition), start));
-                command = false;
+                *command = false;
             } else {
                 let word = self.word(ends_word)?;
                 let plain = word.plain().unwrap_or_default();
                 match plain {
-                    "case" if command && !in_pattern => open.push(Open::Pattern),
-                    "esac" if in_pattern || (command && open.last() == Some(&Open::Arm)) => drop(open.pop()),
+                    "case" if *command && !in_pattern => open.push(Open::Pattern),
+                    "esac" if in_pattern || (*command && open.last() == Some(&Open::Arm)) => drop(open.pop()),
                     _ if plain.strip_prefix('{').and_then(|name| name.strip_suffix('}')).is_some_and(is_name) && (self.starts("<") || self.starts(">")) => {
                         return unsupported(&format!("a descriptor in {plain}"));
                     }
                     _ => {}
                 }
-                command = (command && BEFORE_COMMANDS.contains(&plain)) || plain == "{";
+                *command = (*command && BEFORE_COMMANDS.contains(&plain)) || plain == "{";
                 tokens.push((self.array(word)?, start));
             }
         }
-        if !self.documents.is_empty() || self.peek(0) != end {
+        if !self.documents.is_empty() || self.peek(0) != *end {
             return Err(Error::Incomplete);
         }
         tokens.push((Token::End, self.at));
-        Ok(tokens)
+        Ok(())
     }
 
     /// `NAME=` before a `(` begins an array; another word there has no meaning.
