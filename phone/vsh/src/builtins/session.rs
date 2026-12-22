@@ -7,15 +7,16 @@ use crate::bytes::{self, decode, encode, from_os};
 use crate::phone;
 use crate::pane::ending;
 use crate::parse::escape::in_quotes;
-use crate::job::{Job, Process, known};
-use crate::program;
-use crate::shell::{Leave, Shell, why};
+use crate::job::{Job, Process, cancelled, known};
+use crate::signals;
+use crate::shell::{Background, Leave, Shell, why};
 use crate::standalone::{Request, Source};
 use crate::streams::Input;
 use crate::tty::RESET_MODES;
 use crate::shell::variables::Variable;
 use std::ffi::CString;
 use std::io::{self, Write};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const BUILTINS: &[Builtin] = &[
@@ -47,9 +48,15 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "hostname", usage: "[-s]", run: hostname },
     Builtin { name: "uptime", usage: "[-p]", run: uptime },
     Builtin { name: "id", usage: "[-u | -g]", run: id },
-    Builtin { name: "jobs", usage: "[-p] [%JOB]..  commands started with &; $! is the last", run: jobs },
-    Builtin { name: "wait", usage: "[%JOB | PID]..  until they end", run: wait },
-    Builtin { name: "kill", usage: "[-SIGNAL | -s SIGNAL] PID | %JOB ..  0: this script and its jobs", run: kill },
+    Builtin { name: "jobs", usage: "[-p] [-r | -s] [%JOB]..  commands started with &; $! is the last", run: jobs },
+    Builtin { name: "wait", usage: "[-n] [-p NAME] [%JOB | PID]..  until they end; -n: until one does", run: wait },
+    Builtin { name: "disown", usage: "[-h] [-a | -r | %JOB | PID]..  jobs that do not end with the pane", run: disown },
+    Builtin { name: "kill", usage: "[-SIGNAL | -s SIGNAL] PID | %JOB ..  0: this script and its jobs; -l: the signals", run: kill },
+    Builtin { name: "times", usage: " what the shell and its programs took of the processor", run: times },
+    Builtin { name: "ulimit", usage: "[-HS] [-a | -LETTER] [LIMIT]  the phone has no limits to set", run: ulimit },
+    Builtin { name: "bind", usage: " accepted, and does nothing", run: |_| Ok(0) },
+    Builtin { name: "complete", usage: " likewise", run: |_| Ok(0) },
+    Builtin { name: "compopt", usage: " likewise", run: |_| Ok(0) },
     Builtin { name: "break", usage: "[N]", run: |call| leave(call, Leave::Break) },
     Builtin { name: "continue", usage: "[N]", run: |call| leave(call, Leave::Continue) },
     Builtin { name: "exit", usage: "[STATUS]", run: exit },
@@ -359,6 +366,7 @@ fn source(call: &mut Call) -> io::Result<i32> {
     call.shell.sources.push(file.clone());
     let status = call.shell.include(&text, call.io);
     call.shell.sources.pop();
+    call.shell.run_return_trap(status, call.io);
     if let Some(before) = before {
         call.shell.arguments = before;
     }
@@ -390,8 +398,11 @@ fn sleep(call: &mut Call) -> io::Result<i32> {
     let time = time.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()).ok_or_else(|| unknown("needs a number of seconds"))?;
     // Nobody misses it when the shell ends before it, if nothing comes after it.
     let _free = call.shell.is_last().then(|| call.io.job.busy(-1));
-    pause(call, time)?;
-    Ok(0)
+    match pause(call, time) {
+        // The trap was not to wait for it, but the program would not have failed: `while sleep 10` goes on. After ^C it does not.
+        Err(_) if call.io.job.check().is_ok() && !call.io.job.has(libc::SIGINT) => Ok(0),
+        result => result.map(|()| 0),
+    }
 }
 
 fn date(call: &mut Call) -> io::Result<i32> {
@@ -488,17 +499,57 @@ fn id(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
+/// The job that `%N`, `%%`, `%-`, `%TEXT`, `%?TEXT` or a number like that of `$!` means, of these, the newest first.
+fn named(jobs: Vec<Background>, name: &str) -> io::Result<Background> {
+    let no_such = || io::Error::other("no such job");
+    let Some(text) = name.strip_prefix('%') else {
+        let number: i32 = name.parse().map_err(|_| no_such())?;
+        // What the program of one is may take a while to know.
+        let found = jobs.iter().find(|job| job.job.number == number).or_else(|| jobs.iter().find(|job| job.process() == number));
+        return found.cloned().ok_or_else(no_such);
+    };
+    // Once it is said that a job has ended its number may be another one's too.
+    let (told, jobs): (Vec<_>, Vec<_>) = jobs.into_iter().filter(|job| !job.fate().disowned).partition(|job| job.fate().told);
+    let mut jobs = jobs.into_iter();
+    let found = match text.parse::<usize>() {
+        Ok(number) => jobs.chain(told).find(|job| job.number == number),
+        _ if matches!(text, "" | "%" | "+") => jobs.next(),
+        _ if text == "-" => jobs.nth(1),
+        _ => {
+            let fits = |job: &Background| text.strip_prefix('?').map_or(job.source.starts_with(text), |part| job.source.contains(part));
+            let mut fitting = jobs.filter(|job| fits(job));
+            let found = fitting.next();
+            if fitting.next().is_some() {
+                return Err(io::Error::other("more than one job is called that"));
+            }
+            found
+        }
+    };
+    found.ok_or_else(no_such)
+}
+
 fn jobs(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("pl", "")?;
-    for background in call.shell.jobs() {
-        if !options.rest.is_empty() && !options.rest.iter().any(|name| background.is(name)) {
+    let options = call.options("plrsn", "")?;
+    let mut shown = Vec::new();
+    for name in &options.rest {
+        match named(call.shell.jobs(), name) {
+            Ok(job) => shown.push(job),
+            Err(error) => call.complain(&format!("{name}: {error}")),
+        }
+    }
+    if options.rest.is_empty() {
+        shown.extend(call.shell.jobs().into_iter().rev().filter(|job| !job.fate().disowned && !job.fate().told));
+    }
+    for background in shown {
+        let status = background.ended();
+        // Nothing here is ever stopped. One that ended is shown once, by the shell itself: `$(jobs | wc -l)` waits for one to go.
+        if options.has('s') || (status.is_some() && (options.has('r') || (call.shell.is_subshell() && options.rest.is_empty()))) {
             continue;
         }
-        let status = background.ended();
+        // The pane says it before the next line too.
+        background.fate().told |= status.is_some() && !call.shell.is_subshell() && !call.shell.interactive;
         if options.has('p') {
-            if status.is_none() {
-                writeln!(call.out, "{}", background.process())?;
-            }
+            writeln!(call.out, "{}", background.process())?;
             continue;
         }
         let pids: Vec<String> = background.job.pids().iter().map(i32::to_string).collect();
@@ -508,52 +559,110 @@ fn jobs(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
-/// What each name stands for ends with; without a name all have to end, which is 0.
+/// What each name stands for ends with; without a name all have to end, which is 0. `-n`: only the next of them.
 fn wait(call: &mut Call) -> io::Result<i32> {
-    if call.args.is_empty() {
-        while call.shell.own_jobs().iter().any(|background| background.ended().is_none()) {
-            pause(call, Duration::from_millis(20))?;
-        }
-        return Ok(0);
+    let options = call.options("fn", "p")?;
+    let all = options.rest.is_empty();
+    let mut jobs: Vec<Option<Background>> = Vec::new();
+    if all {
+        jobs.extend(call.shell.own_jobs().into_iter().rev().filter(|job| !job.fate().disowned).map(Some));
     }
-    let mut last = 0;
-    for name in call.args {
-        let Some(background) = call.shell.own_jobs().into_iter().find(|background| background.is(name)) else {
+    for name in &options.rest {
+        let job = named(call.shell.own_jobs(), name).ok();
+        if job.is_none() {
             call.complain(&format!("{name} is no job of this shell"));
-            last = 127;
-            continue;
-        };
-        last = loop {
-            if let Some(status) = background.ended() {
-                break status;
-            }
-            pause(call, Duration::from_millis(20))?;
-        };
+        }
+        jobs.push(job);
     }
-    Ok(last)
+    let mut last = None;
+    if options.has('n') {
+        jobs.retain(|job| job.as_ref().is_some_and(|job| !job.fate().told));
+        if !jobs.is_empty() {
+            last = Some(until(call, || jobs.iter().flatten().find(|job| job.ended().is_some()).cloned())?);
+        }
+    } else {
+        for job in jobs {
+            if let Some(job) = &job {
+                until(call, || job.ended())?;
+                job.fate().told = true;
+            }
+            last = job;
+        }
+    }
+    if let Some(job) = &last {
+        job.fate().told = true;
+    }
+    if let Some(name) = options.value('p') {
+        call.shell.unset(name, None).map_err(|what| usage(&what))?;
+        if let Some(job) = last.as_ref().filter(|_| !all || options.has('n')) {
+            call.shell.assign(name, None, job.process().to_string()).map_err(|what| usage(&what))?;
+        }
+    }
+    Ok(if all && !options.has('n') { 0 } else { last.and_then(|job| job.ended()).unwrap_or(127) })
 }
 
-const SIGNALS: [(&str, i32); 16] = [
+/// Waits for what a job does, or a signal.
+fn until<T>(call: &Call, done: impl Fn() -> Option<T>) -> io::Result<T> {
+    call.shell.tty.wait(|| call.io.job.is_cancelled() || done().is_some());
+    done().filter(|_| !call.io.job.is_cancelled()).ok_or_else(cancelled)
+}
+
+fn disown(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("ahr", "")?;
+    let mut jobs = Vec::new();
+    if options.has('a') || options.has('r') {
+        jobs.extend(call.shell.jobs().into_iter().filter(|job| options.has('a') || job.ended().is_none()));
+    } else {
+        let last = ["%%".to_string()];
+        for name in if options.rest.is_empty() { &last } else { options.rest.as_slice() } {
+            match named(call.shell.jobs(), name) {
+                Ok(job) => jobs.push(job),
+                Err(error) => call.complain(&format!("{name}: {error}")),
+            }
+        }
+    }
+    for job in jobs {
+        let mut fate = job.fate();
+        (fate.stays, fate.disowned) = (true, fate.disowned || !options.has('h'));
+    }
+    Ok(0)
+}
+
+const SIGNALS: [(&str, i32); 29] = [
     ("HUP", libc::SIGHUP),
     ("INT", libc::SIGINT),
     ("QUIT", libc::SIGQUIT),
+    ("ILL", libc::SIGILL),
+    ("TRAP", libc::SIGTRAP),
     ("ABRT", libc::SIGABRT),
-    ("SEGV", libc::SIGSEGV),
-    ("PIPE", libc::SIGPIPE),
-    ("CONT", libc::SIGCONT),
-    ("STOP", libc::SIGSTOP),
-    ("TSTP", libc::SIGTSTP),
-    ("WINCH", libc::SIGWINCH),
+    ("BUS", libc::SIGBUS),
+    ("FPE", libc::SIGFPE),
     ("KILL", libc::SIGKILL),
     ("USR1", libc::SIGUSR1),
+    ("SEGV", libc::SIGSEGV),
     ("USR2", libc::SIGUSR2),
+    ("PIPE", libc::SIGPIPE),
     ("ALRM", libc::SIGALRM),
     ("TERM", libc::SIGTERM),
     ("CHLD", libc::SIGCHLD),
+    ("CONT", libc::SIGCONT),
+    ("STOP", libc::SIGSTOP),
+    ("TSTP", libc::SIGTSTP),
+    ("TTIN", libc::SIGTTIN),
+    ("TTOU", libc::SIGTTOU),
+    ("URG", libc::SIGURG),
+    ("XCPU", libc::SIGXCPU),
+    ("XFSZ", libc::SIGXFSZ),
+    ("VTALRM", libc::SIGVTALRM),
+    ("PROF", libc::SIGPROF),
+    ("WINCH", libc::SIGWINCH),
+    ("IO", libc::SIGIO),
+    ("SYS", libc::SIGSYS),
 ];
 
-/// "TERM", "term" or "15"
+/// "TERM", "term", "SIGTERM" or "15"
 pub fn signal_number(name: &str) -> Option<i32> {
+    let name = name.strip_prefix("SIG").or(name.strip_prefix("sig")).unwrap_or(name);
     let known = SIGNALS.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, number)| *number);
     known.or_else(|| name.parse().ok().filter(|number| (0..=64).contains(number)))
 }
@@ -562,17 +671,43 @@ pub fn signal_name(number: i32) -> String {
     SIGNALS.iter().find(|(_, known)| *known == number).map_or_else(|| number.to_string(), |(name, _)| name.to_string())
 }
 
+/// `kill -l`: all, or the name for a number, also of a status, and the number for a name.
+fn show_signals(call: &mut Call, asked: &[String]) -> io::Result<i32> {
+    if asked.is_empty() {
+        let mut all = SIGNALS;
+        all.sort_by_key(|(_, number)| *number);
+        for row in all.chunks(5) {
+            writeln!(call.out, "{}", row.iter().map(|(name, number)| format!("{number:>2}) SIG{name:<8}")).collect::<String>().trim_end())?;
+        }
+    }
+    for name in asked {
+        match (name.parse::<i32>(), signal_number(name)) {
+            (Ok(0), _) => writeln!(call.out, "EXIT")?,
+            (Ok(number), _) => match SIGNALS.iter().find(|(_, known)| *known == number || known + 128 == number) {
+                Some((name, _)) => writeln!(call.out, "{name}")?,
+                None => call.complain(&format!("no signal {name}")),
+            },
+            (_, Some(number)) => writeln!(call.out, "{number}")?,
+            _ => call.complain(&format!("no signal {name}")),
+        }
+    }
+    Ok(0)
+}
+
 fn kill(call: &mut Call) -> io::Result<i32> {
     let (mut signal, mut targets) = (libc::SIGTERM, call.args);
     if let [flag, rest @ ..] = targets
         && let Some(mut name) = flag.strip_prefix('-').filter(|name| *name != "-")
     {
         targets = rest;
+        if matches!(name, "l" | "L") {
+            return show_signals(call, targets);
+        }
         if matches!(name, "s" | "n") {
             let (next, rest) = rest.split_first().ok_or_else(|| usage(&format!("{flag} needs a signal")))?;
             (name, targets) = (next, rest);
         }
-        signal = signal_number(name.strip_prefix("SIG").or(name.strip_prefix("sig")).unwrap_or(name)).ok_or_else(|| usage(&format!("no signal {name}")))?;
+        signal = signal_number(name).ok_or_else(|| usage(&format!("no signal {name}")))?;
     }
     if targets.first().is_some_and(|target| target == "--") {
         targets = &targets[1..];
@@ -588,30 +723,40 @@ fn kill(call: &mut Call) -> io::Result<i32> {
 }
 
 fn send(call: &Call, target: &str, signal: i32) -> io::Result<()> {
-    // The phone has no process groups. 0, and a script's number after a `-`, mean the script with its background jobs.
+    // The phone may have no process groups. 0, and a script's number after a `-`, mean the script with its background jobs.
     let name = target.strip_prefix('-').unwrap_or(target);
     let group = name != target || target == "0";
-    if let Some(found) = call.shell.jobs().into_iter().find(|job| job.is(name) && job.ended().is_none()) {
-        return stop(call, &found.job, signal);
-    }
-    if name.starts_with('%') {
-        return Err(io::Error::other("no such job"));
+    match named(call.shell.jobs(), name) {
+        Ok(job) if job.ended().is_none() => return stop(call, &job.job, signal),
+        _ if name.starts_with('%') => return Err(io::Error::other("no such job")),
+        _ => {}
     }
     let number = name.parse().map_err(|_| io::Error::other("is not a PID"))?;
     let number = if number == 0 { call.shell.process() } else { number };
     let this_process = number == std::process::id() as i32;
     let process = known(number);
+    let all = call.shell.background.lock().unwrap().clone();
     if group && matches!(process, Some(Process::Job(..))) {
-        let jobs = call.shell.background.lock().unwrap().clone();
-        for job in jobs.iter().filter(|job| job.processes.contains(&number) && job.ended().is_none()) {
-            let _ = stop(call, &job.job, signal);
+        let jobs = || all.iter().filter(|job| job.processes.contains(&number) && job.ended().is_none()).map(|job| &job.job);
+        // This reaches what the programs have started too, and this process.
+        if this_process && signals::send(if target == "0" { 0 } else { -number }, signal).is_ok() {
+            jobs().for_each(|job| job.hear_all(signal, signals::heard()));
+            call.shell.tty.wake();
+            return Ok(());
+        }
+        for job in jobs() {
+            let _ = stop(call, job, signal);
         }
     }
     match process {
         Some(Process::Job(job, tty)) if !this_process || signal != libc::SIGKILL => {
-            program::signal(&job, &tty, signal);
-            // For what its programs have started in turn.
-            if group && this_process { system(0, signal) } else { Ok(()) }
+            if group { job.signal(signal) } else { signals::tell(&job, &tty, signal) }
+            tty.wake();
+            Ok(())
+        }
+        Some(Process::Pane(tty)) if call.io.job.takes(signal) => {
+            tty.signal(signal);
+            Ok(())
         }
         // It takes no notice of these, as bash does not when somebody types into it.
         Some(Process::Pane(_)) if matches!(signal, 0 | libc::SIGINT | libc::SIGQUIT | libc::SIGTERM | libc::SIGCHLD) => Ok(()),
@@ -619,23 +764,60 @@ fn send(call: &Call, target: &str, signal: i32) -> io::Result<()> {
             tty.close();
             Ok(())
         }
-        _ => system(if group { -number } else { number }, signal),
+        // `$BASHPID` is only known here.
+        _ => match call.io.job.root().find(number).or_else(|| all.iter().find_map(|job| job.job.find(number))) {
+            Some(job) => {
+                signals::tell(&job, &call.shell.tty, signal);
+                Ok(())
+            }
+            None => signals::kill(if group { -number } else { number }, signal),
+        },
     }
 }
 
 /// A job that is a program may do something else than end, but not for KILL.
-fn stop(call: &Call, job: &Job, signal: i32) -> io::Result<()> {
+fn stop(call: &Call, job: &Arc<Job>, signal: i32) -> io::Result<()> {
     match job.program() {
-        Some(pid) if signal != libc::SIGKILL => system(pid, signal),
+        Some(pid) if signal != libc::SIGKILL => job.end_program(pid, signal),
         _ => {
-            program::signal(job, &call.shell.tty, signal);
+            signals::tell(job, &call.shell.tty, signal);
             Ok(())
         }
     }
 }
 
-fn system(pid: i32, signal: i32) -> io::Result<()> {
-    if unsafe { libc::kill(pid, signal) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+/// First the shell, then its programs: as the user, and in the system.
+fn times(call: &mut Call) -> io::Result<i32> {
+    for who in [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN] {
+        let mut used: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(who, &mut used) };
+        let text = |time: libc::timeval| format!("{}m{}.{:03}s", time.tv_sec / 60, time.tv_sec % 60, time.tv_usec / 1000);
+        writeln!(call.out, "{} {}", text(used.ru_utime), text(used.ru_stime))?;
+    }
+    Ok(0)
+}
+
+const LIMITS: [(char, &str); 9] = [
+    ('c', "core file size"),
+    ('d', "data seg size"),
+    ('f', "file size"),
+    ('l', "max locked memory"),
+    ('n', "open files"),
+    ('s', "stack size"),
+    ('t', "cpu time"),
+    ('u', "max user processes"),
+    ('v', "virtual memory"),
+];
+
+fn ulimit(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("HSacdflnstuvmx", "")?;
+    for (letter, name) in LIMITS.iter().filter(|_| options.has('a')) {
+        writeln!(call.out, "{name:<20} (-{letter}) unlimited")?;
+    }
+    if options.rest.is_empty() && !options.has('a') {
+        writeln!(call.out, "unlimited")?;
+    }
+    Ok(0)
 }
 
 /// `break` and `continue`

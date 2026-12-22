@@ -4,6 +4,7 @@
 use crate::bytes::{decode, from_os, to_os};
 use crate::job::Job;
 use crate::shell::{Shell, stands_in, why};
+use crate::signals;
 use crate::standalone::Request;
 use crate::streams::{Input, Output, Streams, arrives, pipe};
 use crate::tty::Tty;
@@ -11,9 +12,9 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, Weak};
@@ -125,12 +126,7 @@ impl Shell {
     }
 
     fn start(&self, name: &str, path: &Path, arguments: &[String], console: bool, io: &Streams) -> std::io::Result<i32> {
-        let mut command = Command::new(path);
-        command.args(arguments.iter().map(|word| to_os(word))).env_clear();
-        command.envs(self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (to_os(name), to_os(&variable.value))));
-        let (cols, rows) = self.tty.size();
-        command.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string());
-
+        let mut command = self.command_of(path, arguments);
         let mut typing = None;
         match &io.input {
             Input::Empty => command.stdin(Stdio::null()),
@@ -175,6 +171,7 @@ impl Shell {
 
         let status = child.wait();
         io.job.remove(pid);
+        signals::after(status.as_ref().ok().and_then(ExitStatus::signal), &io.job);
         if let Some(typing) = typing {
             typing.stop();
         }
@@ -193,6 +190,37 @@ impl Shell {
             io.job.resume();
         }
         Ok(code)
+    }
+}
+
+impl Shell {
+    fn command_of(&self, path: &Path, arguments: &[String]) -> Command {
+        let mut command = Command::new(path);
+        command.args(arguments.iter().map(|word| to_os(word))).env_clear();
+        command.envs(self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (to_os(name), to_os(&variable.value))));
+        let (cols, rows) = self.tty.size();
+        command.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string());
+        command
+    }
+
+    /// `exec`: puts a program in the place of this process, so that signals and whoever waits for it find that. Only
+    /// comes back when it cannot be done, as in a pane, where the process is not of this shell alone.
+    pub fn become_program(&self, words: &[String], io: &Streams) {
+        let is_needed = || self.background.lock().unwrap().iter().any(|background| background.job.is_busy());
+        if !signals::is_on() || !self.is_the_process() || !self.files.is_empty() || io.job.root().is_busy() || is_needed() {
+            return;
+        }
+        let (Ok(Found::Program(path, before)), Input::File(input), Output::File(out), Output::File(err)) = (self.find(&words[0]), &io.input, &io.out, &io.err) else {
+            return;
+        };
+        let copies = (input.try_clone(), out.try_clone(), err.try_clone());
+        if let (Ok(input), Ok(out), Ok(err)) = copies
+            && std::env::set_current_dir(&self.cwd).is_ok()
+        {
+            let mut command = self.command_of(&path, &[&before[..], &words[1..]].concat());
+            let _ = command.stdin(input).stdout(out).stderr(err).exec();
+            let _ = std::env::set_current_dir("/");
+        }
     }
 }
 
@@ -393,10 +421,4 @@ impl StdinPipe {
 
 fn set_nonblocking(file: &File) {
     unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
-}
-
-/// Signals every process of a job that is not in front, and wakes its built-ins.
-pub fn signal(job: &Job, tty: &Tty, signal: i32) {
-    job.signal(signal);
-    tty.wake();
 }

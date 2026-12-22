@@ -9,8 +9,9 @@ use crate::bytes::{decode, encode, from_os, to_os};
 use crate::parse::escape::quote;
 use crate::glob::{self, characters};
 use crate::history::History;
-use crate::job::{Job, Process, Trapped, know, new_number};
+use crate::job::{Job, Trapped, new_number};
 use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Script, Simple, TOO_DEEP, Target, Value, Word, parse_begun};
+use crate::signals;
 use crate::stack;
 use crate::standalone::Request;
 use crate::streams::{End, Input, Output, Streams, descriptor, pipe, read_line};
@@ -20,7 +21,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::Instant;
 use variables::{Elements, Key, SPACES, Variable};
@@ -71,7 +72,20 @@ pub struct Background {
     pub processes: Vec<i32>,
     pub source: String,
     pub job: Arc<Job>,
-    status: Arc<Mutex<Option<i32>>>,
+    fate: Arc<Mutex<Fate>>,
+}
+
+/// What has become of a job.
+#[derive(Clone, Copy, Default)]
+pub struct Fate {
+    /// What it ended with. None while it runs.
+    pub ended: Option<i32>,
+    /// `wait` or `jobs` has said so.
+    pub told: bool,
+    /// By `disown`: it does not end with the pane.
+    pub stays: bool,
+    /// Also by `disown`: only `wait` knows it, by its number.
+    pub disowned: bool,
 }
 
 impl Background {
@@ -80,16 +94,13 @@ impl Background {
         self.job.program().unwrap_or(self.job.number)
     }
 
-    pub fn is(&self, name: &str) -> bool {
-        match name.strip_prefix('%') {
-            Some(number) => number.parse() == Ok(self.number),
-            None => name.parse().is_ok_and(|number: i32| number == self.job.number || number == self.process()),
-        }
+    pub fn fate(&self) -> MutexGuard<'_, Fate> {
+        self.fate.lock().unwrap()
     }
 
     /// What it ended with. None while it runs.
     pub fn ended(&self) -> Option<i32> {
-        *self.status.lock().unwrap()
+        self.fate().ended
     }
 }
 
@@ -110,8 +121,10 @@ pub struct Options {
     pub noexec: bool,
     /// `-a`: every variable that is set is for programs too.
     pub allexport: bool,
-    /// `-E`: `trap ... ERR` is for functions too.
+    /// `-E`: `trap ... ERR` is for functions and subshells too.
     pub errtrace: bool,
+    /// `-T`: and so are `trap ... RETURN` and `DEBUG`.
+    pub functrace: bool,
     /// `-C`: `>` leaves a file that is there alone.
     pub noclobber: bool,
     /// A pattern that matches nothing is no word.
@@ -136,9 +149,10 @@ impl Options {
             'n' => self.noexec = on,
             'a' => self.allexport = on,
             'E' => self.errtrace = on,
+            'T' => self.functrace = on,
             'C' => self.noclobber = on,
             // How it is here anyway, or about what a phone does not have.
-            'b' | 'h' | 'm' | 'p' | 'v' | 'B' | 'H' | 'P' | 'T' => {}
+            'b' | 'h' | 'm' | 'p' | 'v' | 'B' | 'H' | 'P' => {}
             _ => return Err(format!("no option -{letter}")),
         }
         Ok(())
@@ -158,8 +172,9 @@ impl Options {
             "noexec" => 'n',
             "allexport" => 'a',
             "errtrace" => 'E',
+            "functrace" => 'T',
             "noclobber" => 'C',
-            "braceexpand" | "emacs" | "functrace" | "hashall" | "histexpand" | "history" | "interactive-comments" | "monitor" | "notify" | "physical"
+            "braceexpand" | "emacs" | "hashall" | "histexpand" | "history" | "interactive-comments" | "monitor" | "notify" | "physical"
             | "posix" | "verbose" | "vi" => 'h',
             _ => return Err(format!("no option {name}")),
         };
@@ -183,6 +198,7 @@ impl Options {
             "noexec" => self.noexec,
             "allexport" => self.allexport,
             "errtrace" => self.errtrace,
+            "functrace" => self.functrace,
             "noclobber" => self.noclobber,
             "braceexpand" | "hashall" | "interactive-comments" => true,
             _ => false,
@@ -204,7 +220,7 @@ impl Options {
     /// `$-`
     pub fn letters(&self, interactive: bool) -> String {
         let all = [('a', self.allexport), ('e', self.errexit), ('f', self.noglob), ('h', true), ('i', interactive), ('n', self.noexec)];
-        let more = [('u', self.nounset), ('x', self.xtrace), ('B', true), ('C', self.noclobber), ('E', self.errtrace)];
+        let more = [('u', self.nounset), ('x', self.xtrace), ('B', true), ('C', self.noclobber), ('E', self.errtrace), ('T', self.functrace)];
         all.into_iter().chain(more).filter(|(_, on)| *on).map(|(letter, _)| letter).collect()
     }
 }
@@ -239,19 +255,19 @@ impl Call {
 }
 
 /// The commands of `trap`, and what else is done at the end. A subshell has none of its parent's, but takes no notice
-/// of the same signals.
+/// of the same signals (`Job::within`).
 #[derive(Default)]
 pub struct Traps {
     pub exit: Option<String>,
     pub error: Option<String>,
+    pub returned: Option<String>,
+    pub debug: Option<String>,
     /// By number. No commands: nothing takes any notice of the signal.
     pub signals: BTreeMap<i32, String>,
+    /// Those whose commands run now. They do not come again meanwhile: `trap 'kill 0' TERM`
+    running: Vec<i32>,
     /// Those of the shell that this one is a subshell of, as `trap -p` shows them until this one has some.
     pub outer: Vec<(String, String)>,
-    /// What the job did with signals before this shell changed that, for when this one ends.
-    before: Option<Trapped>,
-    /// `trap '' PIPE`: writing where nobody reads any more is an error, not the end.
-    pub pipe: bool,
     /// The mode of the whole process before this shell changed it, for when this one ends.
     pub umask: Option<libc::mode_t>,
 }
@@ -259,7 +275,7 @@ pub struct Traps {
 impl Clone for Traps {
     fn clone(&self) -> Traps {
         let signals = self.signals.iter().filter(|(_, commands)| commands.is_empty()).map(|(signal, _)| (*signal, String::new())).collect();
-        Traps { signals, outer: self.list(), pipe: self.pipe, ..Traps::default() }
+        Traps { signals, outer: self.list(), ..Traps::default() }
     }
 }
 
@@ -271,13 +287,24 @@ impl Traps {
         }
         let some = |name: &str, commands: &Option<String>| commands.as_ref().map(|commands| (name.to_string(), commands.clone()));
         let signals = self.signals.iter().map(|(signal, commands)| (format!("SIG{}", builtins::signal_name(*signal)), commands.clone()));
-        some("EXIT", &self.exit).into_iter().chain(signals).chain(some("ERR", &self.error)).collect()
+        some("EXIT", &self.exit).into_iter().chain(signals).chain(some("DEBUG", &self.debug)).chain(some("ERR", &self.error)).chain(some("RETURN", &self.returned)).collect()
+    }
+
+    /// Those that a function or a subshell begins with, which these are without a `set -E` or `-T`.
+    fn inherited(&self, options: &Options) -> Traps {
+        let (error, both) = (self.error.clone().filter(|_| options.errtrace), |commands: &Option<String>| commands.clone().filter(|_| options.functrace));
+        Traps { error, returned: both(&self.returned), debug: both(&self.debug), ..Traps::default() }
+    }
+
+    /// Whether they need the shell after its last command.
+    fn need_the_shell(&self) -> bool {
+        self.exit.is_some() || self.error.is_some() || self.returned.is_some() || self.signals.values().any(|commands| !commands.is_empty())
     }
 
     fn trapped(&self) -> Trapped {
         let mut trapped = Trapped::default();
         for (signal, commands) in &self.signals {
-            Trapped::add(if commands.is_empty() { &mut trapped.ignored } else { &mut trapped.handled }, *signal);
+            Trapped::add(if commands.is_empty() || self.running.contains(signal) { &mut trapped.ignored } else { &mut trapped.handled }, *signal);
         }
         trapped
     }
@@ -326,7 +353,7 @@ pub struct Shell {
     /// When `$SECONDS` was 0.
     pub started: Instant,
     /// What `<(...)` wrote for the commands that run now.
-    files: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
     family: Family,
     /// `$$` last, before it `$PPID`: a script has a number of its own (job.rs).
     pub processes: Vec<i32>,
@@ -407,15 +434,20 @@ impl Shell {
 
     /// Runs a script in this fresh shell. `kill` takes it for a process.
     pub fn run_apart(mut self, request: Request, io: &Streams) -> i32 {
-        let mut io = Streams { job: io.job.within(false), ..io.clone() };
-        io.job.trap(self.traps.trapped());
+        let mut io = Streams { job: io.job.within(new_number()), ..io.clone() };
         let _known = io.job.known(&self.tty);
         self.processes.push(io.job.number);
         request.run(&mut self, &mut io)
     }
 
     pub fn subshell(&self) -> Shell {
-        Shell { place: self.place_of_a_subshell(), ..self.clone() }
+        let Traps { error, returned, debug, .. } = self.traps.inherited(&self.options);
+        Shell { place: self.place_of_a_subshell(), traps: Traps { error, returned, debug, ..self.traps.clone() }, ..self.clone() }
+    }
+
+    /// The streams for this subshell, with a job of its own in that of the shell it comes from.
+    pub fn inside(&self, io: Streams) -> Streams {
+        Streams { job: io.job.within(self.own_number()), ..io }
     }
 
     /// A subshell for another thread.
@@ -425,12 +457,12 @@ impl Shell {
 
     /// A subshell for a part of a command.
     pub fn aside(&self) -> Shell {
-        Shell { place: Place::Aside, ..self.clone() }
+        Shell { place: Place::Aside, ..self.subshell() }
     }
 
     /// Whether a background job has nothing to do any more after the command that runs now.
     pub fn is_last(&self) -> bool {
-        self.place == Place::Last && self.traps.exit.is_none() && self.traps.error.is_none() && self.files.is_empty()
+        self.place == Place::Last && !self.traps.need_the_shell() && self.files.is_empty()
     }
 
     fn place_of_a_subshell(&self) -> Place {
@@ -485,18 +517,18 @@ impl Shell {
         self.trapped.unwrap_or(self.status)
     }
 
-    /// Runs the commands of a trap, after which `$?` is what it was.
-    fn run_trap(&mut self, commands: &str, status: i32, io: &mut Streams) {
-        let before = self.trapped.replace(status);
+    /// Runs the commands of a trap, after which `$?` is what it was, and `exit` or `return` goes on.
+    pub fn run_trap(&mut self, commands: &str, status: i32, io: &mut Streams) {
+        let (before, leave, statuses) = (self.trapped.replace(status), self.leave.take(), self.statuses.clone());
         self.status = status;
         self.before(true, |shell| shell.include(commands, io));
-        (self.trapped, self.status) = (before, status);
+        (self.trapped, self.status, self.statuses) = (before, status, statuses);
+        self.leave = self.leave.or(leave);
     }
 
     /// The traps for signals have changed.
-    pub fn changed_traps(&mut self, io: &Streams) {
-        self.traps.before.get_or_insert(io.job.trapped());
-        io.job.trap(self.traps.trapped());
+    pub fn changed_traps(&self, job: &Job) {
+        job.trap(self.traps.trapped());
     }
 
     /// Whether the process that this is belongs to this shell alone.
@@ -504,23 +536,31 @@ impl Shell {
         self.processes.len() == 1 && !self.is_subshell()
     }
 
-    /// Whether a signal ended the job. One that there is a trap for ends only the command that ran then: here its
-    /// commands run, and what follows goes on.
+    /// Whether a signal ends the shell. The commands for those that there is a trap for run here, and what follows goes on.
     fn is_ended(&mut self, io: &mut Streams) -> bool {
-        let Some(signal) = io.job.signalled() else { return false };
-        let Some(commands) = self.traps.signals.get(&signal).filter(|commands| !commands.is_empty()).cloned() else { return true };
-        // Not again while they run: `trap 'kill 0' TERM`
-        let mut trapped = self.traps.trapped();
-        Trapped::add(&mut trapped.ignored, signal);
-        io.job.trap(trapped);
-        io.job.go_on(signal);
-        self.run_trap(&commands, self.status, io);
-        io.job.trap(self.traps.trapped());
+        signals::settle();
+        while io.job.is_cancelled() {
+            if io.job.ended_by().is_some() {
+                return true;
+            }
+            let leave = self.leave;
+            for signal in io.job.take_trapped() {
+                if self.leave != leave {
+                    break;
+                }
+                let commands = self.traps.signals.get(&signal).cloned().unwrap_or_default();
+                self.traps.running.push(signal);
+                self.changed_traps(&io.job);
+                self.run_trap(&commands, self.status, io);
+                self.traps.running.retain(|running| *running != signal);
+                self.changed_traps(&io.job);
+            }
+        }
         false
     }
 
     /// Whether nothing that follows runs.
-    fn stops(&mut self, io: &mut Streams) -> bool {
+    pub fn stops(&mut self, io: &mut Streams) -> bool {
         self.is_ended(io) || self.leave.is_some()
     }
 
@@ -562,28 +602,31 @@ impl Shell {
                 }
             }
         }
-        (self.line, self.status) = (line, io.job.cancelled_status().unwrap_or(status));
+        (self.line, self.status) = (line, io.job.ended_status().unwrap_or(status));
         self.status
     }
 
     /// Runs the commands that the input holds, each line as soon as it is whole: what follows is for whoever reads next,
     /// and that may be one of the commands.
     pub fn run_input(&mut self, io: &mut Streams) -> i32 {
-        let (mut text, mut line, mut next) = (String::new(), 1, 1);
+        let (mut read, mut text, mut line, mut next) = (Vec::new(), String::new(), 1, 1);
         // Else a long function would be parsed again for each of its lines.
         let mut missing = Missing::Anything;
         while !self.stops(io) {
-            let read = match read_line(&io.input, &io.job) {
-                Ok(read) => read,
+            match read_line(&io.input, &io.job, &mut read) {
+                Ok(()) => {}
+                // A trap runs, and the rest of the line is still to come.
+                Err(_) if io.job.is_cancelled() => continue,
                 Err(error) => {
                     self.complain(io, &why(&error));
-                    return 1;
+                    self.status = 1;
+                    break;
                 }
-            };
+            }
             if read.is_empty() && text.is_empty() {
                 break;
             }
-            let read = decode(&read);
+            let read = decode(&std::mem::take(&mut read));
             let may_be_complete = read.is_empty() || text.ends_with("\\\n") || missing.is_in(read.trim_end_matches('\n'));
             text += &read;
             next += 1;
@@ -623,29 +666,33 @@ impl Shell {
         self.status
     }
 
-    /// The shell ends: `trap '...' EXIT` runs, and may say what the status is.
+    /// The shell ends: `trap '...' EXIT` runs, and may say what the status is. Before that those for signals that came
+    /// while its last command ran.
     pub fn finish(&mut self, io: &Streams) -> i32 {
-        let mut status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { self.status };
-        self.status = status;
-        // Not after `kill -9 $$`, but when the pane closed.
-        let killed = io.job.cancelled_status() == Some(128 + libc::SIGKILL) && !io.job.root().is_cancelled();
-        if let Some(commands) = self.traps.exit.take().filter(|_| !killed) {
-            // Also after ^C, which would end what it runs.
-            let job = io.job.within(true);
-            // For `trap 'kill 0' EXIT`
-            let _known = (!self.is_subshell()).then(|| know(self.process(), Process::Job(job.clone(), self.tty.clone())));
-            job.trap(self.traps.trapped());
-            self.run_trap(&commands, status, &mut Streams { job: job.clone(), ..io.clone() });
-            status = job.cancelled_status().unwrap_or(status);
-        }
-        if let Some(trapped) = self.traps.before.take() {
-            io.job.trap(trapped);
-        }
+        self.is_ended(&mut io.clone());
+        self.run_exit_trap(io);
+        self.status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { io.job.ended_status().unwrap_or(self.status) };
         if let Some(mode) = self.traps.umask.take() {
             unsafe { libc::umask(mode) };
         }
-        self.status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { status };
+        io.job.leave();
         self.status
+    }
+
+    fn run_exit_trap(&mut self, io: &Streams) {
+        let Some(commands) = self.traps.exit.take() else { return };
+        // Not after `kill -9 $$`, but when the pane closed.
+        if io.job.has(libc::SIGKILL) && !io.job.root().has(libc::SIGKILL) {
+            return;
+        }
+        let status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { io.job.ended_status().unwrap_or(self.status) };
+        // What ended the shell would end what this runs too.
+        let ended = io.job.begin_again();
+        self.run_trap(&commands, status, &mut io.clone());
+        if !matches!(self.leave, Some(Leave::Exit(_))) {
+            self.leave = Some(Leave::Exit(io.job.ended_status().unwrap_or(status)));
+        }
+        io.job.end_again(ended);
     }
 
     /// `&mut`: `exec > file` changes where the commands after it write.
@@ -660,7 +707,7 @@ impl Shell {
             let more = i + 1 < items.len();
             self.status = if item.background { self.start_background(item, io) } else { self.before(more, |shell| shell.chain(item, io)) };
         }
-        self.status = io.job.cancelled_status().unwrap_or(self.status);
+        self.status = io.job.ended_status().unwrap_or(self.status);
         self.status
     }
 
@@ -701,6 +748,13 @@ impl Shell {
         }
     }
 
+    /// Nor does it become one soon: a `$(...)` runs first, and that may take any time.
+    pub fn substitutes(&self, io: &Streams) {
+        if self.place != Place::Aside {
+            io.job.substitutes();
+        }
+    }
+
     fn too_deep(&mut self, io: &Streams) -> i32 {
         let what = self.fatal(TOO_DEEP.into());
         self.complain(io, &what);
@@ -708,17 +762,17 @@ impl Shell {
         1
     }
 
-    /// The jobs that `%N` and `jobs` mean: those of this shell come first, then those of the ones it is a subshell of.
+    /// The jobs that `%N` and `jobs` mean, the newest first: those of this shell, then those of the ones it is a subshell of.
     pub fn jobs(&self) -> Vec<Background> {
         let all = self.background.lock().unwrap();
-        let mut known: Vec<_> = all.iter().filter_map(|job| Some((self.family.distance(&job.owner)?, job.clone()))).collect();
+        let mut known: Vec<_> = all.iter().rev().filter_map(|job| Some((self.family.distance(&job.owner)?, job.clone()))).collect();
         known.sort_by_key(|(distance, _)| *distance);
         known.into_iter().map(|(_, job)| job).collect()
     }
 
     /// The jobs that `wait` waits for: a subshell has none of its parent's, and may be one of them itself.
     pub fn own_jobs(&self) -> Vec<Background> {
-        self.jobs().into_iter().chain(self.last_job.clone()).filter(|job| self.family.distance(&job.owner) == Some(0)).collect()
+        self.last_job.clone().into_iter().chain(self.jobs()).filter(|job| self.family.distance(&job.owner) == Some(0)).collect()
     }
 
     /// Its own jobs that ended, each only once.
@@ -730,17 +784,23 @@ impl Shell {
         if self.depth == DEEPEST {
             return self.too_deep(io);
         }
-        let job = Job::new();
+        let fate = Arc::new(Mutex::new(Fate::default()));
+        let number = self.jobs().iter().filter(|job| !job.fate().told).map(|job| job.number).max().unwrap_or(0) + 1;
+        let (mut shell, mut item_) = (Shell { place: Place::Last, ..self.apart() }, Item { background: false, ..item.clone() });
+        if let (Pipeline { negate: false, timed: false, stages }, []) = (&mut item_.first, item_.rest.as_slice())
+            && let [one] = stages.as_mut_slice()
+        {
+            *one = alone(one).unwrap_or(one.clone());
+        }
+        let job = Job::numbered(shell.own_number());
         job.trap(Trapped { handled: 0, ..self.traps.trapped() });
-        let status = Arc::new(Mutex::new(None));
-        let number = self.jobs().iter().map(|job| job.number).max().unwrap_or(0) + 1;
-        let (mut shell, item_) = (Shell { place: Place::Last, ..self.apart() }, Item { background: false, ..item.clone() });
         let mut streams = Streams { input: Input::Empty, job: job.clone(), ..io.clone() };
-        let done = status.clone();
+        let done = fate.clone();
         let (known, busy) = (job.known(&self.tty), job.busy(1));
         let started = stack::spawn(move || {
             shell.run(&[item_], &mut streams);
-            *done.lock().unwrap() = Some(shell.finish(&streams));
+            let status = shell.finish(&streams);
+            done.lock().unwrap().ended = Some(status);
             streams.job.is_program(None);
             drop((known, busy));
             shell.tty.wake();
@@ -749,7 +809,7 @@ impl Shell {
             self.complain(io, "no room for another job");
             return 1;
         }
-        let background = Background { number, owner: Arc::downgrade(self.family.0.last().unwrap()), processes: self.processes.clone(), source: item.source.clone(), job, status };
+        let background = Background { number, owner: Arc::downgrade(self.family.0.last().unwrap()), processes: self.processes.clone(), source: item.source.clone(), job, fate };
         self.last_job = Some(background.clone());
         let mut jobs = self.background.lock().unwrap();
         // Nobody can ask any more for one that ended when its shell has.
@@ -776,10 +836,11 @@ impl Shell {
         }
         // What failed inside these was looked at there already.
         let looked_at = |body: &Body| !matches!(body, Body::Simple(_) | Body::Subshell(_) | Body::Condition(_) | Body::Sum(_));
-        if status == 0 || self.guarded || self.leave.is_some() || io.job.is_cancelled() || matches!(pipeline.stages.as_slice(), [one] if looked_at(&one.body)) {
+        let is_ending = io.job.ended_by().is_some() || io.job.has_cut_off(status);
+        if status == 0 || self.guarded || self.leave.is_some() || is_ending || matches!(pipeline.stages.as_slice(), [one] if looked_at(&one.body)) {
             return status;
         }
-        if let Some(commands) = self.traps.error.clone().filter(|_| self.calls.is_empty() || self.options.errtrace) {
+        if let Some(commands) = self.traps.error.clone() {
             self.guard(true, |shell| shell.run_trap(&commands, status, io));
         }
         if self.options.errexit && self.leave.is_none() {
@@ -794,10 +855,15 @@ impl Shell {
             return self.too_deep(io);
         }
         self.is_more_than_a_program(io);
+        // The stages have none of their own.
+        for stage in if self.options.functrace { &[] } else { stages } {
+            self.run_debug_trap(stage, io);
+        }
         let io = self.last_streams(io);
         let (last, others) = stages.split_last().unwrap();
-        let run = |mut shell: Shell, stage: &Command, mut streams: Streams| {
-            shell.status = shell.command(stage, &mut streams);
+        let run = |mut shell: Shell, stage: &Command, streams: Streams| {
+            let mut streams = shell.inside(streams);
+            shell.status = shell.command(alone(stage).as_ref().unwrap_or(stage), &mut streams);
             shell.finish(&streams)
         };
         let statuses = thread::scope(|scope| {
@@ -836,6 +902,7 @@ impl Shell {
         if !stack::has_room() {
             return self.too_deep(io);
         }
+        self.run_debug_trap(command, io);
         let files = self.files.len();
         let result = match &command.body {
             Body::Simple(simple) => self.simple(simple, &command.redirects, io),
@@ -872,7 +939,8 @@ impl Shell {
             Body::Simple(_) => unreachable!(),
             Body::Group(list) => self.run(&list.0, io),
             Body::Subshell(list) => {
-                let (mut shell, mut io) = (self.subshell(), self.last_streams(io));
+                let (mut shell, io) = (self.subshell(), self.last_streams(io));
+                let mut io = shell.inside(io);
                 shell.run(&list.0, &mut io);
                 shell.finish(&io)
             }
@@ -1029,7 +1097,7 @@ impl Shell {
             *io = streams;
         }
         let io = redirected.as_mut().map_or(io, |(streams, _)| streams);
-        let status = if self.stops(io) { io.job.cancelled_status().unwrap_or(self.status) } else { self.invoke(&words, io) };
+        let status = if self.stops(io) { io.job.ended_status().unwrap_or(self.status) } else { self.invoke(&words, io) };
         if let Some((streams, changed)) = redirected {
             outer.follow(streams, &changed);
         }
@@ -1131,13 +1199,41 @@ impl Shell {
         let arguments = std::mem::replace(&mut self.arguments, arguments);
         let (line, loops) = (self.line, std::mem::take(&mut self.loops));
         self.calls.push(Call { name: words[0].clone(), hidden: Hidden::new(), options: None });
+        let Traps { error, returned, debug, .. } = self.traps.inherited(&self.options);
+        let traps = [(&mut self.traps.error, error), (&mut self.traps.returned, returned), (&mut self.traps.debug, debug)].map(|(trap, now)| std::mem::replace(trap, now));
         let status = self.command(body, io);
+        self.status = status;
+        // Traps run where the locals still are.
+        if self.is_ended(io) && !self.is_typed_into() || matches!(self.leave, Some(Leave::Exit(_))) {
+            self.run_exit_trap(io);
+        } else {
+            self.run_return_trap(status, io);
+        }
+        // What it has set itself stays.
+        let [error, returned, debug] = traps;
+        for (trap, before) in [(&mut self.traps.error, error), (&mut self.traps.returned, returned), (&mut self.traps.debug, debug)] {
+            *trap = trap.take().or(before);
+        }
         if let Some(call) = self.calls.pop() {
             self.put_back(call.hidden);
             self.options = call.options.unwrap_or(std::mem::take(&mut self.options));
         }
         (self.arguments, self.line, self.loops) = (arguments, line, loops);
         self.returned(status)
+    }
+
+    fn run_debug_trap(&mut self, command: &Command, io: &mut Streams) {
+        if let Some(commands) = self.traps.debug.clone().filter(|_| self.trapped.is_none())
+            && matches!(command.body, Body::Simple(_) | Body::Condition(_) | Body::Sum(_))
+        {
+            self.run_trap(&commands, self.status, io);
+        }
+    }
+
+    pub fn run_return_trap(&mut self, status: i32, io: &mut Streams) {
+        if let Some(commands) = self.traps.returned.clone() {
+            self.run_trap(&commands, status, io);
+        }
     }
 
     /// After a function or a sourced file: `return` got here.
@@ -1254,7 +1350,7 @@ impl Shell {
         let file = File::create(&path).map_err(|error| format!("{}: {}", from_os(&path), why(&error)))?;
         self.files.push(path.clone());
         let mut shell = self.aside();
-        let mut streams = Streams { out: Output::File(Arc::new(file)), ..io.clone() };
+        let mut streams = shell.inside(Streams { out: Output::File(Arc::new(file)), ..io.clone() });
         shell.run(&list.0, &mut streams);
         shell.finish(&streams);
         Ok(from_os(path))
@@ -1280,14 +1376,23 @@ impl Shell {
         }
         let (reader, writer) = pipe().map_err(|error| why(&error))?;
         let (mut shell, list) = (Shell { place: Place::Aside, ..self.apart() }, list.clone());
-        let mut streams = Streams { out: Output::File(Arc::new(writer)), ..io.clone() };
+        let mut streams = shell.inside(Streams { out: Output::File(Arc::new(writer)), ..io.clone() });
+        let busy = io.job.busy(1);
         let run = move || {
+            let _busy = busy;
             shell.run(&list.0, &mut streams);
             shell.finish(&streams);
         };
         stack::spawn(run).map_err(|error| why(&error))?;
         Ok(reader)
     }
+}
+
+/// `( ... )` for a shell that runs nothing else, which is that subshell itself then: `$!` is its `$BASHPID`, and what
+/// signals that finds its traps.
+fn alone(command: &Command) -> Option<Command> {
+    let Body::Subshell(list) = &command.body else { return None };
+    Some(Command { body: Body::Group(list.clone()), redirects: command.redirects.clone() })
 }
 
 /// The command that a program's path stands for: `/usr/bin/env` is `env`. The phone keeps no such files.
@@ -1467,6 +1572,7 @@ mod tests {
             ("{ seq 100000; echo in $? >&2; } | true; { sleep 0.1; /bin/echo a; echo in >&2; } | true; echo out", 0, "out\nin 141\nin\n"),
             ("{ trap '' PIPE; while echo a; do :; done; (echo a); echo in $? >&2; } | true; echo out", 0, "out\necho: Broken pipe\necho: Broken pipe\nin 1\n"),
             ("{ sh -c 'while true; do echo a; done'; echo in $? >&2; } | true", 0, "in 141\n"),
+            ("{ trap 'echo pipe >&2; exit 5' PIPE; while true; do echo a; done; } | true; echo ${PIPESTATUS[0]}", 0, "5\necho: Broken pipe\npipe\n"),
         ]);
     }
 
@@ -1598,15 +1704,35 @@ mod tests {
             ("sh -c 'trap \"echo term; exit\" term; (exit 3); kill $$; echo no'; echo $?; sh -c 'trap \"exit 5\" SIGHUP 10; trap \"echo end\" exit; kill -10 $$'", 5, "term\n0\nend\n"),
             ("sh -c 'trap \"\" TERM INT; kill $$; (kill $$; kill -INT $$; echo in); echo on; trap - TERM; kill $$; echo no'", 143, "in\non\n"),
             ("sh -c 'n=0; trap \"n=\\$((n + 1))\" USR1; while [ $n -lt 3 ]; do kill -USR1 $$; done; echo $n; trap \"break\" USR1; for i in 1 2; do kill -USR1 $$; echo no; done; echo out'", 0, "3\nout\n"),
-            ("sh -c 'trap \"echo a; kill 0; echo b\" TERM; { sleep 0.05; kill $$; } & sleep 60; echo $?'", 0, "a\nb\n143\n"),
+            ("sh -c 'trap \"echo a; kill 0; echo b\" TERM; { sleep 0.05; kill $$; } & sleep 60; echo $?'", 0, "a\nb\n0\n"),
             ("sh -c 'trap \"echo cleaned; exit\" TERM; while :; do sleep 60; done' & sleep 0.1; kill $!; wait $!; echo $?", 0, "cleaned\n143\n"),
             ("sh -c 'trap \"echo end\" EXIT; trap \"echo x\" INT; (trap \"echo y\" QUIT; trap); echo $(trap -p EXIT 2); trap -p TERM'", 0,
                 "trap -- 'echo y' SIGQUIT\ntrap -- 'echo end' EXIT trap -- 'echo x' SIGINT\nend\n"),
-            ("sh -c 'trap \"echo end\" EXIT; exec true'; sh -c 'trap \"echo end\" EXIT; exec nosuch'; echo $?; trap x NOSUCH 99", 1, "end\n127\nnosuch: not found\ntrap: no signal NOSUCH\n"),
+            ("sh -c 'trap \"echo end\" EXIT; exec true'; sh -c 'trap \"echo end\" EXIT; exec nosuch'; echo $?; sh -c 'trap \"echo end\" NOSUCH 99 ILL EXIT; echo $?'", 0,
+                "end\n127\n1\nend\nnosuch: not found\ntrap: no signal NOSUCH\ntrap: no signal 99\n"),
+            // Each shell has its own traps, and none is lost.
+            ("sh -c 'trap \"echo outer; exit 4\" TERM; (trap \"echo inner; exit 3\" TERM; kill 0; echo no); echo no'; echo $?", 0, "inner\nouter\n4\n"),
+            ("sh -c 'trap \"echo a\" USR1; trap \"echo b\" USR2; { kill -USR1 $$; kill -USR2 $$; } & wait; wait; echo c' | sort", 0, "a\nb\nc\n"),
+            // What has done its work, or may do it, is not cut off.
+            ("sh -c 'trap \"echo t\" USR1; if kill -USR1 $$; then echo on; fi; kill -USR1 $$'; echo $?", 0, "t\non\nt\n0\n"),
+            ("sh -c 'trap \"echo t\" USR1; set -e; (sleep 0.1; kill -USR1 $$) & sleep 60; echo on'", 0, "t\non\n"),
+            ("sh -c 'trap \"stop=1\" USR1; (sleep 0.1; kill -USR1 $$) & while [ -z \"$stop\" ]; do x=$(sleep 0.2; echo item); done; echo $x'", 0, "item\n"),
+            ("sh -c 'trap \"echo t\" USR1; (sleep 0.1; kill -USR1 $$) & read x < <(sleep 0.2; echo in); echo $? $x'", 0, "t\n0 in\n"),
             ("trap 'exit' EXIT; false", 1, ""),
         ]);
         check("exit", &[("trap 'false; exit' EXIT; (exit 3)", 3, "")]);
         check("exit", &[("trap 'true; f() { return; }; f; echo $?' EXIT; exit 4", 4, "0\n")]);
+    }
+
+    #[test]
+    fn traps_of_functions() {
+        check("functions", &[
+            ("(f() { local a=1; trap 'echo \"[$a] $1\"' EXIT; exit 3; }; f x); echo $?", 0, "[1] x\n3\n"),
+            ("(f() { local a=1; trap 'echo \"[$a]\"; exit 4' TERM; kill $BASHPID; }; f); echo $?", 0, "[1]\n4\n"),
+            ("f() { trap 'echo cleanup; return 9' RETURN; echo work; return 3; }; f; echo $?; g() { echo g; }; g; trap 'echo c' RETURN; . /dev/null; trap - RETURN", 0, "work\ncleanup\n9\ng\nc\n"),
+            ("trap 'echo d; false' DEBUG; echo a | cat; f() { :; echo in; }; f; trap - DEBUG", 0, "d\nd\na\nd\nin\nd\n"),
+            ("(set -ET; trap 'echo err' ERR; trap 'echo ret' RETURN; f() { false; :; }; f; x=$(false; :); echo \"$x\"; (false; :))", 0, "err\nret\nerr\nerr\n"),
+        ]);
     }
 
     #[test]
@@ -1684,7 +1810,12 @@ mod tests {
         check("background", &[
             ("sleep 60 & /bin/sleep 60 & jobs | cut -d ' ' -f 1-4", 0, "[1] running  sleep\n[2] running  /bin/sleep\n"),
             ("kill %1 $!; wait %1 %2; echo $?; wait; echo $?; kill %1", 1, "143\n0\nkill: %1: no such job\n"),
-            ("(exit 3) & wait %3; echo $?", 0, "3\n"),
+            ("(exit 3) & wait %1; echo $?; sleep 60 & sleep 60 & kill %-; wait %1; echo $?; kill %sleep; wait %%; echo $?; kill %no", 1, "3\n143\n143\nkill: %no: no such job\n"),
+            // Whoever counts them waits for one to go.
+            ("true & sleep 0.1; echo $(jobs) .; jobs; jobs", 0, ".\n[1] done  true  \n"),
+            ("for i in 1 2 3 4; do while (($(jobs -rp | wc -l) >= 2)); do wait -n; done; sleep 0.05 & done; (($(jobs -r | wc -l) <= 2)) && echo pool; jobs -s; wait", 0, "pool\n"),
+            ("(sleep 0.2; exit 3) & a=$!; (exit 4) & wait -n; echo $?; wait -n -p who; echo $? $((who == a)); wait -n; echo $?", 0, "4\n3 1\n127\n"),
+            ("sleep 60 & p=$!; disown; jobs; disown; echo $?; kill $p; wait $p; echo $?", 0, "1\n143\ndisown: %%: no such job\n"),
         ]);
     }
 
@@ -1696,6 +1827,8 @@ mod tests {
             ("(/bin/echo in; sleep 60; echo no) & p=$!; sleep 0.2; kill -0 $p; echo $?; kill $p; wait $p; echo $?; kill $p 2> /dev/null; echo $?", 0, "in\n0\n143\n1\n"),
             ("f() { while true; do /bin/sleep 0.01; done; }; f & kill -9 $!; wait; f | cat & kill $!; wait $!; echo $?", 0, "143\n"),
             ("/bin/sh -c 'trap \"exit 5\" HUP; echo on; while :; do sleep 0.01; done' & sleep 0.3; kill -HUP $!; wait $!; echo $?", 0, "on\n5\n"),
+            ("(echo $BASHPID; trap 'echo bye; exit 3' TERM; sleep 60) > f & sleep 0.1; [ $(head -n 1 f) = $! ] && kill $!; wait $!; echo $?; tail -n 1 f; (kill $BASHPID; echo no); echo $?", 0, "3\nbye\n143\n"),
+            ("s=$SECONDS; { x=$(sleep 60); echo no; } & kill $!; wait $!; echo $? $((SECONDS - s < 2))", 0, "143 1\n"),
             ("cd / && env X=1 /bin/sleep 60 & [ $! -lt 100000000 ] && /bin/kill $!; wait $!; echo $?; cd; /bin/sleep 60 & kill -9 $!; wait $!; echo $?", 0, "143\n137\n"),
         ]);
     }
@@ -1728,7 +1861,7 @@ mod tests {
         check("own", &[
             ("( sleep 0.1 & wait; echo in ) & wait; echo out", 0, "in\nout\n"),
             ("f() { sleep 0.1 & wait; echo in; }; f & wait $!; (sleep 60 &); wait; echo out", 0, "in\nout\n"),
-            ("sleep 60 & sh -c 'sleep 0.1 & wait; echo built'; echo $(jobs | tail -n 1 | cut -d ' ' -f 1-5); kill $!", 0, "built\n[3] running sleep 60\n"),
+            ("sleep 60 & sh -c 'sleep 0.1 & wait; echo built'; echo $(jobs | tail -n 1 | cut -d ' ' -f 1-5); kill $!", 0, "built\n[1] running sleep 60\n"),
             ("(exit 3) & p=$!; (wait $p 2> /dev/null; echo $?); wait $p; echo $?", 0, "127\n3\n"),
         ]);
     }

@@ -7,7 +7,7 @@ use crate::bytes::{self, decode, encode, from_os};
 use crate::parse::escape::{in_quotes, quote};
 use crate::program::{NOT_FOUND, NOT_RUNNABLE};
 use crate::shell::{Leave, Shell, stands_in};
-use crate::standalone::{self, How};
+use crate::signals::{self, How};
 use crate::streams::{End, Input, Reader, arrives};
 use crate::shell::sum;
 use crate::shell::variables::{SPACES, Variable};
@@ -29,7 +29,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "command", usage: "[-v|-V] NAME..  not a function; -v tells what it is", run: command },
     Builtin { name: "builtin", usage: "NAME..  the command in the shell", run: builtin },
     Builtin { name: "type", usage: "[-a] [-t|-p|-P] NAME..  what a name is", run: kind },
-    Builtin { name: "trap", usage: "[-p] COMMANDS EXIT|ERR|SIGNAL..  when the shell ends, a command fails or a signal comes", run: trap },
+    Builtin { name: "trap", usage: "[-p] COMMANDS EXIT|ERR|RETURN|DEBUG|SIGNAL..  when the shell ends, a command fails, a function returns, before each command, or for a signal", run: trap },
     Builtin { name: "hash", usage: "[-r] [NAME]..  whether there is such a command", run: hash },
     Builtin { name: "compgen", usage: "[-abckv] [-A KIND] [-W WORDS] [START]  names there are", run: compgen },
     Builtin { name: "getopts", usage: "LETTERS NAME [ARGUMENT]..", run: getopts },
@@ -368,10 +368,19 @@ fn exec(call: &mut Call) -> io::Result<i32> {
     if call.args.is_empty() {
         return Ok(0);
     }
+    // The program takes the shell's place, so nothing is left of its traps.
+    let traps = call.shell.traps.clone();
+    let traps = std::mem::replace(&mut call.shell.traps, traps);
+    call.shell.changed_traps(&call.io.job);
+    if super::find(stands_in(&call.args[0])).is_none() {
+        call.shell.become_program(call.args, call.io);
+    }
     let status = call.shell.invoke_own(call.args, call.io);
-    if status != NOT_RUNNABLE && status != NOT_FOUND {
-        // The program has taken the shell's place.
-        call.shell.traps.exit = None;
+    if matches!(status, NOT_RUNNABLE | NOT_FOUND) {
+        call.shell.traps = traps;
+        call.shell.changed_traps(&call.io.job);
+    } else {
+        call.shell.traps.umask = traps.umask;
     }
     call.shell.leave = Some(Leave::Exit(status));
     Ok(status)
@@ -503,23 +512,23 @@ fn trap(call: &mut Call) -> io::Result<i32> {
         match name.to_ascii_uppercase().trim_start_matches("SIG") {
             "EXIT" | "0" => call.shell.traps.exit = commands.clone(),
             "ERR" => call.shell.traps.error = commands.clone(),
-            "PIPE" => call.shell.traps.pipe = commands.is_some(),
-            "DEBUG" | "RETURN" if commands.is_none() => {}
+            "RETURN" => call.shell.traps.returned = commands.clone(),
+            "DEBUG" => call.shell.traps.debug = commands.clone(),
             signal => match signal_number(signal) {
-                None => return Err(usage(&format!("no signal {name}"))),
+                None => call.complain(&format!("no signal {name}")),
                 // Nobody can take the first two, and a shell without groups of processes has no use for the others.
                 Some(libc::SIGKILL | libc::SIGSTOP | libc::SIGTSTP | libc::SIGCONT | libc::SIGCHLD | libc::SIGWINCH) => {}
                 Some(signal) => trap_signal(call.shell, signal, commands.clone()),
             },
         }
     }
-    call.shell.changed_traps(call.io);
+    call.shell.changed_traps(&call.io.job);
     Ok(0)
 }
 
 fn trap_signal(shell: &mut Shell, signal: i32, commands: Option<String>) {
     if shell.is_the_process() {
-        standalone::when(signal, commands.as_ref().map_or(How::Usual, |commands| if commands.is_empty() { How::Ignored } else { How::Told }));
+        signals::when(signal, commands.as_ref().map_or(How::Usual, |commands| if commands.is_empty() { How::Ignored } else { How::Told }));
     }
     match commands {
         Some(commands) => drop(shell.traps.signals.insert(signal, commands)),
@@ -580,7 +589,7 @@ fn compgen(call: &mut Call) -> io::Result<i32> {
 fn input(call: &Call, options: &Options) -> io::Result<Reader> {
     let Some(number) = options.value('u') else { return Ok(call.input()) };
     match call.io.get(number.parse().map_err(|_| usage(&format!("{number} is no descriptor")))?) {
-        Ok(End::Input(input)) => Ok(Reader::new(input, &call.io.job)),
+        Ok(End::Input(input)) => Ok(call.reader(input)),
         _ => Err(usage(&format!("{number} cannot be read"))),
     }
 }
@@ -600,6 +609,7 @@ fn read(call: &mut Call) -> io::Result<i32> {
         call.io.err.write(&encode(prompt), None)?;
     }
     let mut from = input(call, &options)?;
+    from.at_once = true;
     if let Some(seconds) = options.value('t') {
         let time = seconds.parse().ok().and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
         let time = time.ok_or_else(|| usage(&format!("{seconds} is not a number of seconds")))?;
@@ -616,7 +626,18 @@ fn read(call: &mut Call) -> io::Result<i32> {
     }
     let hidden = if let Input::Tty(tty) = &from.from { options.has('s').then(|| tty.clone()) } else { None };
     hidden.iter().for_each(|tty| tty.set_echo(false));
-    let result = read_line(&mut from, end, most, exact.is_some(), !options.has('r'));
+    // A trap runs meanwhile, and what follows it is still read.
+    let next = |byte: &mut [u8]| loop {
+        match from.read(byte) {
+            Err(_) if call.io.job.is_cancelled() && call.io.job.ended_by().is_none() => {
+                if call.shell.stops(call.io) {
+                    break Ok(0);
+                }
+            }
+            result => break result,
+        }
+    };
+    let result = read_line(next, end, most, exact.is_some(), !options.has('r'));
     hidden.iter().for_each(|tty| tty.set_echo(true));
     let (line, ended) = match result {
         Err(error) if error.kind() == ErrorKind::TimedOut => return Ok(LATE),
@@ -659,12 +680,12 @@ fn read(call: &mut Call) -> io::Result<i32> {
 type Line = Vec<(char, bool)>;
 
 /// The line, and whether its end was there. Byte by byte: what follows it is for whoever reads next.
-fn read_line(input: &mut Reader, end: u8, most: usize, exact: bool, escapes: bool) -> io::Result<(Line, bool)> {
+fn read_line(mut next: impl FnMut(&mut [u8]) -> io::Result<usize>, end: u8, most: usize, exact: bool, escapes: bool) -> io::Result<(Line, bool)> {
     let (mut bytes, mut kept, mut escaped, mut count, mut byte) = (Vec::new(), Vec::new(), false, 0, [0]);
     let mut ended = most == 0;
     // Bytes that the last character has yet to get.
     let mut missing = 0;
-    while !ended && input.read(&mut byte)? > 0 {
+    while !ended && next(&mut byte)? > 0 {
         if escaped {
             escaped = false;
             if byte[0] == b'\n' {

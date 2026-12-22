@@ -71,7 +71,7 @@ fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
         Some(line) => run_one(&mut shell, line),
         None => converse(&mut shell),
     };
-    for background in shell.background.lock().unwrap().iter() {
+    for background in shell.background.lock().unwrap().iter().filter(|background| !background.fate().stays) {
         background.job.signal(libc::SIGKILL);
     }
     // Wakes a job that waits for the page to draw: nothing is drawn after EXIT.
@@ -132,7 +132,7 @@ fn converse(shell: &mut Shell) -> i32 {
         }
         let _ = print(&format!("\x1b]133;C;cmdline_url={}\x07", percent(&text)));
         io.job = Job::new();
-        shell.changed_traps(&io);
+        shell.changed_traps(&io.job);
         tty.begin(&io.job);
         set_zone(shell);
         shell.run_lines(&list, &mut io);

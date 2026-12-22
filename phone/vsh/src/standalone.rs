@@ -10,14 +10,13 @@ use crate::link::Outbox;
 use crate::phone;
 use crate::shell::variables::BASH_VERSION;
 use crate::shell::{Options, Shell, why};
-use crate::streams::{Input, Output, Streams, pipe};
+use crate::signals;
+use crate::streams::{Input, Output, Streams};
 use crate::tty::Tty;
 use std::fs::File;
-use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub fn run(arguments: Vec<String>) -> i32 {
@@ -39,7 +38,9 @@ pub fn run(arguments: Vec<String>) -> i32 {
         shell.export("PWD", shell.cwd.clone());
     }
     let job = Job::new();
-    pass_signals_on(&job);
+    let ignored = signals::begin(&job, &shell.tty);
+    shell.traps.signals.extend(ignored.into_iter().map(|signal| (signal, String::new())));
+    shell.changed_traps(&job);
     // `kill $$` ends the shell now, not when the signal comes.
     let _known = know(shell.process(), Process::Job(job.clone(), shell.tty.clone()));
     let file = |fd| Arc::new(File::from(unsafe { OwnedFd::from_raw_fd(fd) }));
@@ -49,6 +50,9 @@ pub fn run(arguments: Vec<String>) -> i32 {
     drop(io);
     while !job.is_cancelled() && shell.background.lock().unwrap().iter().any(|background| background.job.is_busy()) {
         std::thread::sleep(Duration::from_millis(5));
+    }
+    if let Some(signal) = job.ended_by().filter(|signal| status == 128 + signal) {
+        signals::end_by(signal);
     }
     status
 }
@@ -157,56 +161,4 @@ impl Request {
         };
         shell.finish(io)
     }
-}
-
-/// Where a signal is written to, once this process is a shell for another one.
-static WRITER: AtomicI32 = AtomicI32::new(-1);
-
-/// Signals that end what runs here before they end the shell.
-const PASSED_ON: [i32; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
-
-/// What this process does when the signal comes. Programs it starts take no notice of those that it ignores either.
-pub enum How {
-    /// As `Job::signal` has it.
-    Told,
-    Ignored,
-    Usual,
-}
-
-pub fn when(signal: i32, how: How) {
-    extern "C" fn caught(signal: i32) {
-        unsafe { libc::write(WRITER.load(SeqCst), [signal as u8].as_ptr().cast(), 1) };
-    }
-    if WRITER.load(SeqCst) < 0 {
-        return;
-    }
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = match how {
-        How::Told => caught as extern "C" fn(i32) as usize,
-        How::Ignored => libc::SIG_IGN,
-        How::Usual if PASSED_ON.contains(&signal) => caught as extern "C" fn(i32) as usize,
-        How::Usual => libc::SIG_DFL,
-    };
-    action.sa_flags = libc::SA_RESTART;
-    unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
-}
-
-/// Whoever started this ends what it runs with it: the phone has no process
-/// groups for that. The second signal ends the shell itself, unless there is a trap for it.
-fn pass_signals_on(job: &Arc<Job>) {
-    static KEPT: OnceLock<File> = OnceLock::new();
-    let Ok((mut reader, writer)) = pipe() else { return };
-    WRITER.store(KEPT.get_or_init(|| writer).as_raw_fd(), SeqCst);
-    let job = job.clone();
-    std::thread::spawn(move || {
-        let mut signal = [0];
-        while reader.read_exact(&mut signal).is_ok() {
-            let signal = signal[0] as i32;
-            if !job.takes(signal) {
-                unsafe { libc::signal(signal, libc::SIG_DFL) };
-            }
-            job.signal(signal);
-        }
-    });
-    PASSED_ON.into_iter().for_each(|signal| when(signal, How::Told));
 }

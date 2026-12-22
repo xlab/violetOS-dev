@@ -17,6 +17,7 @@ mod parse;
 mod phone;
 mod program;
 mod shell;
+mod signals;
 mod stack;
 mod standalone;
 mod streams;

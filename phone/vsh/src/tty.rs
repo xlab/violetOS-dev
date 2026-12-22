@@ -107,6 +107,14 @@ impl Tty {
         self.changed.notify_all();
     }
 
+    /// Waits until `done` says so. Whatever may change that calls `wake`, if only after 100 ms.
+    pub fn wait(&self, done: impl Fn() -> bool) {
+        let mut state = self.lock();
+        while !done() {
+            state = self.changed.wait_timeout(state, Duration::from_millis(100)).unwrap().0;
+        }
+    }
+
     // ---------------------------------------------------------------- from the browser
 
     pub fn typed(&self, bytes: &[u8]) {

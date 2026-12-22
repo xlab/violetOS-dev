@@ -243,17 +243,19 @@ impl Shell {
 
     fn substitute(&mut self, list: &List, io: &Streams) -> Result<String, String> {
         let output = Arc::new(Mutex::new(Vec::new()));
-        let mut streams = Streams { out: Output::Text(output.clone()), ..io.clone() };
+        let streams = Streams { out: Output::Text(output.clone()), ..io.clone() };
         if let Some(file) = only_reads(list) {
             let name = self.text(file, io)?;
-            let copied = self.reads(&name, io).and_then(|from| io::copy(&mut Reader::new(from, &io.job), &mut *output.lock().unwrap()));
+            let copied = self.reads(&name, io).and_then(|from| io::copy(&mut Reader::new(from, &io.job).of_the_shell(), &mut *output.lock().unwrap()));
             self.substituted = copied.is_err() as i32;
             if let Err(error) = copied {
                 self.complain(io, &format!("{name}: {}", why(&error)));
             }
         } else {
+            self.substitutes(io);
             let mut shell = self.aside();
             shell.options.errexit &= shell.options.inherit_errexit;
+            let mut streams = shell.inside(streams);
             shell.run(&list.0, &mut streams);
             self.substituted = shell.finish(&streams);
             // What it left in the background may write more, as in `$( (sleep 1; echo late) & )`.
