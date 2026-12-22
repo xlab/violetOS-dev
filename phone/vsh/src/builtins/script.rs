@@ -24,6 +24,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "typeset", usage: "as declare", run: declare },
     Builtin { name: "readonly", usage: "[-p] NAME[=VALUE]..", run: declare },
     Builtin { name: "return", usage: "[STATUS]", run: leave_function },
+    Builtin { name: "caller", usage: "[N]  where the function was called, or the one N further out", run: caller },
     Builtin { name: "eval", usage: "TEXT..  run it", run: eval },
     Builtin { name: "exec", usage: "COMMAND..  run it, then exit; without one, redirect what follows", run: exec },
     Builtin { name: "command", usage: "[-v|-V] NAME..  not a function; -v tells what it is", run: command },
@@ -318,7 +319,7 @@ fn functions(call: &mut Call, names: Vec<&String>, only_names: bool) -> io::Resu
         match call.shell.functions.get(name) {
             Some(_) if only_names && names.is_empty() => writeln!(call.out, "declare -f {name}")?,
             Some(_) if only_names => writeln!(call.out, "{name}")?,
-            Some(function) => writeln!(call.out, "{}", function.text)?,
+            Some(defined) => writeln!(call.out, "{}", defined.function.text)?,
             None => status = 1,
         }
     }
@@ -351,12 +352,23 @@ pub fn declaration(shell: &Shell, name: &str) -> String {
 // ---------------------------------------------------------------- running
 
 fn leave_function(call: &mut Call) -> io::Result<i32> {
-    if call.shell.calls.is_empty() && call.shell.sources.is_empty() {
+    if call.shell.calls.is_empty() && !call.shell.frames.iter().any(|frame| frame.name == "source") {
         return Err(usage("is only for functions and files that source reads"));
     }
     let status = call.args.first().map_or(Ok(call.shell.status), |arg| arg.parse().map_err(|_| usage(&format!("{arg} is not a number"))))?;
     call.shell.leave = Some(Leave::Return(status & 0xff));
     Ok(status & 0xff)
+}
+
+/// The line, and with N also the function, and the file.
+fn caller(call: &mut Call) -> io::Result<i32> {
+    let mut frames = call.shell.frames.iter().rev().skip(call.args.first().map_or(Ok(0), |arg| number(arg))?);
+    match (frames.next(), frames.next()) {
+        (Some(called), Some(by)) if !call.args.is_empty() => writeln!(call.out, "{} {} {}", called.line, by.name, by.source)?,
+        _ if !call.args.is_empty() => return Ok(1),
+        (called, by) => writeln!(call.out, "{} {}", called.map_or(0, |called| called.line), by.map_or("NULL", |by| &by.source))?,
+    }
+    Ok(0)
 }
 
 fn eval(call: &mut Call) -> io::Result<i32> {

@@ -9,7 +9,7 @@ use crate::pane::ending;
 use crate::parse::escape::in_quotes;
 use crate::job::{Job, Process, known};
 use crate::program;
-use crate::shell::{Leave, Shell, why};
+use crate::shell::{Frame, Leave, Shell, why};
 use crate::standalone::{Request, Source};
 use crate::streams::Input;
 use crate::tty::RESET_MODES;
@@ -356,9 +356,9 @@ fn source(call: &mut Call) -> io::Result<i32> {
         let arguments = [&call.shell.arguments[..1], arguments].concat();
         std::mem::replace(&mut call.shell.arguments, arguments)
     });
-    call.shell.sources.push(file.clone());
+    call.shell.frames.push(Frame { name: "source".into(), source: file.as_str().into(), line: call.shell.line });
     let status = call.shell.include(&text, call.io);
-    call.shell.sources.pop();
+    call.shell.frames.pop();
     if let Some(before) = before {
         call.shell.arguments = before;
     }

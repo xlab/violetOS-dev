@@ -1,7 +1,7 @@
 //! A shell's variables, and the names that stand for something it knows itself.
 
 use crate::parse::is_name;
-use crate::shell::Shell;
+use crate::shell::{Frame, Shell};
 use crate::shell::sum;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -224,18 +224,19 @@ impl Shell {
             "BASH_VERSINFO" => return numbered(["5", "2", "0", "1", "vsh", "aarch64"].map(String::from).to_vec()),
             "@" | "*" => return numbered(self.arguments[1..].to_vec()),
             "PIPESTATUS" => return numbered(self.statuses.iter().map(i32::to_string).collect()),
-            "FUNCNAME" => return numbered(self.calls.iter().rev().map(|call| call.name.clone()).collect()),
-            "BASH_SOURCE" => return self.source().and_then(|name| numbered(vec![name.into()])),
+            "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO" => {
+                let tell = |frame: &Frame| match name {
+                    "FUNCNAME" => frame.name.clone(),
+                    "BASH_SOURCE" => frame.source.to_string(),
+                    _ => frame.line.to_string(),
+                };
+                let is_there = if name == "FUNCNAME" { !self.calls.is_empty() } else { !self.frames.is_empty() };
+                return is_there.then(|| numbered(self.frames.iter().rev().map(tell).collect())).flatten();
+            }
             _ => {}
         }
         let variable = self.variables.get(name)?;
         variable.array.clone().or_else(|| numbered(vec![variable.value.clone()]))
-    }
-
-    /// The file that is being read; none for commands that were given as text.
-    fn source(&self) -> Option<&str> {
-        let script = || Some(self.arguments[0].as_str()).filter(|name| !matches!(name.rsplit('/').next(), Some("vsh" | "sh" | "bash")));
-        self.sources.last().map(String::as_str).or_else(script)
     }
 
     /// The value of a name that is no variable.
@@ -244,6 +245,8 @@ impl Shell {
             "?" => self.status.to_string(),
             "$" => self.process().to_string(),
             "BASHPID" => self.own_number().to_string(),
+            "BASH_COMMAND" => self.command.to_string(),
+            "BASH_SUBSHELL" => self.subshells().to_string(),
             "#" => (self.arguments.len() - 1).to_string(),
             "!" => return self.last_job.as_ref().map(|job| job.process().to_string()),
             "-" => self.options.letters(self.interactive),

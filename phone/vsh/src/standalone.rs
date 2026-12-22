@@ -9,7 +9,7 @@ use crate::job::{Job, Process, know};
 use crate::link::Outbox;
 use crate::phone;
 use crate::shell::variables::BASH_VERSION;
-use crate::shell::{Options, Shell, why};
+use crate::shell::{Frame, Options, Shell, why};
 use crate::streams::{Input, Output, Streams, pipe};
 use crate::tty::Tty;
 use std::fs::File;
@@ -150,7 +150,10 @@ impl Request {
                 return io.out.write(text.as_bytes(), Some(&io.job)).is_err() as i32;
             }
             Source::File(name) => match std::fs::read(shell.path(&name)).and_then(|text| bytes::script(&text)) {
-                Ok(text) => shell.include(&text, io),
+                Ok(text) => {
+                    shell.frames.push(Frame { name: "main".into(), source: name.into(), line: 0 });
+                    shell.include(&text, io)
+                }
                 Err(error) => {
                     shell.complain(io, &format!("{name}: {}", why(&error)));
                     return if shell.path(&name).exists() { 126 } else { 127 };

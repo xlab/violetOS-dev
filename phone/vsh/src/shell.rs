@@ -224,10 +224,27 @@ enum Place {
 /// Variables as they were, to be put back in the opposite order.
 type Hidden = Vec<(String, Option<Variable>)>;
 
+/// A function, once its definition has run.
+#[derive(Clone)]
+pub struct Defined {
+    pub function: Arc<Function>,
+    /// The file it is from.
+    source: Arc<str>,
+}
+
+/// What `BASH_SOURCE` and its like tell: a function that runs, a file that `source` reads, or the script itself.
+#[derive(Clone)]
+pub struct Frame {
+    /// `source` and `main` for files.
+    pub name: String,
+    pub source: Arc<str>,
+    /// Where it was called.
+    pub line: usize,
+}
+
 /// A function that has not returned.
 #[derive(Clone)]
 pub struct Call {
-    pub name: String,
     /// What its `local` hides.
     hidden: Hidden,
     /// After `local -`: the options it was called with.
@@ -290,7 +307,7 @@ impl Traps {
 pub struct Shell {
     pub cwd: String,
     pub variables: BTreeMap<String, Variable>,
-    pub functions: BTreeMap<String, Arc<Function>>,
+    pub functions: BTreeMap<String, Defined>,
     pub aliases: Aliases,
     pub options: Options,
     /// Somebody types the commands.
@@ -307,11 +324,13 @@ pub struct Shell {
     pub substituted: i32,
     /// `$_`: of the last command.
     pub last_word: String,
+    /// `$BASH_COMMAND`: the one that runs, in a trap the one before that.
+    pub command: Arc<str>,
     pub leave: Option<Leave>,
     /// Functions that run, the innermost last.
     pub calls: Vec<Call>,
-    /// Files that `source` reads, likewise.
-    pub sources: Vec<String>,
+    /// The same with the files around them, likewise.
+    pub frames: Vec<Frame>,
     /// Loops around the command, in this function.
     pub loops: usize,
     /// Somebody looks at the status, as `if` does: a failure does not end the shell.
@@ -360,9 +379,10 @@ impl Shell {
             statuses: Vec::new(),
             substituted: 0,
             last_word: String::new(),
+            command: "".into(),
             leave: None,
             calls: Vec::new(),
-            sources: Vec::new(),
+            frames: Vec::new(),
             loops: 0,
             guarded: false,
             unopened: false,
@@ -464,6 +484,11 @@ impl Shell {
 
     pub fn is_subshell(&self) -> bool {
         self.family.0.len() > 1
+    }
+
+    /// `$BASH_SUBSHELL`: how many `( )` and the like are around this one.
+    fn subshells(&self) -> usize {
+        self.family.0.len() - 1
     }
 
     /// `$BASHPID`: `$$`, but in a subshell a number that nothing else has.
@@ -599,8 +624,8 @@ impl Shell {
             if !may_be_complete {
                 continue;
             }
-            // After a `\` the end of the line is no end, whether more follows or not.
-            let whole = text.strip_suffix('\n').filter(|text| !text.ends_with('\\')).unwrap_or(&text);
+            // The end of the line stays after a last `\`, which would be a character without it.
+            let whole = text.strip_suffix('\n').filter(|text| !read.is_empty() || !text.ends_with('\\')).unwrap_or(&text);
             match parse_begun(line, whole, read.is_empty(), self.known_aliases()) {
                 Ok(list) if !self.options.noexec => drop(self.before(true, |shell| shell.run_lines(&list, io))),
                 Ok(_) => {}
@@ -808,6 +833,7 @@ impl Shell {
         self.is_more_than_a_program(io);
         let io = self.last_streams(io);
         let (last, others) = stages.split_last().unwrap();
+        self.tell_command(last);
         let run = |mut shell: Shell, stage: &Command, mut streams: Streams| {
             shell.status = shell.command(stage, &mut streams);
             shell.finish(&streams)
@@ -844,10 +870,17 @@ impl Shell {
         if self.options.pipefail { failures.next().unwrap_or(0) } else { *self.statuses.last().unwrap() }
     }
 
+    fn tell_command(&mut self, command: &Command) {
+        if self.trapped.is_none() && !command.source.is_empty() {
+            self.command = command.source.clone();
+        }
+    }
+
     fn command(&mut self, command: &Command, io: &mut Streams) -> i32 {
         if !stack::has_room() {
             return self.too_deep(io);
         }
+        self.tell_command(command);
         let files = self.files.len();
         let result = match &command.body {
             Body::Simple(simple) => self.simple(simple, &command.redirects, io),
@@ -928,7 +961,7 @@ impl Shell {
                 }
             },
             Body::Function { name, function } => {
-                self.functions.insert(name.clone(), function.clone());
+                self.define(name, function.clone());
                 0
             }
         })
@@ -1128,7 +1161,7 @@ impl Shell {
     /// Runs a command by its name and arguments.
     pub fn invoke(&mut self, words: &[String], io: &mut Streams) -> i32 {
         match self.functions.get(&words[0]).cloned() {
-            Some(function) => self.call(&function.body, words, io),
+            Some(defined) => self.call(&defined, words, io),
             None => self.invoke_own(words, io),
         }
     }
@@ -1146,12 +1179,19 @@ impl Shell {
         }
     }
 
-    fn call(&mut self, body: &Command, words: &[String], io: &mut Streams) -> i32 {
+    fn define(&mut self, name: &str, function: Arc<Function>) {
+        let source = self.frames.last().map_or_else(|| self.arguments[0].as_str().into(), |frame| frame.source.clone());
+        self.functions.insert(name.into(), Defined { function, source });
+    }
+
+    fn call(&mut self, defined: &Defined, words: &[String], io: &mut Streams) -> i32 {
         let arguments = [&self.arguments[..1], &words[1..]].concat();
         let arguments = std::mem::replace(&mut self.arguments, arguments);
         let (line, loops) = (self.line, std::mem::take(&mut self.loops));
-        self.calls.push(Call { name: words[0].clone(), hidden: Hidden::new(), options: None });
-        let status = self.command(body, io);
+        self.calls.push(Call { hidden: Hidden::new(), options: None });
+        self.frames.push(Frame { name: words[0].clone(), source: defined.source.clone(), line });
+        let status = self.command(&defined.function.body, io);
+        self.frames.pop();
         if let Some(call) = self.calls.pop() {
             self.put_back(call.hidden);
             self.options = call.options.unwrap_or(std::mem::take(&mut self.options));
@@ -1522,6 +1562,19 @@ mod tests {
         ]);
     }
 
+    /// Which file and line a command is in, for messages.
+    #[test]
+    fn where_functions_are_called() {
+        check("frames", &[
+            ("mkdir lib; echo 'here() { basename $(dirname ${BASH_SOURCE[0]}) ${1-}; }\nlog() {\n  echo ${BASH_SOURCE[1]}:${BASH_LINENO[0]} ${FUNCNAME[*]}\n}\nlog; return 3' > lib/l; . lib/l; echo $? ${BASH_SOURCE-none}; here", 0,
+                "lib/l:5 log source\n3 none\nlib\n"),
+            ("echo '. ./lib/l\nmain() {\n  log $(here)\n  caller; caller 0; caller 1 || echo top\n}\nmain; echo ${BASH_SOURCE[@]} ${FUNCNAME-none}; caller' > s; sh s", 0,
+                "./lib/l:5 log source main\ns:3 log main main\n6 s\n6 main s\ntop\ns none\n0 NULL\n"),
+            ("echo 'set -Eeuo pipefail\ntrap \"echo \\\"\\$BASH_COMMAND, line \\$LINENO\\\"\" ERR\nf() {\n  true; echo $BASH_SUBSHELL $(echo $BASH_SUBSHELL)\n  true | [[ a = $1 ]] # not\n}\nf b' > s; sh s", 1,
+                "0 1\n[[ a = $1 ]], line 5\n"),
+        ]);
+    }
+
     /// Bytes that are not UTF-8 come out as they went in, and count as characters.
     #[test]
     fn bytes_of_any_encoding() {
@@ -1725,7 +1778,7 @@ mod tests {
     #[test]
     fn looking_at_the_shell_itself() {
         check("itself", &[
-            ("f() { echo hi; } # text\nunset -f nothing; declare -f f; declare -F; declare -F f; compgen -A function; declare -f g", 1, "f() { echo hi; } # text\ndeclare -f f\nf\nf\n"),
+            ("f() { echo hi; } # text\nunset -f nothing; declare -f f; declare -F; declare -F f; compgen -A function; declare -f g", 1, "f() { echo hi; }\ndeclare -f f\nf\nf\n"),
             ("f() { cat <<X; }; g() { cat <<A; cat <<-'B'; }; cat <<Z\nx $1\nX\na\nA\n\tb $1\n\tB\nz\nZ\nd=$(declare -f); unset -f f g; eval \"$d\"; f 1; g; declare -f f", 0,
                 "z\nx 1\na\nb $1\nf() { cat <<X; }\nx $1\nX\n"),
             ("unalias -a; alias a='b c'; alias -p; compgen -a; \\builtin eval -- 'echo $1' $((1+1))", 0, "alias a='b c'\na\n2\n"),

@@ -288,7 +288,7 @@ fn change_case(value: &mut String, upper: bool, every: bool, is_meant: impl Fn(c
 fn only_reads(list: &List) -> Option<&Word> {
     let [item] = list.0.as_slice() else { return None };
     let Pipeline { stages, .. } = &item.first;
-    let [Command { body: Body::Simple(simple), redirects }] = stages.as_slice() else { return None };
+    let [Command { body: Body::Simple(simple), redirects, .. }] = stages.as_slice() else { return None };
     match redirects.as_slice() {
         [redirect] if item.rest.is_empty() && simple.words.is_empty() && simple.assignments.is_empty() => match &redirect.to {
             Target::Read(word) => Some(word),

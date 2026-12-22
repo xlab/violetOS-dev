@@ -112,13 +112,16 @@ impl<'a> Lexer<'a> {
         found
     }
 
-    fn skip_blanks(&mut self) {
+    /// With a comment after them. Gives back where that begins, or whatever else comes.
+    fn skip_blanks(&mut self) -> usize {
         while self.starts(" ") || self.starts("\t") || self.starts("\\\n") {
             self.at += if self.peek(0) == Some('\\') { 2 } else { 1 };
         }
+        let start = self.at;
         if self.peek(0) == Some('#') {
             self.at = self.line_end();
         }
+        start
     }
 
     pub fn is_over(&self) -> bool {
@@ -145,12 +148,11 @@ impl<'a> Lexer<'a> {
     /// Adds the tokens of a line, or of more when quotes or a here-document go on after it. The last is Newline or End.
     pub fn line(&mut self, tokens: &mut Tokens, place: &mut Place) -> Result<(), Error> {
         let Place { open, command, end } = place;
-        loop {
-            self.skip_blanks();
-            let start = self.at;
+        let start = loop {
+            let start = self.skip_blanks();
             let next = self.peek(0);
             if (next == *end && open.is_empty()) || next.is_none() {
-                break;
+                break start;
             }
             let in_pattern = open.last() == Some(&Open::Pattern);
             if self.eat("\n") {
@@ -196,14 +198,14 @@ impl<'a> Lexer<'a> {
                 *command = (*command && (timed || BEFORE_COMMANDS.contains(&plain))) || plain == "{";
                 tokens.push((self.array(word)?, start));
             }
-        }
+        };
         if self.whole && self.peek(0).is_none() {
             self.fill_documents(tokens)?;
         }
         if !self.documents.is_empty() || self.peek(0) != *end {
             return Err(Error::Incomplete);
         }
-        tokens.push((Token::End, self.at));
+        tokens.push((Token::End, start));
         Ok(())
     }
 
