@@ -125,6 +125,22 @@ impl Options {
         self.letter(letter, on)
     }
 
+    /// `[[ -o NAME ]]`: what is on, or how it is here anyway.
+    pub fn has(&self, name: &str) -> bool {
+        match name {
+            "errexit" => self.errexit,
+            "nounset" => self.nounset,
+            "xtrace" => self.xtrace,
+            "pipefail" => self.pipefail,
+            "noglob" => self.noglob,
+            "noexec" => self.noexec,
+            "allexport" => self.allexport,
+            "errtrace" => self.errtrace,
+            "braceexpand" | "hashall" | "interactive-comments" => true,
+            _ => false,
+        }
+    }
+
     /// Of `shopt`
     pub fn extra(&mut self, name: &str) -> Option<&mut bool> {
         Some(match name {
@@ -904,6 +920,15 @@ mod tests {
             ("p=a:\"~/b\":\\~/c:~d/e:~$q; echo $p; echo a:~/b x=~/b:~ 'y'=~/b --p=~/b; f() { local r=~:~; echo $r; }; f", 0,
                 "a:~/b:~/c:~d/e:~/h:/h/b/a:/h/b:/h~/c:/h/d\na:~/b x=/h/b:/h y=~/b --p=~/b\n/h:/h\n"),
             ("p=${NO:-a:~/b}; echo $p; for p in x=~/b; do echo $p; done; p+=:~; echo $p; a=(x:~/b); echo $a", 0, "a:/h/b\nx=/h/b\nx=/h/b:/h\nx:~/b\n"),
+        ]);
+    }
+
+    #[test]
+    fn owners_modes_and_options() {
+        check("owners", &[
+            ("touch f g; chgrp $(/usr/bin/id -g) f; chmod 6755 f; mkdir t; chmod 1777 t; [[ -O f && -G f && -u f && -g f && ! -k f && -k t ]] && echo is; for t in O G u g k; do [ -$t no ] || printf $t; done; [ -u g ]", 1, "is\nOGugk"),
+            ("[[ -o pipefail ]] || echo off; set -o pipefail; [[ -o pipefail && ! -o errexit && -o braceexpand && ! -o nothing ]] && [ -o pipefail ] && echo on; set +o pipefail", 0, "off\non\n"),
+            ("[ ! -o errexit ] && [ ! -a no ] && [ ! '' -a x ] && echo not; [ ! x -o y ] || [ '' -o '' ] || echo or", 0, "not\nor\n"),
         ]);
     }
 
