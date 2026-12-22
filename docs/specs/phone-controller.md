@@ -14,7 +14,7 @@ screen and takes input. Written from the guest sources, the reference SDL viewer
 - Citations: no prefix = VioletOS at commit 0b23070 (branch `codex/dead-west-121`); `mac/` = `companion/mac/VioletAgent/`
   below it; `tinyarm/` = `vendor/tinyarm/`. `INFERRED` = reasoned, not confirmed in code or by a run.
 
-**Which sources match the prebuilt image.** `packs/source/app-bundle/{qemu64.bin,initfs.cpio,qemu64.json}` have the sha256 values
+**Which sources match the prebuilt image.** `packs/source/app-bundle/{tinyarm64.bin,initfs.cpio}` have the sha256 values
 in the installed app's manifest, `imageVersion` = `v1-3d09775d`. That commit is in the upstream history (2026-12-20), and the guest
 sources at 0b23070 (services, system, runtime, targets, image/packages) are identical to it (`diff -rq`).
 So the line numbers below are exact for the image. Upstream HEAD (3ffe268b, 38 commits later) keeps every protocol here; the only
@@ -825,7 +825,7 @@ Putting it together:
 ```js
 const vshmTouch = true;                                            // false until UART0 raises INTID 33
 function boot() {
-  machine.loadImages();                                            // qemu64.bin, initfs.cpio, root key: another spec
+  machine.loadImages();                                            // tinyarm64.bin, initfs.cpio, root key: another spec
   const session = prepareBoot(ram, { vshmTouch, bell: machine.hasUart1, battery: 85 });
   touch = new Touch(ram, uart0, session, vshmTouch);
   commands = new Commands(ram, uart0, session, vshmTouch);

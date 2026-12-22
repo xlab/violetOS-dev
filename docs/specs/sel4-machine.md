@@ -16,13 +16,13 @@ Related specs in this folder: `host-services.md` (NET2 relay, install mailbox, V
 
 ## 0. Image identity
 
-| File (`packs/source/app-bundle/`) | Bytes | SHA-256 |
-|---|---|---|
-| qemu64.bin | 8,474,352 (0x814ef0) | 242e3bac108e2f1025f3f213b8dad9b45df348f06df329c12556ef0707067c83 |
-| initfs.cpio | 57,614,992 | 5bdff2dcb33e697723fdc600273eaccf62f9bda89a86a35ecc64345261adcb47 |
-| qemu64.json | 245 | 95bf1eca896f7481cd0a1b029656dfcd71a164d344d0c63daa6b246af477e3de |
+| File | In `packs/source/app-bundle/` | Bytes | SHA-256 |
+|---|---|---|---|
+| qemu64.bin | tinyarm64.bin | 8,474,352 (0x814ef0) | 242e3bac108e2f1025f3f213b8dad9b45df348f06df329c12556ef0707067c83 |
+| initfs.cpio | initfs.cpio | 57,614,992 | 5bdff2dcb33e697723fdc600273eaccf62f9bda89a86a35ecc64345261adcb47 |
+| qemu64.json | tinyarm64.json, with our names in it | 245 | 95bf1eca896f7481cd0a1b029656dfcd71a164d344d0c63daa6b246af477e3de |
 
-These are byte-identical to the files in the installed Mac app (hashes compared), so all [D] facts apply to the packs copy.
+The packs copy has the two big files byte for byte as the installed Mac app has them (hashes compared), so all [D] facts apply to it.
 qemu64.json: load = entry = 1207959552 (0x48000000), cores 4.
 App manifest: `virt,gic-version=3`, `cortex-a53`, 4 cores, 1G.
 
@@ -364,7 +364,7 @@ Line numbers are those of 9dfd173 unless noted.
 Config for this image in the new format (keys read in `config.zig`; not run). `memory_size` is in MiB; `root-key.bin` stands for the 64-byte blob of section 7:
 ```
 { version: 1, machine: "virt", memory_size: 1024, cpus: 4, entry: 0x48000000, uarts: 2,
-  images: [ { file: "qemu64.bin", addr: 0x48000000 }, { file: "initfs.cpio", addr: 0x4a000000 },
+  images: [ { file: "tinyarm64.bin", addr: 0x48000000 }, { file: "initfs.cpio", addr: 0x4a000000 },
             { file: "root-key.bin", addr: 0x49003000 } ],
   words: [ { addr: 0x49001000, value: 1 }, { addr: 0x49002000, value: 85 },
            { addr: 0x4900003c, value: 0x44424c31 }, { addr: 0x49005000, value: 0x314c4542 } ],

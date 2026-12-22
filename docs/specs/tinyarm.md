@@ -295,7 +295,7 @@ The VioletOS machine in that syntax (addresses from the QEMU command line in the
 {
   version: 1, machine: "virt", memory_size: 1024, cpus: 4, uarts: 2,
   images: [
-    { file: "qemu64.bin",  addr: 0x48000000 },
+    { file: "tinyarm64.bin", addr: 0x48000000 },
     { file: "initfs.cpio", addr: 0x4a000000 },
     { file: "rootkey",     addr: 0x49003000 },   // 64 bytes, keep with the disk
     { file: "wifi-ssid",   addr: 0x49001100 },   // 20-byte records

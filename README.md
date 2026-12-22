@@ -12,20 +12,23 @@ another operating system.
 
 ## Run it
 
-Needs Zig 0.17, Node 26 with pnpm, Rust with the musl target, Python 3, and Violet Agent.app for the phone's image.
+Needs Zig 0.17, Node 26 with pnpm, Rust with the musl target, Python 3, and Docker for the phone's image.
 
 ```sh
 rustup target add aarch64-unknown-linux-musl --toolchain stable
 make init      # clones TinyARM, WraithTerm and VioletOS where missing, builds WraithTerm, installs packages
-make source    # copies the phone's image out of /Applications/Violet Agent.app
+make image     # builds the phone's image from VioletOS in Docker: minutes the first time, seconds after
 make all       # TinyARM for the browser, the phone's shell, and the pack that holds both
 make dev       # http://127.0.0.1:7780
 ```
 
 Use a current Chrome or Edge. The first load reads 64 MB; the phone reaches Home a few seconds later.
 
-`make source EMULATOR_DIR=...` takes the image from another place, such as a build of the VioletOS repository. It needs
-`manifest.json` and `image/{qemu64.bin,qemu64.json,initfs.cpio}`.
+`make image` takes the sources from `VioletOS`, or from `VIOLETOS_TREE=...`. All its tools are in a builder image that
+`scripts/builder-image.sh` pulls or, where the registry gives none, builds.
+
+`make source` is the shortcut without Docker: it copies the image out of an installed Violet Agent.app. `make pack` uses
+that copy only while there is no `packs/source/built`.
 
 ## What is where
 
@@ -39,6 +42,7 @@ Use a current Chrome or Edge. The first load reads 64 MB; the phone reaches Home
 | `webapp/src/vm`, `webapp/public/vm` | Starting TinyARM: the machine's config, the disk in OPFS, the VM worker |
 | `webapp/public/licenses.txt` | The licences of the other projects in the site and in the phone's image, served with the site |
 | `phone/vsh` | The shell that runs on the phone, `/apps/vsh`, in Rust |
+| `image` | Building the phone's image: the builder image with the tools, the build in it, the apps it must have |
 | `scripts/pack.mjs` | Puts the shell into the image and writes `packs/violetos` |
 | `scripts/native.py` | The same phone in the native TinyARM, for work without a browser |
 | `docs/specs` | What the image needs from its machine and its host, read out of the sources and the binary |
