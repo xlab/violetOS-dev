@@ -58,6 +58,8 @@ fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
     let mut shell = Shell::new(tty.clone(), history, &home, std::env::vars());
     if phone::is_phone() {
         shell.export("TZ", phone::FIRST_ZONE.into());
+        // The tools beside this program (scripts/pack.mjs).
+        shell.export("PATH", "/bin:/apps/vsh".into());
     }
     // /lib/python3.12 has no compiled modules: without a place to keep them
     // every start compiles them again, for several seconds.

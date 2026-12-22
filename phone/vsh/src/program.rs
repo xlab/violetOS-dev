@@ -13,11 +13,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-const BUSYBOX: &str = "/bin/busybox";
+/// The usual small commands in one program, for those the shell does not have itself.
+const TOYBOX: &str = "/apps/vsh/toybox";
 const NOT_FOUND: i32 = 127;
 const NOT_RUNNABLE: i32 = 126;
 
@@ -83,8 +84,8 @@ impl Shell {
             self.path(name)
         } else if let Some(path) = self.search(name) {
             path
-        } else if Path::new(BUSYBOX).exists() {
-            return Ok(Found::Program(BUSYBOX.into(), vec![name.into()]));
+        } else if toys().iter().any(|toy| toy == name) {
+            return Ok(Found::Program(TOYBOX.into(), vec![name.into()]));
         } else {
             return Err((NOT_FOUND, "not found".into()));
         };
@@ -172,6 +173,15 @@ impl Shell {
         }
         Ok(code)
     }
+}
+
+/// The names toybox answers to, which it lists by itself.
+fn toys() -> &'static [String] {
+    static TOYS: OnceLock<Vec<String>> = OnceLock::new();
+    TOYS.get_or_init(|| {
+        let listed = Command::new(TOYBOX).output().map(|output| output.stdout).unwrap_or_default();
+        String::from_utf8_lossy(&listed).split_whitespace().map(String::from).collect()
+    })
 }
 
 /// What a program writes to, and our end when it is not a file by itself.
