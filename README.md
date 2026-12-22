@@ -1,5 +1,7 @@
 # VioletOS on the web
 
+**Live at [violetos.dev](https://violetos.dev).** Use a current Chrome or Edge.
+
 VioletOS, the seL4 phone OS, booted in a browser tab. The page looks and works like Violet Agent for Mac: the phone
 sits on the right with its buttons, touch, sound and microphone, and the middle holds the chat and terminal panes that
 run a shell on the phone itself. The phone is a four-core AArch64 machine emulated by
@@ -23,7 +25,7 @@ make all       # TinyARM for the browser, the phone's shell, and the pack that h
 make dev       # http://127.0.0.1:7780
 ```
 
-Use a current Chrome or Edge. The first load reads 64 MB; the phone reaches Home a few seconds later.
+The first load reads 64 MB; the phone reaches Home a few seconds later.
 
 `make image` takes the sources from `VioletOS`, or from `VIOLETOS_TREE=...`. All its tools are in a builder image that
 `scripts/builder-image.sh` pulls or, where the registry gives none, builds.
