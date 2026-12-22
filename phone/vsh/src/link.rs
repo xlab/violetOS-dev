@@ -265,6 +265,21 @@ mod tests {
     }
 
     #[test]
+    fn exec_is_for_the_lines_that_follow() {
+        let mut page = Page::new();
+        page.open(1, "");
+        page.until(1, PROMPT);
+        let file = std::env::temp_dir().join(format!("vsh-test-{}-kept", std::process::id()));
+        for (line, shows) in [(format!("exec 3>&1 > {}", file.display()), ""), ("echo a; echo b >&3".into(), "b\r\n"), ("exec > /dev/tty; echo c".into(), "c\r\n")] {
+            page.send(DATA, 1, format!("{line}\r").as_bytes());
+            let shown = page.until(1, PROMPT);
+            assert!(shown.contains(&format!("\x07{shows}\x1b]133;D;0")), "{shown:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\n");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
     fn one_command_line_shows_only_its_output() {
         let mut page = Page::new();
         page.open(1, "echo one; cat; exit 5");

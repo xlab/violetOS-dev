@@ -289,7 +289,7 @@ fn exec(call: &mut Call) -> io::Result<i32> {
     if call.args.is_empty() {
         return Ok(0);
     }
-    let status = call.shell.invoke_command(call.args, call.io);
+    let status = call.shell.invoke_own(call.args, call.io);
     call.shell.leave = Some(Leave::Exit(status));
     Ok(status)
 }
@@ -299,7 +299,7 @@ fn builtin(call: &mut Call) -> io::Result<i32> {
     if super::find(name).is_none() {
         return Err(usage(&format!("{name} is not in the shell")));
     }
-    Ok(call.shell.invoke_command(call.args, call.io))
+    Ok(call.shell.invoke_own(call.args, call.io))
 }
 
 fn command(call: &mut Call) -> io::Result<i32> {
@@ -309,7 +309,7 @@ fn command(call: &mut Call) -> io::Result<i32> {
         words => ("", words),
     };
     if how.is_empty() {
-        return if names.is_empty() { Ok(0) } else { Ok(call.shell.invoke_command(names, call.io)) };
+        return if names.is_empty() { Ok(0) } else { Ok(call.shell.invoke_own(names, call.io)) };
     }
     let mut status = 1;
     for name in names {

@@ -216,7 +216,7 @@ fn sh(call: &mut Call) -> io::Result<i32> {
     match call.args {
         [flag, line, arguments @ ..] if flag == "-c" => {
             shell.arguments = if arguments.is_empty() { vec!["sh".into()] } else { arguments.to_vec() };
-            Ok(shell.run_text(line, call.io))
+            Ok(shell.run_text(line, &mut call.io.clone()))
         }
         [file, ..] => Ok(shell.script(&call.shell.path(file), call.args, call.io)),
         [] => Err(usage("needs a file; this is the shell already")),

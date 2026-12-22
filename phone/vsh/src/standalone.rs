@@ -59,7 +59,7 @@ pub fn run(arguments: Vec<String>) -> i32 {
             String::from_utf8_lossy(&text).into_owned()
         }
     };
-    let status = shell.run_text(&text, &io);
+    let status = shell.run_text(&text, &mut io);
     if let Some(Leave::Exit(status)) = shell.leave { status } else { status }
 }
 

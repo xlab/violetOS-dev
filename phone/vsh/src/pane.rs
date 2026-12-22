@@ -95,19 +95,20 @@ fn run_one(shell: &mut Shell, line: &str) -> i32 {
     let job = Job::new();
     shell.tty.begin(&job);
     set_zone(shell);
-    let io = streams(shell, Input::Empty, &job);
-    shell.run_text(line, &io)
+    let mut io = streams(shell, Input::Empty, &job);
+    shell.run_text(line, &mut io)
 }
 
 fn converse(shell: &mut Shell) -> i32 {
     let tty = shell.tty.clone();
     let print = |text: &str| tty.write(text.as_bytes(), None);
     let _ = print("The shell of this phone. \x1b[1mhelp\x1b[0m lists its commands.\n");
+    // Kept from line to line: `exec > file` is for all that follow.
+    let mut io = streams(shell, Input::Tty(tty.clone()), &Job::new());
     loop {
         report_background(shell);
         let Some((text, list)) = read_command(shell) else {
-            let io = streams(shell, Input::Empty, &Job::new());
-            return shell.finish(&io);
+            return shell.finish(&Streams { input: Input::Empty, ..io });
         };
         shell.history.add(&text);
         let list = match list {
@@ -122,11 +123,10 @@ fn converse(shell: &mut Shell) -> i32 {
             continue;
         }
         let _ = print(&format!("\x1b]133;C;cmdline_url={}\x07", percent(&text)));
-        let job = Job::new();
-        let io = streams(shell, Input::Tty(tty.clone()), &job);
-        tty.begin(&job);
+        io.job = Job::new();
+        tty.begin(&io.job);
         set_zone(shell);
-        shell.run_lines(&list, &io);
+        shell.run_lines(&list, &mut io);
         tty.end();
         let edge = if tty.at_line_start() { "" } else { "\n" };
         if print(&format!("{edge}\x1b]133;D;{}\x07", shell.status)).is_err() {

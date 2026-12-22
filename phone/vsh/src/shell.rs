@@ -284,13 +284,13 @@ impl Shell {
     }
 
     /// Runs a script's text, or a line that is known to be whole, and ends the shell.
-    pub fn run_text(&mut self, text: &str, io: &Streams) -> i32 {
+    pub fn run_text(&mut self, text: &str, io: &mut Streams) -> i32 {
         self.include(text, io);
         self.finish(io)
     }
 
     /// Runs a script's text as part of this shell.
-    pub fn include(&mut self, text: &str, io: &Streams) -> i32 {
+    pub fn include(&mut self, text: &str, io: &mut Streams) -> i32 {
         let line = self.line;
         self.status = match parse(text, &self.aliases) {
             Ok(list) if list.0.is_empty() || self.options.noexec => 0,
@@ -305,10 +305,9 @@ impl Shell {
     }
 
     /// An error in a word or a sum ends its line; the next one runs.
-    pub fn run_lines(&mut self, list: &List, io: &Streams) -> i32 {
-        let mut io = io.clone();
+    pub fn run_lines(&mut self, list: &List, io: &mut Streams) -> i32 {
         for line in list.0.split_inclusive(|item| item.ends_line) {
-            self.run(line, &mut io);
+            self.run(line, io);
             if self.leave == Some(Leave::Line) {
                 self.leave = None;
             }
@@ -322,7 +321,7 @@ impl Shell {
         self.status = status;
         if let Some(commands) = self.traps.exit.take() {
             // Also after ^C, which would end what it runs.
-            self.include(&commands, &Streams { job: Job::new(), ..io.clone() });
+            self.include(&commands, &mut Streams { job: Job::new(), ..io.clone() });
         }
         self.status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { status };
         self.status
@@ -485,7 +484,11 @@ impl Shell {
             Body::Simple(simple) => self.simple(simple, &command.redirects, io),
             body if command.redirects.is_empty() => self.compound(body, io),
             body => match self.redirect(&command.redirects, io) {
-                Ok(mut streams) => self.compound(body, &mut streams),
+                Ok(mut streams) => {
+                    let result = self.compound(body, &mut streams);
+                    io.follow(streams, &command.redirects);
+                    result
+                }
                 Err(error) => {
                     self.complain(io, &error);
                     Ok(1)
@@ -602,7 +605,8 @@ impl Shell {
         Ok(status)
     }
 
-    fn simple(&mut self, simple: &Simple, redirects: &[Redirect], io: &mut Streams) -> Result<i32, String> {
+    fn simple(&mut self, simple: &Simple, redirects: &[Redirect], outer: &mut Streams) -> Result<i32, String> {
+        let io = &mut *outer;
         self.substituted = 0;
         let words = self.words(&simple.words, io)?;
         if words.is_empty() {
@@ -619,23 +623,23 @@ impl Shell {
         for (name, values) in &simple.arrays {
             arrays.push((name, self.elements(values, io)?));
         }
-        let mut redirected;
-        let io = if redirects.is_empty() {
-            io
-        } else {
-            redirected = match self.redirect(redirects, io) {
+        let mut redirected = None;
+        if !redirects.is_empty() {
+            let streams = match self.redirect(redirects, io) {
                 Ok(streams) => streams,
                 Err(error) => {
                     self.complain(io, &error);
                     return Ok(1);
                 }
             };
-            if words == ["exec"] {
-                *io = redirected;
+            // `command exec > file` too
+            if words.iter().skip_while(|word| *word == "command").eq(["exec"]) {
+                *io = streams;
                 return Ok(0);
             }
-            &mut redirected
-        };
+            redirected = Some(streams);
+        }
+        let io = redirected.as_mut().unwrap_or(io);
         // `NAME=value command`: for this command only.
         let mut hidden = Hidden::new();
         for assignment in &simple.assignments {
@@ -650,6 +654,9 @@ impl Shell {
             self.complain(io, &format!("+ {}", words.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" ")));
         }
         let status = io.job.cancelled_status().unwrap_or_else(|| self.invoke(&words, io));
+        if let Some(streams) = redirected {
+            outer.follow(streams, redirects);
+        }
         self.put_back(hidden);
         for (name, values) in arrays {
             self.set_elements(name, false, values)?;
@@ -726,12 +733,17 @@ impl Shell {
     pub fn invoke(&mut self, words: &[String], io: &mut Streams) -> i32 {
         match self.functions.get(&words[0]).cloned() {
             Some(function) => self.call(&function.body, words, io),
-            None => self.invoke_command(words, io),
+            None => self.invoke_own(words, io),
         }
     }
 
-    /// The same, but not a function.
+    /// The same, but not a function, and its redirects end with it.
     pub fn invoke_command(&mut self, words: &[String], io: &Streams) -> i32 {
+        self.invoke_own(words, &mut io.clone())
+    }
+
+    /// The same, but not a function.
+    pub fn invoke_own(&mut self, words: &[String], io: &mut Streams) -> i32 {
         match builtins::find(stands_in(&words[0])) {
             Some(builtin) => builtins::run(self, builtin, words, io),
             None => self.fresh().external(words, io),
@@ -783,6 +795,9 @@ impl Shell {
 
     /// A file to read from, by its name.
     pub fn reads(&self, name: &str, io: &Streams) -> io::Result<Input> {
+        if self.is_own_terminal(name) {
+            return Ok(Input::Tty(self.tty.clone()));
+        }
         let Some(number) = descriptor(name) else { return Ok(Input::File(Arc::new(File::open(self.path(name))?))) };
         match io.get(number) {
             Ok(End::Input(input)) => Ok(input),
@@ -790,7 +805,15 @@ impl Shell {
         }
     }
 
+    /// The phone has no terminals, a pane is one all the same: `exec > /dev/tty` undoes `exec > file`.
+    fn is_own_terminal(&self, name: &str) -> bool {
+        name == "/dev/tty" && !self.tty.unattended
+    }
+
     fn writes(&self, name: &str, append: bool, io: &Streams) -> io::Result<Output> {
+        if self.is_own_terminal(name) {
+            return Ok(Output::Tty(self.tty.clone()));
+        }
         let Some(number) = descriptor(name) else {
             let mut options = OpenOptions::new();
             if append { options.append(true) } else { options.write(true).truncate(true) };
@@ -1018,6 +1041,22 @@ mod tests {
         ]);
     }
 
+    /// Wherever it is: only a subshell has descriptors of its own.
+    #[test]
+    fn exec_is_for_all_that_follows() {
+        check("exec", &[
+            ("open() { exec 3> f; }; open; echo a >&3; eval 'exec 3>> f'; echo b >&3; cat f", 0, "a\nb\n"),
+            ("{ exec 3> g; } 2> /dev/null; echo a >&3; eval 'exec 3>> g' 2> /dev/null; echo b >&3; ! command exec 3>> g; echo c >&3; cat g", 0, "a\nb\nc\n"),
+            ("echo 'exec 3> h' > s; . ./s; echo a >&3; . ./s 2> /dev/null; echo b >&3; cat h", 0, "b\n"),
+            ("{ exec 3> i 4> i4; } 3> j; echo a >&4; cat i4; echo b >&3", 1, "a\n3: no such descriptor\n"),
+            ("( exec 3> k ); echo a | exec 3> k; x=$(exec 3> k); echo b >&3", 1, "3: no such descriptor\n"),
+            ("printf '1\\n2\\n3\\n' > n; if true; then exec < n; fi; read a; read b; echo $b $a; cat", 0, "2 1\n3\n"),
+            ("while true; do exec > l; break; done 2> m; echo in; cat l >&2", 0, "in\n"),
+            ("trap 'cat o >&2' EXIT; f() { exec > o; }; f; echo in", 0, "in\n"),
+            ("sh -c 'exec > p; echo in'; echo out; cat p", 0, "out\nin\n"),
+        ]);
+    }
+
     #[test]
     fn files_from_commands() {
         check("substitution", &[
@@ -1057,10 +1096,10 @@ mod tests {
             let mut shell = shell(&folder("interrupt"));
             let text = Arc::new(Mutex::new(Vec::new()));
             let job = Job::new();
-            let io = Streams::new(Input::Empty, Output::Text(text.clone()), Output::Text(text.clone()), job.clone());
+            let mut io = Streams::new(Input::Empty, Output::Text(text.clone()), Output::Text(text.clone()), job.clone());
             let started = Instant::now();
             let status = std::thread::scope(|scope| {
-                let run = scope.spawn(|| shell.run_text(line, &io));
+                let run = scope.spawn(|| shell.run_text(line, &mut io));
                 std::thread::sleep(Duration::from_millis(150));
                 job.interrupt();
                 run.join().unwrap()

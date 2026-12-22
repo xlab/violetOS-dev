@@ -50,22 +50,22 @@ pub struct Call<'a> {
     pub shell: &'a mut Shell,
     pub name: &'a str,
     pub args: &'a [String],
-    pub io: &'a Streams,
+    pub io: &'a mut Streams,
     pub out: BufWriter<Writer>,
     failed: bool,
 }
 
-pub fn run(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &Streams) -> i32 {
+pub fn run(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &mut Streams) -> i32 {
     io.job.begins_with(None);
     let out = BufWriter::with_capacity(8192, Writer { to: io.out.clone(), job: io.job.clone() });
     let mut call = Call { shell, name: &words[0], args: &words[1..], io, out, failed: false };
     let result = (builtin.run)(&mut call).and_then(|status| call.out.flush().map(|()| status));
     // The program of the same name may know what the one in the shell does not.
     if matches!(&result, Err(error) if error.kind() == ErrorKind::Unsupported) && call.shell.has_program(call.name) {
-        return call.shell.fresh().external(words, io);
+        return call.shell.fresh().external(words, call.io);
     }
     let status = match result {
-        _ if io.job.is_cancelled() => io.job.cancelled_status().unwrap_or(0),
+        _ if call.io.job.is_cancelled() => call.io.job.cancelled_status().unwrap_or(0),
         Ok(status) => status.max(call.failed as i32),
         // Whoever read this has gone: nothing to say, as SIGPIPE would.
         Err(error) if error.kind() == ErrorKind::BrokenPipe => 128 + libc::SIGPIPE,
