@@ -72,7 +72,9 @@ impl Request {
     /// the phone does not have, is accepted and does nothing.
     pub fn read(arguments: &[String]) -> Result<Request, String> {
         let (name, mut rest) = arguments.split_first().ok_or("started without a name")?;
-        let mut options = Options::default();
+        // As bash does it: only under this name do aliases mean something in a script.
+        let expand_aliases = matches!(name.rsplit('/').next(), Some("sh" | "ash" | "dash"));
+        let mut options = Options { expand_aliases, ..Options::default() };
         let (mut command, mut input) = (false, false);
         while let Some((word, after)) = rest.split_first() {
             if matches!(word.as_str(), "--login" | "--noprofile" | "--norc" | "--posix" | "--noediting") {
@@ -130,6 +132,7 @@ impl Request {
     /// Runs it in a shell that then ends.
     pub fn run(self, shell: &mut Shell, io: &mut Streams) -> i32 {
         (shell.arguments, shell.options) = (self.arguments, self.options);
+        shell.given = matches!(self.from, Source::Command(_));
         match self.from {
             Source::Command(text) => shell.include(&text, io),
             Source::Input => shell.run_input(io),
@@ -145,27 +148,54 @@ impl Request {
     }
 }
 
-/// Whoever started this ends what it runs with it: the phone has no process
-/// groups for that. The second signal ends the shell itself.
-fn pass_signals_on(job: &Arc<Job>) {
-    static WRITER: AtomicI32 = AtomicI32::new(-1);
-    static KEPT: OnceLock<File> = OnceLock::new();
+/// Where a signal is written to, once this process is a shell for another one.
+static WRITER: AtomicI32 = AtomicI32::new(-1);
+
+/// Signals that end what runs here before they end the shell.
+const PASSED_ON: [i32; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
+
+/// What this process does when the signal comes. Programs it starts take no notice of those that it ignores either.
+pub enum How {
+    /// As `Job::signal` has it.
+    Told,
+    Ignored,
+    Usual,
+}
+
+pub fn when(signal: i32, how: How) {
     extern "C" fn caught(signal: i32) {
         unsafe { libc::write(WRITER.load(SeqCst), [signal as u8].as_ptr().cast(), 1) };
     }
+    if WRITER.load(SeqCst) < 0 {
+        return;
+    }
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = match how {
+        How::Told => caught as extern "C" fn(i32) as usize,
+        How::Ignored => libc::SIG_IGN,
+        How::Usual if PASSED_ON.contains(&signal) => caught as extern "C" fn(i32) as usize,
+        How::Usual => libc::SIG_DFL,
+    };
+    action.sa_flags = libc::SA_RESTART;
+    unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
+}
+
+/// Whoever started this ends what it runs with it: the phone has no process
+/// groups for that. The second signal ends the shell itself, unless there is a trap for it.
+fn pass_signals_on(job: &Arc<Job>) {
+    static KEPT: OnceLock<File> = OnceLock::new();
     let Ok((mut reader, writer)) = pipe() else { return };
     WRITER.store(KEPT.get_or_init(|| writer).as_raw_fd(), SeqCst);
     let job = job.clone();
     std::thread::spawn(move || {
         let mut signal = [0];
         while reader.read_exact(&mut signal).is_ok() {
-            job.signal(signal[0] as i32);
+            let signal = signal[0] as i32;
+            if !job.takes(signal) {
+                unsafe { libc::signal(signal, libc::SIG_DFL) };
+            }
+            job.signal(signal);
         }
     });
-    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = caught as extern "C" fn(i32) as usize;
-        action.sa_flags = libc::SA_RESTART | libc::SA_RESETHAND;
-        unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
-    }
+    PASSED_ON.into_iter().for_each(|signal| when(signal, How::Told));
 }

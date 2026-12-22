@@ -28,8 +28,28 @@ pub struct Job {
     changed: Condvar,
 }
 
+/// Signals that a shell has a `trap` for, as bits.
+#[derive(Clone, Copy, Default)]
+pub struct Trapped {
+    /// `trap '' TERM`: nothing takes any notice of them.
+    pub ignored: u64,
+    /// They end what runs now, but not the shell: it goes on with `Job::go_on`.
+    pub handled: u64,
+}
+
+impl Trapped {
+    pub fn add(set: &mut u64, signal: i32) {
+        *set |= 1 << signal;
+    }
+
+    fn has(set: u64, signal: i32) -> bool {
+        set >> signal & 1 == 1
+    }
+}
+
 #[derive(Default)]
 struct State {
+    trapped: Trapped,
     pids: Vec<i32>,
     /// The scripts in it.
     inner: Vec<Weak<Job>>,
@@ -140,7 +160,7 @@ impl Job {
 
     /// 130 after ^C: what a command that a signal ended ends with.
     pub fn cancelled_status(&self) -> Option<i32> {
-        Some(self.ending.load(SeqCst)).filter(|&signal| signal != 0).map(|signal| 128 + signal)
+        self.signalled().map(|signal| 128 + signal)
     }
 
     /// For the loops of built-ins: Err once the user pressed ^C.
@@ -148,14 +168,40 @@ impl Job {
         if self.is_cancelled() { Err(cancelled()) } else { Ok(()) }
     }
 
-    /// A program took the ^C and went on, or ended in its own way: the line goes on too.
+    /// The signal that ends it.
+    pub fn signalled(&self) -> Option<i32> {
+        Some(self.ending.load(SeqCst)).filter(|&signal| signal != 0)
+    }
+
+    /// A program took the ^C and went on, or ended in its own way: the line goes on too, unless there is a trap for that.
     pub fn resume(&self) {
-        if self.ending.load(SeqCst) == libc::SIGINT {
-            self.root().all(&mut |job, _| {
-                let _ = job.ending.compare_exchange(libc::SIGINT, 0, SeqCst, SeqCst);
-            });
+        if self.signalled() == Some(libc::SIGINT) && !self.takes(libc::SIGINT) {
+            self.go_on(libc::SIGINT);
         }
         self.answer();
+    }
+
+    /// The signal ended only what ran when it came. After ^C that is so for the whole line.
+    pub fn go_on(&self, signal: i32) {
+        let job = if signal == libc::SIGINT { self.root() } else { self };
+        job.all(&mut |job, _| {
+            let _ = job.ending.compare_exchange(signal, 0, SeqCst, SeqCst);
+        });
+        self.answer();
+    }
+
+    pub fn trapped(&self) -> Trapped {
+        self.state.lock().unwrap().trapped
+    }
+
+    pub fn trap(&self, trapped: Trapped) {
+        self.state.lock().unwrap().trapped = trapped;
+    }
+
+    /// Whether there is a trap for the signal.
+    pub fn takes(&self, signal: i32) -> bool {
+        let Trapped { ignored, handled } = self.trapped();
+        Trapped::has(ignored | handled, signal)
     }
 
     /// Says whether a program is all there is to it. Only the first call counts.
@@ -225,6 +271,9 @@ impl Job {
     pub fn signal(&self, signal: i32) {
         let ends = !matches!(signal, 0 | libc::SIGCHLD | libc::SIGCONT | libc::SIGWINCH | libc::SIGTSTP | libc::SIGSTOP);
         self.all(&mut |job, state| {
+            if Trapped::has(state.trapped.ignored, signal) {
+                return;
+            }
             if ends {
                 job.ending.store(signal, SeqCst);
             }

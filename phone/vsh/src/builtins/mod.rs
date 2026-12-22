@@ -16,6 +16,7 @@ mod xargs;
 
 pub use regex::{Regex, literal};
 pub use script::ALWAYS;
+pub use session::signal_name;
 pub use test::{BINARY_TESTS, is_unary_test, test_word, test_words};
 
 use crate::bytes::encode;
@@ -52,6 +53,11 @@ pub fn names() -> impl Iterator<Item = &'static str> {
 fn is_of_the_shell(name: &str) -> bool {
     let programs = ["env", "sh", "which", "sleep", "date", "uname", "hostname", "uptime", "id", "clear", "reset"];
     session::BUILTINS.iter().chain(script::BUILTINS).any(|builtin| builtin.name == name) && !programs.contains(&name)
+}
+
+/// Whether no system has it as a program.
+fn is_only_of_the_shell(name: &str) -> bool {
+    is_of_the_shell(name) && !["[", "echo", "false", "kill", "printf", "pwd", "test", "true"].contains(&name)
 }
 
 /// One run of a built-in.
@@ -96,10 +102,16 @@ fn run_here(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: 
     let result = (builtin.run)(&mut call).and_then(|status| call.out.flush().map(|()| status));
     // The program of the same name may know what the one in the shell does not.
     if matches!(&result, Err(error) if error.kind() == ErrorKind::Unsupported) && call.shell.has_program(call.name) {
+        // The phone takes an empty path for the folder that a program is in, which is its root.
+        if call.args.iter().any(String::is_empty) && files::BUILTINS.iter().any(|builtin| builtin.name == call.name) {
+            call.complain("an empty name, and options that the shell does not know: nothing is done");
+            return 1;
+        }
         return call.shell.fresh().external(words, call.io);
     }
     let status = match result {
-        _ if call.io.job.is_cancelled() => call.io.job.cancelled_status().unwrap_or(0),
+        // `kill $$` itself has done well.
+        _ if call.io.job.is_cancelled() && builtin.name != "kill" => call.io.job.cancelled_status().unwrap_or(0),
         Ok(status) => status.max(call.failed as i32),
         // Whoever read this has gone: SIGPIPE says nothing, and ends a program or the shell itself.
         Err(error) if error.kind() == ErrorKind::BrokenPipe && !call.shell.traps.pipe => {

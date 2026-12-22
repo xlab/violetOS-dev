@@ -36,7 +36,7 @@ fn characters() {
         ("echo 'some  words, here' | tr -cs 'A-Za-z' '[\\n*]'; echo abcdef | tr a-f '[x*3]y'; echo abcdef | tr a-f '[x*]z'; echo 'aa  bb' | tr -cs 'a-z\\n'", 0,
             "some\nwords\nhere\nxxxyyy\nxxxxxz\naa bb\n"),
         // What is not UTF-8 stays as it is, and a byte can be named.
-        ("printf 'a\\351\\303\\251' | tr $'\\351' e | xxd -p; printf 'a\\351b' | { read -d $'\\351' x; echo $x; cat; }", 0, "6165c3a9\na\nb"),
+        ("printf 'a\\351\\303\\251' | tr $'\\351' e | xxd | cut -c 11-19; printf 'a\\351b' | { read -d $'\\351' x; echo $x; cat; }", 0, "6165 c3a9\na\nb"),
         ("printf 'a\\377b' | tr ab xy | xxd; printf 'a\\303\\251b\\377' | tr -d '\\200-\\377'; printf ' caf\\303\\251\\n' | tr \u{e9} e; printf 'a\\tb \\1c' | tr -cd '[:graph:]'", 0,
             "00000000: 78ff 79                                  x.y\nab cafe\nabc"),
         ("tr z-a x; tr '[:foo:]' x; tr '[x*]' y; tr a", 1,
@@ -56,7 +56,7 @@ fn options_given_more_than_once() {
             "e\na:3:x\nc:2:x\nd::x\nb:1:y\na  z\nb y\na 1\na 2\n"),
         ("printf '10.1.2\\n9.1.1\\n-3\\n' | sort -n; printf 'b\\n_\\nA\\n' | sort -f; sort -k0 s", 1, "-3\n9.1.1\n10.1.2\nA\nb\n_\nsort: fields are counted from 1\n"),
         ("mkdir d; head -c 30 /dev/zero > d/x; head -c 3000 /dev/zero > d/y; find d -type f -size +20c -size -1k; find d -type f -type d", 0, "d/x\n"),
-        ("printf 'a:b:c\\n' | cut -d: -f1 -f3 2> /dev/null | grep -cx c; h() { :; }; alias a=b; unalias ll la; compgen -A function -A alias", 0, "0\na\nh\n"),
+        ("printf 'a:b:c\\n' | cut -d: -f1 -f3 2> /dev/null | grep -cx c; h() { :; }; alias a=b; compgen -A function -A alias", 0, "0\na\nh\n"),
         ("echo -e -E 'a\\tb'; echo -E -e 'a\\tb'; seq 5 | head -n 1 -n 2; seq 5 | head -c 3 -n1", 0, "a\\tb\na\tb\n1\n2\n1\n"),
     ]);
 }
@@ -110,7 +110,9 @@ fn searching() {
         ("grep two d/f; grep -c two d/f d/e/g; grep -il TWO d/f d/e/g", 0, "Two two\nd/f:1\nd/e/g:1\nd/f\nd/e/g\n"),
         ("grep -rn two d", 0, "d/e/g:1:two\nd/f:2:Two two\nd/z matches, and is not text\n"),
         ("grep -on 'o\\{0,1\\}[nt]' d/f", 0, "1:on\n2:t\n3:t\n"),
-        ("grep -E 'one|three' d/f | grep -F -e e. ; echo $?; grep '(' d/f; grep -E '(' d/f 2> /dev/null; echo $?", 0, "1\n1\n"),
+        ("grep -E 'one|three' d/f | grep -F -e e. ; echo $?; grep '(' d/f; grep -E '(' d/f 2> /dev/null; echo $?; grep one nofile d/f; echo $?; grep -q one d/f nofile; echo $?", 0,
+            "1\n2\nd/f:one\n2\n0\ngrep: nofile: No such file or directory\ngrep: nofile: No such file or directory\n"),
+        ("grep -o '^.' <<< é; grep -c '^...$' <<< $'a\\xe9b'; grep -o 'x.*' <<< $'\\xe9\\xe9x\\xe9' | xxd | cut -c 11-17; [[ a日c =~ ^a(.)c$ ]] && echo ${BASH_REMATCH[1]}; grep -ci É <<< é", 0, "é\n1\n78e9 0a\n日\n1\n"),
         ("grep -w tw d/f; echo two-tw | grep -wo tw; grep -vc e d/f", 0, "tw\n1\n"),
         ("find d; find d -type f -name 'f*'; find d -maxdepth 1 -type d; find . -iname 'E*' -type d", 0, "d\nd/e\nd/e/g\nd/f\nd/z\nd/f\nd\nd/e\n./d/e\n"),
         ("find d ! -type d -name '[gz]' | sort", 0, "d/e/g\nd/z\n"),
@@ -172,7 +174,7 @@ fn session() {
     check("session", &[
         ("cd nowhere; cd /usr/./bin/..; pwd; cd - > /dev/null; cd -", 0, "/usr\n/usr\ncd: nowhere: No such file or directory\n"),
         ("alias hi='echo hello |'; alias hi; unalias hi; hi", 127, "alias hi='echo hello |'\nhi: not found\n"),
-        ("which cd cat; which nosuch", 1, "cd: in the shell\ncat: in the shell\n"),
+        ("which export; which cat nosuch", 1, "/bin/cat\n"),
         ("TZ=UTC0 date +%Z; TZ=CET-1 date +%z", 0, "UTC\n+0100\n"),
         ("sleep 0.01 && echo ok; sleep 0s", 0, "ok\n"),
         ("printf 'a b  c\\nrest\\n' | { read x y; echo \"$y,$x\"; cat; }", 0, "b  c,a\nrest\n"),
@@ -203,8 +205,9 @@ fn what_a_shell_reads_back() {
         ("declare +x A; env | grep -c ^A=; echo $A; declare -i n=3; n=2+2; declare +i n; n=$n+4; echo $n; r=1; declare +r r; r=2; echo $r", 0, "0\nx; echo no\n4+4\n2\n"),
         ("readonly R=1 S; readonly -p | grep ' [ARS]='; declare -x | grep ' [ARSn]='; readonly R; declare -x R; env | grep ^R=; declare +x R; declare +r R", 1,
             "declare -r R=1\ndeclare -r S=''\nR=1\ndeclare: R is readonly\n"),
-        ("declare +a A; readonly -f A; local; export -n NO; echo ${NO-unset}; f() { local; }; f", 1,
-            "unset\ndeclare: no option +a\nreadonly: no option -f\nlocal: is only for functions\nlocal: needs a NAME; declare shows all\n"),
+        ("declare +a A; readonly -f A; local; export -n NO; echo ${NO-unset}; f() { local; local b a=1; local; }; f", 0,
+            "unset\ndeclare -- a=1\ndeclare -- b\ndeclare: no option +a\nreadonly: no option -f\nlocal: is only for functions\n"),
+        ("f() { local -; set -f; echo $- *; }; touch q; f; echo $- q*; x=5; declare -a x; x+=(6); y=6; declare -A y; echo ${x[@]} ${y[0]}; export QQ RQ; QQ=1; env | grep '^[QR]Q='", 0, "fhB *\nhB q\n5 6 6\nQQ=1\n"),
         ("alias a=\"it's\" 'b;c=d'; alias -- -x=y; alias a -- -x > g; cat g; unalias a; . ./g; alias a", 0, "alias a='it'\\''s'\nalias -- -x='y'\nalias a='it'\\''s'\nalias: b;c is not a name\n"),
         ("trap 'echo \"bye\"' EXIT; trap -p EXIT > t; trap -p ERR; trap 0; trap -p; . ./t; trap - EXIT; cat t; trap -x EXIT", 1, "trap -- 'echo \"bye\"' EXIT\ntrap: no option -x\n"),
     ]);
@@ -216,5 +219,28 @@ fn reading_a_part() {
         ("printf 'hello world\\nmore' | { read -N 12 a b; echo \"[$a][$b]\"; read -N 9; echo $? $REPLY; }", 0, "[hello world\n][]\n1 more\n"),
         ("printf 'x\\ny\\n' > f; { read -t 0 && read a; read b; echo $a $b; } < f; sleep 0.5 | { read -t 0; echo $?; }", 0, "x y\n1\n"),
         ("printf -vx '%s-' 1 2; printf -v y -- %s z; echo $x$y", 0, "1-2-z\n"),
+    ]);
+}
+
+/// What scripts do that bash runs, and this did not.
+#[test]
+fn as_bash_has_it() {
+    check("bash", &[
+        ("echo '#!/bin/sh' > x; chmod +x x; which ./x; command -v ./x ./nosuch cat; type ./x; $(which echo) a", 0, "./x\n./x\ncat\n./x is ./x\na\n"),
+        ("mkdir -p a b; cd a; pushd ../b; dirs -v; pushd +1; popd; pushd; popd -0; dirs; popd; dirs -c", 0,
+            "~/b ~/a\n 0  ~/b\n 1  ~/a\n~/a ~/b\n~/b\n~/b\npushd: no other folder\npopd: no other folder\npopd: no other folder\n"),
+        ("hash; hash cat eval; hash -r; hash nosuch", 1, "hash: nosuch: not found\n"),
+        ("set - a b; echo $#; set -; echo $#; set --; mkdir -p p; echo 'echo sourced $1' > p/in_path; PATH=$PWD/p:$PATH; . in_path x", 0, "2\n2\nsourced x\n"),
+        ("printf 'a[b]:c' | tr -d '[:]'; tr '[:nosuch:]' x < /dev/null", 1, "abctr: no such class: [:nosuch:]\n"),
+        ("touch p && touch p/ && echo ok; echo x > h/; echo a > m; mv m m; mv m ./m; cat m", 0,
+            "ok\na\nh/: is a directory\nmv: m: is that file already\nmv: m: is that file already\n"),
+        ("printf '9007199254740993\\n-10\\n9007199254740992\\n1.50\\n01.5\\n-9\\n-0\\nx\\n' | sort -nu", 0, "-10\n-9\n-0\n1.50\n9007199254740992\n9007199254740993\n"),
+        ("n=(1 2 3); printf -v 'n[1]' x; read 'n[2]' <<< y; echo ${n[@]}; printf 'éàb' | { read -n1 x; read -N2 y; echo $x $y; }", 0, "1 x y\né àb\n"),
+        ("[ ! -a / ] && [ ! -o errexit ] && [ '' -o x ] && ! [ '' -a x ] && shopt -s nullglob && [ a = a ] && echo [ no*thing ]; shopt -u nullglob", 0, "[ ]\n"),
+        ("x=\"it's\" y='a b' z=$'a\\nb'; echo ${x@Q} \"${y@Q}\" ${z@Q} ${x@U} ${x@u}; e='a\\tb'; echo \"${e@E}\"; n=x; echo ${!n@Q}", 0, "'it'\\''s' 'a b' $'a\\nb' IT'S It's\na\tb\n'it'\\''s'\n"),
+        ("if false; then ${x!}; ${x@Z}; fi; echo ${x^^a}\necho on; echo \"${x!\"}\"}\"", 1, "on\n${x^^a} is not supported\n${x!\"}\"} is not supported\n"),
+        ("env -u HOME sh -c 'echo ${HOME-none}'; uptime -p | grep -c minute", 0, "none\n1\n"),
+        // The phone would take an empty path for its root.
+        ("rm -rv ''; echo $?", 0, "1\nrm: an empty name, and options that the shell does not know: nothing is done\n"),
     ]);
 }

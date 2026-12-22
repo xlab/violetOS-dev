@@ -60,6 +60,10 @@ pub enum Change {
     Replace { every: bool, edge: Option<char>, pattern: Word, with: Word },
     Slice { from: Word, length: Option<Word> },
     Case { upper: bool, every: bool },
+    /// `${name@Q}`: `Q`, `E`, `U`, `u`, `L`.
+    As(char),
+    /// What it says means nothing. An error only once it is asked for: `if` may lead around it.
+    Unknown(String),
 }
 
 impl Parameter {
@@ -194,11 +198,13 @@ pub struct Redirect {
 pub enum Target {
     Read(Word),
     Write(Word),
+    /// `>|`: also after `set -C`.
+    Over(Word),
     Append(Word),
     /// `2>&1`
     Same(u8),
-    /// `>&$name`: what the word stands for says which of these it is. `both`: no number is before it, so a name is a
-    /// file for 1 and 2.
+    /// `>&$name`: what the word stands for says which of these it is. `both`: it is about 1, so a name is a file for 1
+    /// and 2.
     Named { word: Word, both: bool },
     /// `2>&-`
     Close,
@@ -229,7 +235,7 @@ fn deeper(nested: usize) -> Result<usize, Error> {
 }
 
 pub fn parse(text: &str, aliases: &Aliases) -> Result<List, Error> {
-    parse_nested(1, text, aliases).map(|(list, _)| list)
+    parse_nested(1, text, false, aliases).map(|(list, _)| list)
 }
 
 /// What a line must have in it to complete the text before it, as far as that is known.
@@ -251,21 +257,21 @@ impl Missing {
     }
 }
 
-/// The lines of a script from `line` on, which may not be complete.
-pub fn parse_begun(line: usize, text: &str, aliases: &Aliases) -> Result<List, (Error, Missing)> {
+/// The lines of a script from `line` on, which may not be complete. `last`: there are no more.
+pub fn parse_begun(line: usize, text: &str, last: bool, aliases: &Aliases) -> Result<List, (Error, Missing)> {
     let text: Vec<char> = text.chars().collect();
     let mut lexer = Lexer::new(&text);
-    lexer.line = line;
+    (lexer.line, lexer.whole) = (line, last);
     let tokens = lexer.tokens().map_err(|error| (error, lexer.missing.take().unwrap_or(Missing::Anything)))?;
     let mut parser = Parser::new(tokens, (line, &text), aliases, lexer.nested);
     parser.all().map_err(|error| (error, parser.closing.map_or(Missing::Anything, Missing::Word)))
 }
 
-/// With how deep it is nested.
-fn parse_nested(line: usize, text: &str, aliases: &Aliases) -> Result<(List, usize), Error> {
+/// With how deep it is nested. `whole`: nothing will be added to the text.
+fn parse_nested(line: usize, text: &str, whole: bool, aliases: &Aliases) -> Result<(List, usize), Error> {
     let text: Vec<char> = text.chars().collect();
     let mut lexer = Lexer::new(&text);
-    lexer.line = line;
+    (lexer.line, lexer.whole) = (line, whole);
     parse_tokens(lexer.tokens()?, (line, &text), aliases, lexer.nested)
 }
 
@@ -287,8 +293,15 @@ pub struct Script<'a> {
 
 impl<'a> Script<'a> {
     pub fn new(text: &'a [char]) -> Script<'a> {
+        let mut lexer = Lexer::new(text);
+        lexer.whole = true;
         // As if a line had just ended: the first one is not read yet either.
-        Script { lexer: Lexer::new(text), place: Place::start(None), tokens: vec![(Token::Newline, 0)], line: (0, 1) }
+        Script { lexer, place: Place::start(None), tokens: vec![(Token::Newline, 0)], line: (0, 1) }
+    }
+
+    /// The end mark that a here-document in the last commands was without, up to the end of the script.
+    pub fn unended(&mut self) -> Option<String> {
+        self.lexer.unended.take()
     }
 
     /// Whether nothing but blanks follows.
@@ -1016,9 +1029,6 @@ mod tests {
             ("a <>b", "<>"),
             ("a > >(b)", ">( )"),
             ("a >(b)", ">( )"),
-            ("echo ${x@Q}", "${x@Q}"),
-            ("echo ${!x@Q}", "${!x@Q}"),
-            ("echo ${x^^a}", "${x^^a}"),
             ("ls *.+(a|b)", "a pattern with ( )"),
             ("[[ a == @(a|b) ]]", "a pattern with ( )"),
             ("select a in b; do c; done", "select"),
@@ -1034,7 +1044,7 @@ mod tests {
             "case a in b) c;;", "f() {", "f()", "[[ a", "[[ a &&\n", "((1 +", "a=(b\n", "echo $(case a in b) c", "echo $((1", "echo $'a"] {
             assert_eq!(error(text), Error::Incomplete, "{text}");
         }
-        for text in ["a | | b", "; a", "a && ;", "fi", "a )", "if ; then b; fi", "for 1 in a; do b; done", "a > ;", "${x!}", "while a; do done",
+        for text in ["a | | b", "; a", "a && ;", "fi", "a )", "if ; then b; fi", "for 1 in a; do b; done", "a > ;", "while a; do done",
             "if a; then fi", "[[ a b ]]", "[[ -f a -a b ]]", "f() a", "a=(b;c)", "case a in b c) d;; esac", "a (b)", "a b=(c)"] {
             assert!(matches!(error(text), Error::Syntax(_)), "{text}");
         }

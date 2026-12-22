@@ -234,8 +234,8 @@ impl Tty {
 
     // ---------------------------------------------------------------- commands
 
-    /// At most one cooked line, as a tty gives it; 0 at ^D. Err when `stop` says so.
-    pub fn read(&self, out: &mut [u8], stop: impl Fn() -> bool) -> io::Result<usize> {
+    /// At most one cooked line, as a tty gives it; 0 at ^D. Err when `stop` says so, or at `until`.
+    pub fn read(&self, out: &mut [u8], until: Option<Instant>, stop: impl Fn() -> bool) -> io::Result<usize> {
         let mut state = self.lock();
         loop {
             if !state.ready.is_empty() {
@@ -252,7 +252,11 @@ impl Tty {
             if stop() {
                 return Err(cancelled());
             }
-            state = self.changed.wait(state).unwrap();
+            state = match until.map(|until| until.saturating_duration_since(Instant::now())) {
+                None => self.changed.wait(state).unwrap(),
+                Some(Duration::ZERO) => return Err(io::ErrorKind::TimedOut.into()),
+                Some(time) => self.changed.wait_timeout(state, time).unwrap().0,
+            };
         }
     }
 
@@ -460,7 +464,7 @@ mod tests {
 
     fn line(tty: &Tty) -> String {
         let mut buffer = [0; 100];
-        let count = tty.read(&mut buffer, || true).unwrap();
+        let count = tty.read(&mut buffer, None, || true).unwrap();
         String::from_utf8(buffer[..count].to_vec()).unwrap()
     }
 
@@ -473,7 +477,7 @@ mod tests {
         tty.typed(b"second\rthird");
         assert_eq!(line(&tty), "ac one \n");
         assert_eq!(line(&tty), "second\n");
-        assert!(tty.read(&mut [0; 9], || true).is_err(), "a line not ended yet is not readable");
+        assert!(tty.read(&mut [0; 9], None, || true).is_err(), "a line not ended yet is not readable");
         tty.typed(b"\x04");
         assert_eq!(line(&tty), "third");
         tty.typed(b"\x04");
@@ -509,7 +513,7 @@ mod tests {
         tty.typed(b"yes\rno\x03");
         assert!(job.is_cancelled());
         assert_eq!(shown(&outbox), "yes\r\nno^C");
-        assert!(tty.read(&mut [0; 9], || job.is_cancelled()).is_err());
+        assert!(tty.read(&mut [0; 9], None, || job.is_cancelled()).is_err());
     }
 
     #[test]
@@ -581,7 +585,7 @@ mod tests {
         tty.close();
         assert!(job.is_cancelled());
         assert!(tty.write(b"x", None).is_err());
-        assert_eq!(tty.read(&mut [0; 4], || false).unwrap(), 0);
+        assert_eq!(tty.read(&mut [0; 4], None, || false).unwrap(), 0);
         assert!(matches!(tty.keys(None), Keys::Closed));
     }
 }

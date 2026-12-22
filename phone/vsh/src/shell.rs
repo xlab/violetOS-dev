@@ -9,13 +9,13 @@ use crate::bytes::{decode, encode, from_os, to_os};
 use crate::parse::escape::quote;
 use crate::glob::{self, characters};
 use crate::history::History;
-use crate::job::{Job, Process, know};
+use crate::job::{Job, Process, Trapped, know};
 use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Script, Simple, TOO_DEEP, Target, Value, Word, parse_begun};
 use crate::stack;
 use crate::standalone::Request;
 use crate::streams::{End, Input, Output, Streams, descriptor, pipe, read_line};
 use crate::tty::Tty;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -112,6 +112,8 @@ pub struct Options {
     pub allexport: bool,
     /// `-E`: `trap ... ERR` is for functions too.
     pub errtrace: bool,
+    /// `-C`: `>` leaves a file that is there alone.
+    pub noclobber: bool,
     /// A pattern that matches nothing is no word.
     pub nullglob: bool,
     /// Patterns match names that begin with a dot.
@@ -120,6 +122,8 @@ pub struct Options {
     pub globstar: bool,
     /// `-e` is for `$(...)` too.
     pub inherit_errexit: bool,
+    /// Aliases mean something: where somebody types, and in `sh`, but not in `bash`.
+    pub expand_aliases: bool,
 }
 
 impl Options {
@@ -132,6 +136,7 @@ impl Options {
             'n' => self.noexec = on,
             'a' => self.allexport = on,
             'E' => self.errtrace = on,
+            'C' => self.noclobber = on,
             // How it is here anyway, or about what a phone does not have.
             'b' | 'h' | 'm' | 'p' | 'v' | 'B' | 'H' | 'P' | 'T' => {}
             _ => return Err(format!("no option -{letter}")),
@@ -153,6 +158,7 @@ impl Options {
             "noexec" => 'n',
             "allexport" => 'a',
             "errtrace" => 'E',
+            "noclobber" => 'C',
             "braceexpand" | "emacs" | "functrace" | "hashall" | "histexpand" | "history" | "interactive-comments" | "monitor" | "notify" | "physical"
             | "posix" | "verbose" | "vi" => 'h',
             _ => return Err(format!("no option {name}")),
@@ -171,6 +177,7 @@ impl Options {
             "noexec" => self.noexec,
             "allexport" => self.allexport,
             "errtrace" => self.errtrace,
+            "noclobber" => self.noclobber,
             "braceexpand" | "hashall" | "interactive-comments" => true,
             _ => false,
         }
@@ -183,6 +190,7 @@ impl Options {
             "dotglob" => &mut self.dotglob,
             "globstar" => &mut self.globstar,
             "inherit_errexit" => &mut self.inherit_errexit,
+            "expand_aliases" => &mut self.expand_aliases,
             _ => return None,
         })
     }
@@ -190,7 +198,7 @@ impl Options {
     /// `$-`
     pub fn letters(&self, interactive: bool) -> String {
         let all = [('a', self.allexport), ('e', self.errexit), ('f', self.noglob), ('h', true), ('i', interactive), ('n', self.noexec)];
-        let more = [('u', self.nounset), ('x', self.xtrace), ('B', true), ('E', self.errtrace)];
+        let more = [('u', self.nounset), ('x', self.xtrace), ('B', true), ('C', self.noclobber), ('E', self.errtrace)];
         all.into_iter().chain(more).filter(|(_, on)| *on).map(|(letter, _)| letter).collect()
     }
 }
@@ -214,6 +222,14 @@ pub struct Call {
     pub name: String,
     /// What its `local` hides.
     hidden: Hidden,
+    /// After `local -`: the options it was called with.
+    pub options: Option<Options>,
+}
+
+impl Call {
+    pub fn locals(&self) -> impl Iterator<Item = &str> {
+        self.hidden.iter().map(|(name, _)| name.as_str())
+    }
 }
 
 /// The commands of `trap`, and what else is done at the end. A subshell has none of its parent's, but takes no notice
@@ -222,6 +238,12 @@ pub struct Call {
 pub struct Traps {
     pub exit: Option<String>,
     pub error: Option<String>,
+    /// By number. No commands: nothing takes any notice of the signal.
+    pub signals: BTreeMap<i32, String>,
+    /// Those of the shell that this one is a subshell of, as `trap -p` shows them until this one has some.
+    pub outer: Vec<(String, String)>,
+    /// What the job did with signals before this shell changed that, for when this one ends.
+    before: Option<Trapped>,
     /// `trap '' PIPE`: writing where nobody reads any more is an error, not the end.
     pub pipe: bool,
     /// The mode of the whole process before this shell changed it, for when this one ends.
@@ -230,7 +252,28 @@ pub struct Traps {
 
 impl Clone for Traps {
     fn clone(&self) -> Traps {
-        Traps { pipe: self.pipe, ..Traps::default() }
+        let signals = self.signals.iter().filter(|(_, commands)| commands.is_empty()).map(|(signal, _)| (*signal, String::new())).collect();
+        Traps { signals, outer: self.list(), pipe: self.pipe, ..Traps::default() }
+    }
+}
+
+impl Traps {
+    /// (the name of the signal, its commands)
+    pub fn list(&self) -> Vec<(String, String)> {
+        if !self.outer.is_empty() {
+            return self.outer.clone();
+        }
+        let some = |name: &str, commands: &Option<String>| commands.as_ref().map(|commands| (name.to_string(), commands.clone()));
+        let signals = self.signals.iter().map(|(signal, commands)| (format!("SIG{}", builtins::signal_name(*signal)), commands.clone()));
+        some("EXIT", &self.exit).into_iter().chain(signals).chain(some("ERR", &self.error)).collect()
+    }
+
+    fn trapped(&self) -> Trapped {
+        let mut trapped = Trapped::default();
+        for (signal, commands) in &self.signals {
+            Trapped::add(if commands.is_empty() { &mut trapped.ignored } else { &mut trapped.handled }, *signal);
+        }
+        trapped
     }
 }
 
@@ -244,6 +287,8 @@ pub struct Shell {
     pub options: Options,
     /// Somebody types the commands.
     pub interactive: bool,
+    /// They were given with `-c`.
+    pub given: bool,
     pub traps: Traps,
     /// `$0`, `$1` ...
     pub arguments: Vec<String>,
@@ -266,8 +311,12 @@ pub struct Shell {
     depth: usize,
     /// Of the command that runs, in its script.
     pub line: usize,
-    /// The commands of `trap ... ERR` run: the line stays that of the failure.
-    trapped: bool,
+    /// The commands of a trap run: the line stays that where it was, and `exit` ends with the status from before.
+    trapped: Option<i32>,
+    /// Of `pushd`: the folders to go back to, the last one first.
+    pub folders: Vec<String>,
+    /// Names that `export` was given before they had a value.
+    pub promised: BTreeSet<String>,
     /// When `$SECONDS` was 0.
     pub started: Instant,
     /// What `<(...)` wrote for the commands that run now.
@@ -289,9 +338,10 @@ impl Shell {
             cwd: if Path::new(&to_os(home)).is_dir() { home.into() } else { "/".into() },
             variables: BTreeMap::new(),
             functions: BTreeMap::new(),
-            aliases: Aliases::from([("ll".into(), "ls -l".into()), ("la".into(), "ls -la".into())]),
+            aliases: Aliases::new(),
             options: Options::default(),
             interactive: false,
+            given: false,
             traps: Traps::default(),
             arguments: vec!["vsh".into()],
             status: 0,
@@ -305,7 +355,9 @@ impl Shell {
             place: Place::Aside,
             depth: 0,
             line: 1,
-            trapped: false,
+            trapped: None,
+            folders: Vec::new(),
+            promised: BTreeSet::new(),
             started: Instant::now(),
             files: Vec::new(),
             family: Family::default(),
@@ -333,7 +385,10 @@ impl Shell {
         if let Some(path) = self.variables.get("PATH") {
             shell.variables.insert("PATH".into(), path.clone());
         }
-        (shell.cwd, shell.depth, shell.background, shell.traps) = (self.cwd.clone(), self.depth, self.background.clone(), self.traps.clone());
+        if !self.variables.get("HOME").is_some_and(|home| home.exported) {
+            shell.variables.remove("HOME");
+        }
+        (shell.cwd, shell.depth, shell.background, shell.traps) = (self.cwd.clone(), self.depth, self.background.clone(), Traps { outer: Vec::new(), ..self.traps.clone() });
         (shell.place, shell.processes) = (self.place_of_a_subshell(), self.processes.clone());
         shell
     }
@@ -346,6 +401,7 @@ impl Shell {
     /// Runs a script in this fresh shell. `kill` takes it for a process.
     pub fn run_apart(mut self, request: Request, io: &Streams) -> i32 {
         let mut io = Streams { job: io.job.within(false), ..io.clone() };
+        io.job.trap(self.traps.trapped());
         let _known = io.job.known(&self.tty);
         self.processes.push(io.job.number);
         request.run(&mut self, &mut io)
@@ -387,7 +443,11 @@ impl Shell {
 
     /// The one that reads what is typed. What ends another shell ends only a line of it.
     pub fn is_typed_into(&self) -> bool {
-        self.interactive && self.family.0.len() == 1
+        self.interactive && !self.is_subshell()
+    }
+
+    pub fn is_subshell(&self) -> bool {
+        self.family.0.len() > 1
     }
 
     /// Absolute: the process has one working directory for every pane, so nothing relies on it. An empty name is
@@ -408,6 +468,56 @@ impl Shell {
         path
     }
 
+    /// `exit` in a trap ends with this.
+    pub fn status_before_traps(&self) -> i32 {
+        self.trapped.unwrap_or(self.status)
+    }
+
+    /// Runs the commands of a trap, after which `$?` is what it was.
+    fn run_trap(&mut self, commands: &str, status: i32, io: &mut Streams) {
+        let before = self.trapped.replace(status);
+        self.status = status;
+        self.before(true, |shell| shell.include(commands, io));
+        (self.trapped, self.status) = (before, status);
+    }
+
+    /// The traps for signals have changed.
+    pub fn changed_traps(&mut self, io: &Streams) {
+        self.traps.before.get_or_insert(io.job.trapped());
+        io.job.trap(self.traps.trapped());
+    }
+
+    /// Whether the process that this is belongs to this shell alone.
+    pub fn is_the_process(&self) -> bool {
+        self.processes.len() == 1 && !self.is_subshell()
+    }
+
+    /// Whether a signal ended the job. One that there is a trap for ends only the command that ran then: here its
+    /// commands run, and what follows goes on.
+    fn is_ended(&mut self, io: &mut Streams) -> bool {
+        let Some(signal) = io.job.signalled() else { return false };
+        let Some(commands) = self.traps.signals.get(&signal).filter(|commands| !commands.is_empty()).cloned() else { return true };
+        // Not again while they run: `trap 'kill 0' TERM`
+        let mut trapped = self.traps.trapped();
+        Trapped::add(&mut trapped.ignored, signal);
+        io.job.trap(trapped);
+        io.job.go_on(signal);
+        self.run_trap(&commands, self.status, io);
+        io.job.trap(self.traps.trapped());
+        false
+    }
+
+    /// Whether nothing that follows runs.
+    fn stops(&mut self, io: &mut Streams) -> bool {
+        self.is_ended(io) || self.leave.is_some()
+    }
+
+    /// Those that mean something now.
+    pub fn known_aliases(&self) -> &Aliases {
+        static NONE: Aliases = Aliases::new();
+        if self.options.expand_aliases { &self.aliases } else { &NONE }
+    }
+
     pub fn complain(&self, io: &Streams, text: &str) {
         let _ = io.err.write(&encode(&format!("{text}\n")), None);
     }
@@ -424,8 +534,12 @@ impl Shell {
         let text: Vec<char> = text.chars().collect();
         let mut script = Script::new(&text);
         let mut status = 0;
-        while self.leave.is_none() && !io.job.is_cancelled() {
-            match script.next(&self.aliases) {
+        while !self.stops(io) {
+            let next = script.next(self.known_aliases());
+            if let Some(mark) = script.unended() {
+                self.complain(io, &format!("the text up to {mark} ends without it"));
+            }
+            match next {
                 Ok(None) => break,
                 Ok(_) if self.options.noexec => {}
                 Ok(Some(list)) => status = self.before(!script.is_over(), |shell| shell.run_lines(&list, io)),
@@ -446,7 +560,7 @@ impl Shell {
         let (mut text, mut line, mut next) = (String::new(), 1, 1);
         // Else a long function would be parsed again for each of its lines.
         let mut missing = Missing::Anything;
-        while self.leave.is_none() && !io.job.is_cancelled() {
+        while !self.stops(io) {
             let read = match read_line(&io.input, &io.job) {
                 Ok(read) => read,
                 Err(error) => {
@@ -464,7 +578,7 @@ impl Shell {
             if !may_be_complete {
                 continue;
             }
-            match parse_begun(line, text.strip_suffix('\n').unwrap_or(&text), &self.aliases) {
+            match parse_begun(line, text.strip_suffix('\n').unwrap_or(&text), read.is_empty(), self.known_aliases()) {
                 Ok(list) if !self.options.noexec => drop(self.before(true, |shell| shell.run_lines(&list, io))),
                 Ok(_) => {}
                 Err((Error::Incomplete, waits_for)) if !read.is_empty() => {
@@ -493,6 +607,7 @@ impl Shell {
                 self.leave = None;
             }
         }
+        self.is_ended(io);
         self.status
     }
 
@@ -506,9 +621,13 @@ impl Shell {
             // Also after ^C, which would end what it runs.
             let job = io.job.within(true);
             // For `trap 'kill 0' EXIT`
-            let _known = (self.family.0.len() == 1).then(|| know(self.process(), Process::Job(job.clone(), self.tty.clone())));
-            self.include(&commands, &mut Streams { job: job.clone(), ..io.clone() });
+            let _known = (!self.is_subshell()).then(|| know(self.process(), Process::Job(job.clone(), self.tty.clone())));
+            job.trap(self.traps.trapped());
+            self.run_trap(&commands, status, &mut Streams { job: job.clone(), ..io.clone() });
             status = job.cancelled_status().unwrap_or(status);
+        }
+        if let Some(trapped) = self.traps.before.take() {
+            io.job.trap(trapped);
         }
         if let Some(mode) = self.traps.umask.take() {
             unsafe { libc::umask(mode) };
@@ -520,10 +639,10 @@ impl Shell {
     /// `&mut`: `exec > file` changes where the commands after it write.
     pub fn run(&mut self, items: &[Item], io: &mut Streams) -> i32 {
         for (i, item) in items.iter().enumerate() {
-            if io.job.is_cancelled() || self.leave.is_some() {
+            if self.stops(io) {
                 break;
             }
-            if !self.trapped {
+            if self.trapped.is_none() {
                 self.line = item.line;
             }
             let more = i + 1 < items.len();
@@ -546,7 +665,7 @@ impl Shell {
         let last = item.rest.len();
         let mut status = self.guard(last > 0, |shell| shell.pipeline(&item.first, io));
         for (i, (and, pipeline)) in item.rest.iter().enumerate() {
-            if self.leave.is_some() || io.job.is_cancelled() {
+            if self.stops(io) {
                 break;
             }
             if (status == 0) == *and {
@@ -600,6 +719,7 @@ impl Shell {
             return self.too_deep(io);
         }
         let job = Job::new();
+        job.trap(Trapped { handled: 0, ..self.traps.trapped() });
         let status = Arc::new(Mutex::new(None));
         let number = self.jobs().iter().map(|job| job.number).max().unwrap_or(0) + 1;
         let (mut shell, item_) = (Shell { place: Place::Last, ..self.apart() }, Item { background: false, ..item.clone() });
@@ -648,9 +768,7 @@ impl Shell {
             return status;
         }
         if let Some(commands) = self.traps.error.clone().filter(|_| self.calls.is_empty() || self.options.errtrace) {
-            self.trapped = true;
-            self.guard(true, |shell| shell.include(&commands, io));
-            (self.trapped, self.status) = (false, status);
+            self.guard(true, |shell| shell.run_trap(&commands, status, io));
         }
         if self.options.errexit && self.leave.is_none() {
             self.leave = Some(Leave::Exit(status));
@@ -749,7 +867,7 @@ impl Shell {
             Body::If { arms, otherwise } => {
                 for (test, body) in arms {
                     let passed = self.guard(true, |shell| shell.run(&test.0, io)) == 0;
-                    if self.leave.is_some() || io.job.is_cancelled() {
+                    if self.stops(io) {
                         return Ok(self.status);
                     }
                     if passed {
@@ -804,6 +922,7 @@ impl Shell {
             if self.leave.is_none() {
                 status = self.run(&body.0, io);
             }
+            let ended = self.is_ended(io);
             match self.leave {
                 Some(Leave::Continue(1)) => self.leave = None,
                 Some(Leave::Continue(outer)) => self.leave = Some(Leave::Continue(outer - 1)),
@@ -814,7 +933,7 @@ impl Shell {
                 Some(Leave::Break(outer)) => self.leave = Some(Leave::Break(outer - 1)),
                 _ => {}
             }
-            if self.leave.is_some() || io.job.is_cancelled() {
+            if ended || self.leave.is_some() {
                 break;
             }
             go_on = more(self, io);
@@ -898,7 +1017,7 @@ impl Shell {
             *io = streams;
         }
         let io = redirected.as_mut().map_or(io, |(streams, _)| streams);
-        let status = io.job.cancelled_status().unwrap_or_else(|| self.invoke(&words, io));
+        let status = if self.stops(io) { io.job.cancelled_status().unwrap_or(self.status) } else { self.invoke(&words, io) };
         if let Some((streams, changed)) = redirected {
             outer.follow(streams, &changed);
         }
@@ -999,10 +1118,11 @@ impl Shell {
         let arguments = [&self.arguments[..1], &words[1..]].concat();
         let arguments = std::mem::replace(&mut self.arguments, arguments);
         let (line, loops) = (self.line, std::mem::take(&mut self.loops));
-        self.calls.push(Call { name: words[0].clone(), hidden: Hidden::new() });
+        self.calls.push(Call { name: words[0].clone(), hidden: Hidden::new(), options: None });
         let status = self.command(body, io);
         if let Some(call) = self.calls.pop() {
             self.put_back(call.hidden);
+            self.options = call.options.unwrap_or(std::mem::take(&mut self.options));
         }
         (self.arguments, self.line, self.loops) = (arguments, line, loops);
         self.returned(status)
@@ -1021,11 +1141,14 @@ impl Shell {
         for Redirect { fd, to } in redirects {
             let end = match to {
                 Target::Read(word) => {
-                    let name = self.text(word, io)?;
+                    let name = self.name_of_a_file(word, io)?;
                     Some(End::Input(self.reads(&name, &streams).map_err(|error| format!("{name}: {}", why(&error)))?))
                 }
-                Target::Write(word) | Target::Append(word) => {
-                    let name = self.text(word, io)?;
+                Target::Write(word) | Target::Over(word) | Target::Append(word) => {
+                    let name = self.name_of_a_file(word, io)?;
+                    if matches!(to, Target::Write(_)) && self.options.noclobber && self.path(&name).is_file() {
+                        return Err(format!("{name}: is there already, and set -C keeps it"));
+                    }
                     let output = self.writes(&name, matches!(to, Target::Append(_)), &streams);
                     Some(End::Output(output.map_err(|error| format!("{name}: {}", why(&error)))?))
                 }
@@ -1033,7 +1156,7 @@ impl Shell {
                 Target::Output(list) => Some(End::Input(Input::File(Arc::new(self.output(list, io)?)))),
                 Target::Same(from) => Some(streams.get(*from)?),
                 Target::Named { word, both } => {
-                    let name = self.text(word, io)?;
+                    let name = self.name_of_a_file(word, io)?;
                     self.named(&name, *both, &mut streams, &mut changed)?
                 }
                 Target::Close => None,
@@ -1042,6 +1165,16 @@ impl Shell {
             changed.push(*fd);
         }
         Ok((streams, changed))
+    }
+
+    /// The one word that is after a `>` or its like.
+    fn name_of_a_file(&mut self, word: &Word, io: &Streams) -> Result<String, String> {
+        let mut names = self.words(std::slice::from_ref(word), io)?;
+        match names.len() {
+            1 => Ok(names.remove(0)),
+            0 => Err("ambiguous redirect: the name is empty".into()),
+            _ => Err(format!("{}: ambiguous redirect", names.join(" "))),
+        }
     }
 
     /// What `>&NAME` stands for: a descriptor's number, with a `-` after it one that is closed then, or `-` alone.
@@ -1089,6 +1222,9 @@ impl Shell {
             return Ok(Output::Tty(self.tty.clone()));
         }
         let Some(number) = descriptor(name) else {
+            if name.ends_with('/') {
+                return Err(io::ErrorKind::IsADirectory.into());
+            }
             let mut options = OpenOptions::new();
             if append { options.append(true) } else { options.write(true).truncate(true) };
             return Ok(Output::File(Arc::new(options.create(true).open(self.path(name))?)));
@@ -1372,6 +1508,7 @@ mod tests {
             ("echo a\nselect x in y; do z; done\necho b", 2, "a\nselect is not supported\n"),
             ("echo a\necho 'b", 2, "a\nthe line is not complete\n"),
             ("if true; then\n  echo a; exit 3\nfi\n)) 'x `${", 3, "a\n"),
+            ("alias hi='echo no'\nhi; shopt -s expand_aliases\nunalias hi", 0, "hi: not found\n"),
             ("alias hi='echo hello'\nhi you; alias hi='echo again'; hi you\nhi; f() { echo f; }\nf; unalias hi\nhi", 127, "hello you\nhello you\nagain\nf\nhi: not found\n"),
             ("alias two='echo 1\necho 2'; echo 0\ntwo; echo 3\necho 4", 0, "0\n1\n2\n3\n4\n"),
             ("eval 'echo a\nfi\necho b'; echo $?; false; eval ''; echo $?; false; eval '# nothing'; echo $?; false; eval 'echo $?\n\n'", 0, "a\n2\n0\n0\n1\nunexpected fi\n"),
@@ -1438,6 +1575,33 @@ mod tests {
             ("while true; do exec > l; break; done 2> m; echo in; cat l >&2", 0, "in\n"),
             ("trap 'cat o >&2' EXIT; f() { exec > o; }; f; echo in", 0, "in\n"),
             ("sh -c 'exec > p; echo in'; echo out; cat p", 0, "out\nin\n"),
+        ]);
+    }
+
+    /// A signal ends what runs. Where there is a trap for it, what follows goes on.
+    #[test]
+    fn traps_for_signals() {
+        check("signals", &[
+            ("sh -c 'trap \"echo int\" INT; kill -INT $$; echo after $?; trap - INT; kill -INT $$; echo no'", 130, "int\nafter 0\n"),
+            ("sh -c 'trap \"echo term; exit\" term; (exit 3); kill $$; echo no'; echo $?; sh -c 'trap \"exit 5\" SIGHUP 10; trap \"echo end\" exit; kill -10 $$'", 5, "term\n0\nend\n"),
+            ("sh -c 'trap \"\" TERM INT; kill $$; (kill $$; kill -INT $$; echo in); echo on; trap - TERM; kill $$; echo no'", 143, "in\non\n"),
+            ("sh -c 'n=0; trap \"n=\\$((n + 1))\" USR1; while [ $n -lt 3 ]; do kill -USR1 $$; done; echo $n; trap \"break\" USR1; for i in 1 2; do kill -USR1 $$; echo no; done; echo out'", 0, "3\nout\n"),
+            ("sh -c 'trap \"echo a; kill 0; echo b\" TERM; { sleep 0.05; kill $$; } & sleep 60; echo $?'", 0, "a\nb\n143\n"),
+            ("sh -c 'trap \"echo cleaned; exit\" TERM; while :; do sleep 60; done' & sleep 0.1; kill $!; wait $!; echo $?", 0, "cleaned\n143\n"),
+            ("sh -c 'trap \"echo end\" EXIT; trap \"echo x\" INT; (trap \"echo y\" QUIT; trap); echo $(trap -p EXIT 2); trap -p TERM'", 0,
+                "trap -- 'echo y' SIGQUIT\ntrap -- 'echo end' EXIT trap -- 'echo x' SIGINT\nend\n"),
+            ("sh -c 'trap \"echo end\" EXIT; exec true'; sh -c 'trap \"echo end\" EXIT; exec nosuch'; echo $?; trap x NOSUCH 99", 1, "end\n127\nnosuch: not found\ntrap: no signal NOSUCH\n"),
+            ("trap 'exit' EXIT; false", 1, ""),
+        ]);
+        check("exit", &[("trap 'false; exit' EXIT; (exit 3)", 3, "")]);
+        check("exit", &[("trap 'true; f() { return; }; f; echo $?' EXIT; exit 4", 4, "0\n")]);
+    }
+
+    #[test]
+    fn files_that_are_there_stay() {
+        check("noclobber", &[
+            ("set -C; echo a > f; echo b > f; echo $? $-; echo c >| f; echo d >> f; echo e > /dev/null; cat f; set +o noclobber; echo g > f; cat f", 0,
+                "1 hBC\nc\nd\ng\nf: is there already, and set -C keeps it\n"),
         ]);
     }
 

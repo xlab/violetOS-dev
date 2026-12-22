@@ -320,7 +320,7 @@ mod tests {
             ("sh 2> /dev/null; echo $?", "1"),
             ("sh -c 'kill $$'; echo $?", "143"),
             ("sh -c 'kill 0'; echo $?", "143"),
-            ("sh -c $'set -u\\necho $a\\necho no' 2> /dev/null; echo $?", "1"),
+            ("sh -c $'set -u\\necho $a\\necho no' 2> /dev/null; echo $?", "127"),
         ] {
             page.send(DATA, 1, format!("{line}\r").as_bytes());
             let shown = page.until(1, PROMPT);

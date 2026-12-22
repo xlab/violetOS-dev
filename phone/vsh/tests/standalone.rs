@@ -134,3 +134,24 @@ fn ending_it_ends_what_it_runs() {
         assert!(started.elapsed() < Duration::from_secs(5), "{line}");
     }
 }
+
+/// A trap takes the signal each time it comes. One that is ignored is so by the programs too.
+#[test]
+fn traps_for_signals_from_outside() {
+    let line = "trap 'echo $n; n=$((n + 1)); [ $n -lt 3 ] || exit 7' TERM USR1; n=0; echo; while :; do /bin/sleep 61; done";
+    for signal in [libc::SIGTERM, libc::SIGUSR1] {
+        let mut child = shell(&["-c", line]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        output.read_exact(&mut [0]).unwrap();
+        for n in [b"0\n", b"1\n", b"2\n"] {
+            std::thread::sleep(Duration::from_millis(30));
+            unsafe { libc::kill(child.id() as i32, signal) };
+            let mut shown = [0; 2];
+            output.read_exact(&mut shown).unwrap();
+            assert_eq!(&shown, n, "{signal}");
+        }
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+    let line = "trap '' HUP TERM; /bin/sh -c 'kill -HUP $$; kill -TERM $$; echo on'; kill -TERM $$; echo $?; trap - HUP; kill -HUP $$; echo no";
+    assert_eq!(run(&["-c", line], ""), (129, "on\n0\n".into(), String::new()));
+}

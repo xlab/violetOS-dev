@@ -42,7 +42,7 @@ pub fn printf(call: &mut Call) -> io::Result<i32> {
         }
     }
     if let Some(name) = name {
-        call.shell.assign(name, None, decode(&out)).map_err(|what| usage(&what))?;
+        call.shell.assign_to(name, decode(&out)).map_err(|what| usage(&what))?;
     }
     Ok(0)
 }

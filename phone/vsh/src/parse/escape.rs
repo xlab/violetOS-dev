@@ -91,6 +91,11 @@ pub fn quote(text: &str) -> String {
     out
 }
 
+/// The same, with quotes even around what needs none: `${name@Q}`.
+pub fn always_quoted(text: &str) -> String {
+    if text.chars().any(|c| c.is_control()) { quote(text) } else { in_quotes(text) }
+}
+
 /// The same in `' '`, which reads better.
 pub fn in_quotes(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))

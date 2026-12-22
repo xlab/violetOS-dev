@@ -1,10 +1,13 @@
 //! What scripts are made of: options, arguments, functions, reading lines.
 
+use super::session::signal_number;
 use super::test::test;
 use super::{Builtin, Call, Options, number, usage};
 use crate::bytes::{self, decode, encode, from_os};
 use crate::parse::escape::{in_quotes, quote};
-use crate::shell::{Leave, Shell};
+use crate::program::{NOT_FOUND, NOT_RUNNABLE};
+use crate::shell::{Leave, Shell, stands_in};
+use crate::standalone::{self, How};
 use crate::streams::{End, Input, Reader, arrives};
 use crate::shell::sum;
 use crate::shell::variables::{SPACES, Variable};
@@ -13,8 +16,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub const BUILTINS: &[Builtin] = &[
-    Builtin { name: "set", usage: "[-eufxan] [-o pipefail] [--] [ARGUMENT]..  options, off with +; arguments", run: set },
-    Builtin { name: "shopt", usage: "[-s|-u|-p] NAME..  nullglob dotglob globstar inherit_errexit", run: shopt },
+    Builtin { name: "set", usage: "[-eufxanC] [-o pipefail] [--] [ARGUMENT]..  options, off with +; arguments", run: set },
+    Builtin { name: "shopt", usage: "[-s|-u|-p] NAME..  nullglob dotglob globstar inherit_errexit expand_aliases", run: shopt },
     Builtin { name: "shift", usage: "[N]", run: shift },
     Builtin { name: "local", usage: "[-aAir] NAME[=VALUE]..  only in this function", run: declare },
     Builtin { name: "declare", usage: "[-aAirxgp] [+xi] [NAME[=VALUE]]..  -A: elements with names; -f, -F: functions", run: declare },
@@ -26,7 +29,8 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "command", usage: "[-v|-V] NAME..  not a function; -v tells what it is", run: command },
     Builtin { name: "builtin", usage: "NAME..  the command in the shell", run: builtin },
     Builtin { name: "type", usage: "[-a] [-t|-p|-P] NAME..  what a name is", run: kind },
-    Builtin { name: "trap", usage: "[-p] COMMANDS EXIT|ERR  when the shell ends, or a command fails", run: trap },
+    Builtin { name: "trap", usage: "[-p] COMMANDS EXIT|ERR|SIGNAL..  when the shell ends, a command fails or a signal comes", run: trap },
+    Builtin { name: "hash", usage: "[-r] [NAME]..  whether there is such a command", run: hash },
     Builtin { name: "compgen", usage: "[-abckv] [-A KIND] [-W WORDS] [START]  names there are", run: compgen },
     Builtin { name: "getopts", usage: "LETTERS NAME [ARGUMENT]..", run: getopts },
     Builtin { name: "let", usage: "SUM..", run: arithmetic },
@@ -53,6 +57,13 @@ fn set(call: &mut Call) -> io::Result<i32> {
     }
     let mut args = call.args.iter();
     while let Some(arg) = args.next() {
+        if arg == "-" {
+            call.shell.options.xtrace = false;
+            if args.len() > 0 {
+                call.shell.arguments.truncate(1);
+            }
+            break;
+        }
         let on = arg.starts_with('-');
         let Some(letters) = arg.strip_prefix(['-', '+']).filter(|letters| !letters.is_empty()) else {
             call.shell.arguments.truncate(1);
@@ -78,8 +89,8 @@ fn set(call: &mut Call) -> io::Result<i32> {
 }
 
 /// How it is here anyway, or about what a phone does not have.
-pub const ALWAYS: [&str; 12] = [
-    "expand_aliases", "extquote", "checkwinsize", "histappend", "cmdhist", "lithist", "interactive_comments", "promptvars", "progcomp",
+pub const ALWAYS: [&str; 11] = [
+    "extquote", "checkwinsize", "histappend", "cmdhist", "lithist", "interactive_comments", "promptvars", "progcomp",
     "sourcepath", "huponexit", "globasciiranges",
 ];
 
@@ -88,7 +99,7 @@ fn shopt(call: &mut Call) -> io::Result<i32> {
     if options.rest.is_empty() && (options.has('s') || options.has('u')) {
         return Err(usage("-s and -u need a NAME"));
     }
-    let all = ["nullglob", "dotglob", "globstar", "inherit_errexit"].into_iter().chain(ALWAYS).map(String::from).collect();
+    let all = ["nullglob", "dotglob", "globstar", "inherit_errexit", "expand_aliases"].into_iter().chain(ALWAYS).map(String::from).collect();
     let mut status = 0;
     for name in if options.rest.is_empty() { &all } else { &options.rest } {
         let mut always = true;
@@ -211,7 +222,13 @@ fn declare(call: &mut Call) -> io::Result<i32> {
         return Err(usage("is only for functions"));
     }
     if call.name == "local" && args.peek().is_none() {
-        return Err(usage("needs a NAME; declare shows all"));
+        let mut names: Vec<String> = call.shell.calls.last().into_iter().flat_map(|call| call.locals()).map(String::from).collect();
+        names.sort();
+        for name in names {
+            let text = if call.shell.variables.contains_key(&name) { declaration(call.shell, &name) } else { format!("declare -- {name}") };
+            writeln!(call.out, "{text}")?;
+        }
+        return Ok(0);
     }
     if flags.contains(['f', 'F']) {
         return functions(call, args.collect(), flags.contains('F'));
@@ -231,6 +248,11 @@ fn declare(call: &mut Call) -> io::Result<i32> {
         return Ok(0);
     }
     for arg in args {
+        if arg == "-" && call.name == "local" {
+            let options = call.shell.options.clone();
+            call.shell.calls.last_mut().unwrap().options.get_or_insert(options);
+            continue;
+        }
         let (target, value) = arg.split_once('=').map_or((arg.as_str(), None), |(target, value)| (target, Some(value)));
         let (name, append) = target.strip_suffix('+').map_or((target, false), |name| (name, true));
         // What is readonly may still be given to programs, or not.
@@ -249,6 +271,7 @@ fn declare(call: &mut Call) -> io::Result<i32> {
             call.complain(&format!("{name} has numbers already, not names"));
             continue;
         }
+        let before = call.shell.element(name, None);
         if value.is_some() || flags.contains(['i', 'x', 'r', 'a', 'A']) || call.name == "readonly" {
             call.shell.variables.entry(name.into()).or_default().integer |= flags.contains('i');
         }
@@ -259,6 +282,8 @@ fn declare(call: &mut Call) -> io::Result<i32> {
         if flags.contains(['a', 'A']) && call.shell.variables[name].array.is_none() && value.is_none() {
             call.shell.set_array(name, Vec::new());
             call.shell.variables.get_mut(name).unwrap().named = flags.contains('A');
+            // One value is an array of one.
+            before.map_or(Ok(()), |before| call.shell.assign(name, None, before)).map_err(wrong)?;
         }
         if let Some(value) = value {
             let value = if append { call.shell.appended(name, None, value.into()) } else { value.into() };
@@ -331,6 +356,10 @@ fn exec(call: &mut Call) -> io::Result<i32> {
         return Ok(0);
     }
     let status = call.shell.invoke_own(call.args, call.io);
+    if status != NOT_RUNNABLE && status != NOT_FOUND {
+        // The program has taken the shell's place.
+        call.shell.traps.exit = None;
+    }
     call.shell.leave = Some(Leave::Exit(status));
     Ok(status)
 }
@@ -392,11 +421,11 @@ const KEYWORDS: [&str; 19] =
 
 /// What the name runs, then what it would run without that.
 fn look(call: &Call, name: &str) -> Vec<Found> {
-    let mut found = Vec::from_iter(call.shell.aliases.get(name).map(|text| Found::Alias(text.clone())));
+    let mut found = Vec::from_iter(call.shell.known_aliases().get(name).map(|text| Found::Alias(text.clone())));
     found.extend(KEYWORDS.contains(&name).then_some(Found::Keyword));
     found.extend(call.shell.functions.contains_key(name).then_some(Found::Function));
-    found.extend(super::find(name).map(|_| Found::Builtin));
-    found.extend(call.shell.search(name).map(Found::Program));
+    found.extend(super::find(stands_in(name)).map(|_| Found::Builtin));
+    found.extend(call.shell.executable(name).map(Found::Program));
     found
 }
 
@@ -404,7 +433,7 @@ fn kind(call: &mut Call) -> io::Result<i32> {
     let options = call.options("tpPa", "")?;
     let mut status = 0;
     for name in &options.rest {
-        let mut found = if options.has('P') { Vec::from_iter(call.shell.search(name).map(Found::Program)) } else { look(call, name) };
+        let mut found = if options.has('P') { Vec::from_iter(call.shell.executable(name).map(Found::Program)) } else { look(call, name) };
         if found.is_empty() {
             status = 1;
             if options.flags.chars().all(|letter| letter == 'a') {
@@ -439,10 +468,13 @@ fn kind(call: &mut Call) -> io::Result<i32> {
 fn trap(call: &mut Call) -> io::Result<i32> {
     let args = if call.args.first().is_some_and(|arg| arg == "--") { &call.args[1..] } else { call.args };
     let Some((first, rest)) = args.split_first().filter(|(first, _)| *first != "-p") else {
-        let names: Vec<&str> = args.iter().skip(1).map(|name| if name == "0" { "EXIT" } else { name.trim_start_matches("SIG") }).collect();
-        for (name, commands) in [("EXIT", &call.shell.traps.exit), ("ERR", &call.shell.traps.error)] {
-            if let Some(commands) = commands.as_ref().filter(|_| names.is_empty() || names.contains(&name)) {
-                writeln!(call.out, "trap -- {} {name}", in_quotes(commands))?;
+        let same = |asked: &String, name: &str| {
+            let (asked, name) = (asked.to_ascii_uppercase(), name.trim_start_matches("SIG"));
+            asked.trim_start_matches("SIG") == name || (asked == "0" && name == "EXIT") || signal_number(name).is_some_and(|number| asked == number.to_string())
+        };
+        for (name, commands) in call.shell.traps.list() {
+            if args.len() < 2 || args[1..].iter().any(|asked| same(asked, &name)) {
+                writeln!(call.out, "trap -- {} {name}", in_quotes(&commands))?;
             }
         }
         return Ok(0);
@@ -453,15 +485,44 @@ fn trap(call: &mut Call) -> io::Result<i32> {
     // `trap EXIT` is `trap - EXIT`, and `trap 0 2` too.
     let resets = rest.is_empty() || first.parse::<u32>().is_ok();
     let (commands, names) = if resets { (None, args) } else { (Some(first.clone()).filter(|commands| commands != "-"), rest) };
+    call.shell.traps.outer.clear();
     for name in names {
-        match name.trim_start_matches("SIG") {
+        match name.to_ascii_uppercase().trim_start_matches("SIG") {
             "EXIT" | "0" => call.shell.traps.exit = commands.clone(),
             "ERR" => call.shell.traps.error = commands.clone(),
             "PIPE" => call.shell.traps.pipe = commands.is_some(),
-            // The phone gives a program no signal that a script could wait for.
-            signal if super::session::signal_number(signal).is_some() || matches!(signal, "WINCH" | "TSTP" | "CONT") => {}
             "DEBUG" | "RETURN" if commands.is_none() => {}
-            _ => return Err(usage(&format!("no signal {name}"))),
+            signal => match signal_number(signal) {
+                None => return Err(usage(&format!("no signal {name}"))),
+                // Nobody can take the first two, and a shell without groups of processes has no use for the others.
+                Some(libc::SIGKILL | libc::SIGSTOP | libc::SIGTSTP | libc::SIGCONT | libc::SIGCHLD | libc::SIGWINCH) => {}
+                Some(signal) => trap_signal(call.shell, signal, commands.clone()),
+            },
+        }
+    }
+    call.shell.changed_traps(call.io);
+    Ok(0)
+}
+
+fn trap_signal(shell: &mut Shell, signal: i32, commands: Option<String>) {
+    if shell.is_the_process() {
+        standalone::when(signal, commands.as_ref().map_or(How::Usual, |commands| if commands.is_empty() { How::Ignored } else { How::Told }));
+    }
+    match commands {
+        Some(commands) => drop(shell.traps.signals.insert(signal, commands)),
+        None => drop(shell.traps.signals.remove(&signal)),
+    }
+}
+
+/// Nothing is kept here that would have to be forgotten.
+fn hash(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("rdlt", "p")?;
+    for name in &options.rest {
+        let found = look(call, name).into_iter().find(|found| matches!(found, Found::Program(_) | Found::Builtin | Found::Function));
+        match found {
+            Some(Found::Program(path)) if options.has('t') => writeln!(call.out, "{}", from_os(path))?,
+            Some(_) => {}
+            None => call.complain(&format!("{name}: not found")),
         }
     }
     Ok(0)
@@ -549,7 +610,7 @@ fn read(call: &mut Call) -> io::Result<i32> {
         result => result?,
     };
     let separators = if exact.is_some() { String::new() } else { call.shell.get("IFS").unwrap_or(SPACES).to_string() };
-    let assign = |call: &mut Call, name: &str, value: String| call.shell.assign(name, None, value).map_err(wrong);
+    let assign = |call: &mut Call, name: &str, value: String| call.shell.assign_to(name, value).map_err(wrong);
     if let Some(name) = options.value('a') {
         let (mut values, mut rest) = (Vec::new(), line.as_slice());
         while let Some((value, after)) = cut(rest, &separators) {
@@ -588,6 +649,8 @@ type Line = Vec<(char, bool)>;
 fn read_line(input: &mut Reader, end: u8, most: usize, exact: bool, escapes: bool) -> io::Result<(Line, bool)> {
     let (mut bytes, mut kept, mut escaped, mut count, mut byte) = (Vec::new(), Vec::new(), false, 0, [0]);
     let mut ended = most == 0;
+    // Bytes that the last character has yet to get.
+    let mut missing = 0;
     while !ended && input.read(&mut byte)? > 0 {
         if escaped {
             escaped = false;
@@ -603,8 +666,14 @@ fn read_line(input: &mut Reader, end: u8, most: usize, exact: bool, escapes: boo
             continue;
         }
         bytes.push(byte[0]);
-        // A character's first byte counts it.
-        count += (byte[0] & 0xc0 != 0x80) as usize;
+        missing = match byte[0] {
+            0x80..=0xbf if missing > 0 => missing - 1,
+            0xc2..=0xdf => 1,
+            0xe0..=0xef => 2,
+            0xf0..=0xf4 => 3,
+            _ => 0,
+        };
+        count += (missing == 0) as usize;
         ended = count == most;
     }
     let mut at = 0;

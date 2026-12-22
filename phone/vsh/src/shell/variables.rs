@@ -66,7 +66,7 @@ impl Shell {
         let variable = self.variables.entry(name.into()).or_default();
         variable.value = value;
         (variable.array, variable.named, variable.letter) = (None, false, 0);
-        variable.exported |= self.options.allexport;
+        variable.exported |= self.options.allexport || self.promised.remove(name);
     }
 
     pub fn export(&mut self, name: &str, value: String) {
@@ -78,6 +78,17 @@ impl Shell {
     pub fn assign(&mut self, name: &str, key: Option<Key>, value: String) -> Result<(), String> {
         self.check(name)?;
         self.put(name, key, value)
+    }
+
+    /// The same for a command that is given the name, which may be `name[key]`.
+    pub fn assign_to(&mut self, target: &str, value: String) -> Result<(), String> {
+        match target.strip_suffix(']').and_then(|target| target.split_once('[')) {
+            Some((name, index)) if is_name(name) => {
+                let key = self.key(name, index)?;
+                self.assign(name, Some(key), value)
+            }
+            _ => self.assign(target, None, value),
+        }
     }
 
     fn put(&mut self, name: &str, key: Option<Key>, mut value: String) -> Result<(), String> {
@@ -171,6 +182,7 @@ impl Shell {
     /// `unset NAME` or `unset 'NAME[index]'`
     pub fn unset(&mut self, name: &str, key: Option<Key>) -> Result<(), String> {
         self.check(name)?;
+        self.promised.remove(name);
         match (key, self.variables.get_mut(name).and_then(|variable| variable.array.as_mut())) {
             (Some(key), Some(array)) => drop(Arc::make_mut(array).remove(&key)),
             _ => drop(self.variables.remove(name)),

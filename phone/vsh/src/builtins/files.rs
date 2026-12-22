@@ -302,8 +302,9 @@ fn mv(call: &mut Call) -> io::Result<i32> {
     for name in &options.rest[..options.rest.len() - 1] {
         let from = call.shell.path(name);
         let to = if inside { to.join(from.file_name().unwrap_or_default()) } else { to.clone() };
+        let other = || if from == to && from.exists() { Err(io::Error::other("is that file already")) } else { Ok(()) };
         // /tmp and /data are not one file system.
-        let result = protect(call.shell, name).and_then(|()| fs::rename(&from, &to)).or_else(|error| match error.kind() {
+        let result = protect(call.shell, name).and_then(|()| other()).and_then(|()| fs::rename(&from, &to)).or_else(|error| match error.kind() {
             ErrorKind::CrossesDevices => copy(call, &from, &to).and_then(|()| remove(call, &from)),
             _ => Err(error),
         });
@@ -373,7 +374,9 @@ fn touch(call: &mut Call) -> io::Result<i32> {
         return Err(usage("needs a name"));
     }
     for name in &options.rest {
-        let file = no_file_with_slash(call.shell, name).and_then(|()| OpenOptions::new().append(true).create(true).open(call.shell.path(name)));
+        let path = call.shell.path(name);
+        let open = || if path.is_dir() { fs::File::open(&path) } else { OpenOptions::new().append(true).create(true).open(&path) };
+        let file = no_file_with_slash(call.shell, name).and_then(|()| open());
         call.about(name, file.and_then(|file| file.set_modified(SystemTime::now())))?;
     }
     Ok(0)

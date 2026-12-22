@@ -232,7 +232,18 @@ struct Search {
     found: bool,
 }
 
+/// 2 is for what went wrong, 1 for no match.
 fn grep(call: &mut Call) -> io::Result<i32> {
+    match look_for(call) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            call.complain(&error.to_string());
+            Ok(2)
+        }
+        result => result,
+    }
+}
+
+fn look_for(call: &mut Call) -> io::Result<i32> {
     let mut options = call.options("EFivwrRnclLoqhH", "e")?;
     let mut patterns: Vec<String> = options.all("e").map(|(_, pattern)| pattern.to_string()).collect();
     if patterns.is_empty() {
@@ -261,7 +272,8 @@ fn grep(call: &mut Call) -> io::Result<i32> {
     } else {
         call.each_file(&names, |call, name, reader| search.file(call, name, reader))?;
     }
-    Ok(!search.found as i32)
+    call.failed &= !(search.found && search.options.has('q'));
+    Ok(if call.failed { 2 } else { !search.found as i32 })
 }
 
 impl Search {
@@ -271,7 +283,11 @@ impl Search {
             let result = call.open(name).and_then(|reader| self.file(call, name, reader));
             return call.about(name, result);
         }
-        let mut names: Vec<_> = path.read_dir()?.flatten().map(|entry| entry.file_name()).collect();
+        let entries = match path.read_dir() {
+            Ok(entries) => entries,
+            Err(error) => return call.about(name, Err(error)),
+        };
+        let mut names: Vec<_> = entries.flatten().map(|entry| entry.file_name()).collect();
         names.sort();
         for inside in names {
             let shown = format!("{}/{}", name.trim_end_matches('/'), from_os(&inside));
@@ -375,16 +391,23 @@ impl Search {
 
 // ---------------------------------------------------------------- sort, uniq, cut, tr
 
-/// The number a line begins with; 0 when it does not. "1.2.3" begins with 1.2.
-fn leading_number(text: &[u8]) -> f64 {
-    let text = String::from_utf8_lossy(text);
-    let text = text.trim_start();
-    let mut points = 0;
-    let end = text.char_indices().find(|&(i, c)| {
-        points += (c == '.') as i32;
-        !(c.is_ascii_digit() || (c == '.' && points == 1) || (i == 0 && c == '-'))
-    });
-    text[..end.map_or(text.len(), |(i, _)| i)].parse().unwrap_or(0.0)
+/// The number a line begins with, however long it is: whether it is below zero, its digits before the point, and those
+/// after it. 0 when there is none. "1.2.3" begins with 1.2.
+fn leading_number(text: &[u8]) -> (bool, &[u8], &[u8]) {
+    let digits = |text: &[u8]| text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let text = text.trim_ascii_start();
+    let (below, text) = text.strip_prefix(b"-").map_or((false, text), |text| (true, text));
+    let (whole, rest) = text.split_at(digits(text));
+    let part = rest.strip_prefix(b".").map_or(&[][..], |rest| &rest[..digits(rest)]);
+    let whole = &whole[whole.iter().take_while(|byte| **byte == b'0').count()..];
+    let part = &part[..part.len() - part.iter().rev().take_while(|byte| **byte == b'0').count()];
+    (below && !(whole.is_empty() && part.is_empty()), whole, part)
+}
+
+fn compare_numbers(a: &[u8], b: &[u8]) -> Ordering {
+    let ((below, whole, part), (other_below, other_whole, other_part)) = (leading_number(a), leading_number(b));
+    let size = whole.len().cmp(&other_whole.len()).then(whole.cmp(other_whole)).then(part.cmp(other_part));
+    other_below.cmp(&below).then(if below { size.reverse() } else { size })
 }
 
 /// What `-k` asks for: the fields it is about, and how they are compared.
@@ -422,7 +445,7 @@ impl SortKey {
 
     fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
         let order = if self.numeric {
-            leading_number(a).partial_cmp(&leading_number(b)).unwrap_or(Ordering::Equal)
+            compare_numbers(a, b)
         } else if self.fold {
             a.iter().map(u8::to_ascii_uppercase).cmp(b.iter().map(u8::to_ascii_uppercase))
         } else {
@@ -590,7 +613,7 @@ fn set(mut chars: VecDeque<char>, first: Option<&[char]>) -> io::Result<Vec<char
             out.extend((0..128u8).map(char::from).filter(is));
             continue;
         }
-        if rest.starts_with("[:") && rest.contains(":]") {
+        if rest.strip_prefix("[:").and_then(|rest| rest.find(":]")).is_some_and(|length| length > 0) {
             return Err(usage(&format!("no such class: {rest}")));
         }
         if let Some((c, count, length)) = repeated(&chars) {

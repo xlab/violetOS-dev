@@ -34,6 +34,10 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
 - **Shell**: `/bin/sh` and `/bin/bash` are the phone's own shell, `phone/vsh`. It takes bash's options and most of its
   language: functions, arrays with numbers or names, `[[ ]]`, `$(( ))`, `${...}`, here documents, `<(...)`, descriptors
   above 2, traps, `set -euo pipefail`. It does not know `>(...)`, `<>`, `select`, `coproc` and extended patterns, and says so.
+  Of 77 scripts written to compare the two, 75 print the same as with bash 3.2. The other two ask which system they are on, and
+  write `\u00E9`, which only a later bash knows. Some messages, `declare -p` and `type` have other words.
+- **Signals**: `trap` works for them. A signal ends whatever the shell runs at that time, a program too; then the commands
+  of the trap run, and the script goes on. bash would let the program end by itself first.
 - **Text**: the shell takes text as UTF-8, whatever `LC_ALL` says: a character is never a byte, as it is with `LC_ALL=C`. Scripts,
   names, variables and data may hold any other bytes and keep them. Each of these counts as one character, and is in no
   class such as `[:alpha:]`. Two bytes that make a character only once they are joined (`$x$y`) count as two until a

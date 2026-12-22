@@ -2,7 +2,9 @@
 
 use crate::bytes;
 use crate::glob::{self, Pattern};
+use crate::parse::escape::{always_quoted, unescape};
 use crate::parse::{Body, Change, Command, Index, List, Parameter, Part, Pipeline, TOO_DEEP, Target, Word, is_name, unquoted};
+use crate::program::NOT_FOUND;
 use crate::shell::{Leave, Shell, describe, why};
 use crate::stack;
 use crate::streams::{Output, Reader, Streams};
@@ -155,6 +157,9 @@ impl Shell {
             return Err(self.fatal(TOO_DEEP.into()));
         }
         let Parameter { name, index, change, .. } = parameter;
+        if let Some(Change::Unknown(what)) = change {
+            return Err(format!("{what} is not supported"));
+        }
         let many = matches!(index, Some(Index::Each | Index::Joined));
         let key = if let Some(Index::At(word)) = index { Some(self.key_of(name, word, io)?) } else { None };
         let mut values: Vec<String> = match (many, change) {
@@ -184,7 +189,7 @@ impl Shell {
             return Err(self.unbound(name));
         }
         match change {
-            None | Some(Change::Default { .. } | Change::Keys | Change::Names) => {}
+            None | Some(Change::Default { .. } | Change::Keys | Change::Names | Change::Unknown(_)) => {}
             Some(Change::Length) => values = vec![if many { values.len() } else { values.concat().chars().count() }.to_string()],
             Some(Change::Trim { from_end, most, pattern }) => {
                 let pattern = self.pattern(pattern, io)?;
@@ -208,10 +213,13 @@ impl Shell {
                     values = vec![value[span(value.len(), from, length).ok_or_else(wrong)?].iter().collect()];
                 }
             }
-            Some(Change::Case { upper, every }) => values.iter_mut().for_each(|value| {
-                let rest = if *every { value.len() } else { value.chars().next().map_or(0, char::len_utf8) };
-                let changed = if *upper { value[..rest].to_uppercase() } else { value[..rest].to_lowercase() };
-                value.replace_range(..rest, &changed);
+            Some(Change::Case { upper, every }) => values.iter_mut().for_each(|value| change_case(value, *upper, *every)),
+            Some(Change::As(how)) => values.iter_mut().for_each(|value| match how {
+                'U' => change_case(value, true, true),
+                'u' => change_case(value, true, false),
+                'L' => change_case(value, false, true),
+                'E' => *value = bytes::decode(&unescape(value).0),
+                _ => *value = always_quoted(value),
             }),
         }
         Ok(Found::Values(values))
@@ -221,10 +229,10 @@ impl Shell {
         self.fatal(format!("{name}: unbound variable"))
     }
 
-    /// An error that ends the shell; only the line where somebody types.
+    /// An error that ends the shell; only the line where somebody types. After `-c` bash ends with 127, of all numbers.
     pub fn fatal(&mut self, what: String) -> String {
         if !self.is_typed_into() {
-            self.leave = Some(Leave::Exit(1));
+            self.leave = Some(Leave::Exit(if self.given && !self.is_subshell() { NOT_FOUND } else { 1 }));
         }
         what
     }
@@ -253,6 +261,12 @@ impl Shell {
         let output = std::mem::take(&mut *output.lock().unwrap());
         Ok(bytes::decode(&output).trim_end_matches('\n').replace('\0', ""))
     }
+}
+
+fn change_case(value: &mut String, upper: bool, every: bool) {
+    let rest = if every { value.len() } else { value.chars().next().map_or(0, char::len_utf8) };
+    let changed = if upper { value[..rest].to_uppercase() } else { value[..rest].to_lowercase() };
+    value.replace_range(..rest, &changed);
 }
 
 /// `$(<file)`

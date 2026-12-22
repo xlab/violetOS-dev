@@ -10,6 +10,7 @@ use crate::tty::Tty;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,13 +20,14 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const NOT_FOUND: i32 = 127;
-const NOT_RUNNABLE: i32 = 126;
+pub const NOT_FOUND: i32 = 127;
+pub const NOT_RUNNABLE: i32 = 126;
 
 enum Found {
     /// A program, and arguments that go before the user's.
     Program(PathBuf, Vec<String>),
-    /// A shell script: this shell reads it. The phone has no /bin/sh. With what its first line gives that.
+    /// A shell script: this shell reads it. The phone has no /bin/sh. With the shell that its first line names, and
+    /// what it gives that.
     Script(PathBuf, Vec<String>),
 }
 
@@ -36,7 +38,7 @@ impl Shell {
             Ok(Found::Script(path, options)) => {
                 // As written if that is where it is, so that `dirname "$0"` finds its folder.
                 let file = if self.path(name) == path { name.clone() } else { from_os(&path) };
-                match Request::read(&[&["sh".into()], &options[..], &[file], &words[1..]].concat()) {
+                match Request::read(&[&options[..], &[file], &words[1..]].concat()) {
                     Ok(request) => self.fresh().run_apart(request, io),
                     Err(what) => {
                         self.complain(io, &format!("{name}: {what}"));
@@ -74,6 +76,12 @@ impl Shell {
         folders.map(|folder| self.path(if folder.is_empty() { "." } else { folder }).join(to_os(name))).find(|path| path.is_file())
     }
 
+    /// The file that a command is, for a bare name or one with folders.
+    pub fn executable(&self, name: &str) -> Option<PathBuf> {
+        let runs = |path: &Path| path.metadata().is_ok_and(|file| file.is_file() && file.mode() & 0o111 != 0);
+        if name.contains('/') { runs(&self.path(name)).then(|| to_os(name).into()) } else { self.search(name) }
+    }
+
     /// A script is none: it may ask this shell for what it does not know.
     pub fn has_program(&self, name: &str) -> bool {
         matches!(self.find(name), Ok(Found::Program(..)))
@@ -100,7 +108,7 @@ impl Shell {
             };
         }
         let Some(line) = head.strip_prefix(b"#!") else {
-            return Ok(Found::Script(path, Vec::new()));
+            return Ok(Found::Script(path, vec!["bash".into()]));
         };
         // The phone would read this line itself, but not for a file in /data, and it has neither sh nor env.
         let line = decode(line.split(|&byte| byte == b'\n').next().unwrap_or(line));
@@ -108,7 +116,7 @@ impl Shell {
         let interpreter = words.next().unwrap_or_default();
         let base = interpreter.rsplit('/').next().unwrap_or_default();
         if matches!(base, "sh" | "bash" | "ash" | "dash" | "vsh") {
-            return Ok(Found::Script(path, words.collect()));
+            return Ok(Found::Script(path, [base.to_string()].into_iter().chain(words).collect()));
         }
         let Some(program) = Some(PathBuf::from(&interpreter)).filter(|path| path.is_file()).or_else(|| self.search(base)) else {
             return Err((NOT_RUNNABLE, format!("the phone has no {interpreter}")));
@@ -340,7 +348,7 @@ impl StdinPipe {
     fn feed(&self, tty: &Tty) -> Vec<u8> {
         let mut buffer = [0; 4096];
         loop {
-            let Ok(count @ 1..) = tty.read(&mut buffer, || self.has_ended()) else {
+            let Ok(count @ 1..) = tty.read(&mut buffer, None, || self.has_ended()) else {
                 *self.writer.lock().unwrap() = None;
                 return Vec::new();
             };

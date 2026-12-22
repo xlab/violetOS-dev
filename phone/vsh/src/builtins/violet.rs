@@ -40,7 +40,8 @@ fn open(call: &mut Call) -> io::Result<i32> {
 }
 
 fn free(call: &mut Call) -> io::Result<i32> {
-    call.options("", "")?;
+    // Its numbers are for people anyway.
+    call.options("h", "")?;
     ask_phone(call, "memory")
 }
 

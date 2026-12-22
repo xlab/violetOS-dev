@@ -209,10 +209,7 @@ impl Read for Reader {
                 self.there = self.there.saturating_sub(count);
                 Ok(count)
             }
-            Input::Tty(tty) => match tty.read(buffer, || self.job.is_cancelled() || self.is_late()) {
-                Ok(0) if self.is_late() => Err(ErrorKind::TimedOut.into()),
-                result => result,
-            },
+            Input::Tty(tty) => tty.read(buffer, self.until, || self.job.is_cancelled()),
         }
     }
 }

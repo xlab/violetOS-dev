@@ -22,6 +22,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "help", usage: "[COMMAND]  this list", run: help },
     Builtin { name: "cd", usage: "[FOLDER | -]  change the folder", run: cd },
     Builtin { name: "pwd", usage: " the folder", run: pwd },
+    Builtin { name: "pushd", usage: "[FOLDER | +N | -N]  change the folder, and keep this one for popd", run: pushd },
+    Builtin { name: "popd", usage: "[+N | -N]  back to the folder before pushd", run: popd },
+    Builtin { name: "dirs", usage: "[-clpv] [+N | -N]  the folders that pushd keeps", run: dirs },
     Builtin { name: "echo", usage: "[-n] [-e] [TEXT]..", run: echo },
     Builtin { name: "printf", usage: "[-v NAME] FORMAT [VALUE]..  %s %b %q %c %d %x %o %f %e %g %%", run: printf },
     Builtin { name: "env", usage: "[-i] [-u NAME] [-0] [NAME=VALUE].. [COMMAND]", run: env },
@@ -42,7 +45,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "date", usage: "[-u] [+FORMAT]", run: date },
     Builtin { name: "uname", usage: "[-a]", run: uname },
     Builtin { name: "hostname", usage: "[-s]", run: hostname },
-    Builtin { name: "uptime", usage: "", run: uptime },
+    Builtin { name: "uptime", usage: "[-p]", run: uptime },
     Builtin { name: "id", usage: "[-u | -g]", run: id },
     Builtin { name: "jobs", usage: "[-p] [%JOB]..  commands started with &; $! is the last", run: jobs },
     Builtin { name: "wait", usage: "[%JOB | PID]..  until they end", run: wait },
@@ -67,18 +70,108 @@ fn cd(call: &mut Call) -> io::Result<i32> {
         Some(name) => name,
         None => call.shell.get("HOME").unwrap_or("/"),
     };
-    let path = call.shell.path(if to.is_empty() { "." } else { to });
+    let to = if to.is_empty() { ".".into() } else { to.to_string() };
+    go(call.shell, &to)?;
+    if back {
+        writeln!(call.out, "{}", call.shell.cwd)?;
+    }
+    Ok(0)
+}
+
+/// Changes the folder. What it was until now.
+fn go(shell: &mut Shell, to: &str) -> io::Result<String> {
+    let path = shell.path(to);
     if let Err(error) = path.read_dir() {
         return Err(io::Error::other(format!("{to}: {}", why(&error))));
     }
     let path = from_os(path);
-    let before = std::mem::replace(&mut call.shell.cwd, path.clone());
-    call.shell.export("OLDPWD", before);
-    call.shell.export("PWD", path.clone());
-    if back {
-        writeln!(call.out, "{path}")?;
+    let before = std::mem::replace(&mut shell.cwd, path.clone());
+    shell.export("OLDPWD", before.clone());
+    shell.export("PWD", path);
+    Ok(before)
+}
+
+/// `+N` or `-N` of so many, counted from the first or the last. None when it is something else.
+fn place(text: &str, count: usize) -> io::Result<Option<usize>> {
+    let digits = text.strip_prefix(['+', '-']).filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    let Some(digits) = digits else { return Ok(None) };
+    let place = number(digits)?;
+    let place = if text.starts_with('-') { (count - 1).checked_sub(place) } else { Some(place) };
+    place.filter(|place| *place < count).map(Some).ok_or_else(|| usage(&format!("{text}: there are {count} folders")))
+}
+
+fn pushd(call: &mut Call) -> io::Result<i32> {
+    let count = call.shell.folders.len() + 1;
+    let nowhere = || usage("no other folder");
+    let folder = call.args.iter().find(|arg| *arg != "--");
+    let place = folder.map_or(Ok(Some(1)), |folder| place(folder, count))?;
+    match (folder, place) {
+        (Some(folder), None) => {
+            let before = go(call.shell, folder)?;
+            call.shell.folders.insert(0, before);
+        }
+        (None, _) if count == 1 => return Err(nowhere()),
+        // Two change places; with a number all turn.
+        (folder, place) => {
+            let mut all = [std::slice::from_ref(&call.shell.cwd), &call.shell.folders].concat();
+            if folder.is_none() { all.swap(0, 1) } else { all.rotate_left(place.unwrap_or(0)) }
+            go(call.shell, &all[0])?;
+            call.shell.folders = all.split_off(1);
+        }
     }
+    show_folders(call, false, " ")
+}
+
+fn popd(call: &mut Call) -> io::Result<i32> {
+    let count = call.shell.folders.len() + 1;
+    if count == 1 {
+        return Err(usage("no other folder"));
+    }
+    let place = match call.args.first() {
+        Some(arg) => place(arg, count)?.ok_or_else(|| usage("takes +N or -N"))?,
+        None => 0,
+    };
+    if place == 0 {
+        let to = call.shell.folders[0].clone();
+        go(call.shell, &to)?;
+    }
+    call.shell.folders.remove(place.max(1) - 1);
+    show_folders(call, false, " ")
+}
+
+fn dirs(call: &mut Call) -> io::Result<i32> {
+    let count = call.shell.folders.len() + 1;
+    if let Some(place) = call.args.first().map_or(Ok(None), |arg| place(arg, count))? {
+        let folder = if place == 0 { &call.shell.cwd } else { &call.shell.folders[place - 1] };
+        writeln!(call.out, "{}", from_home(call.shell, folder))?;
+        return Ok(0);
+    }
+    let options = call.options("clpv", "")?;
+    if options.has('c') {
+        call.shell.folders.clear();
+        return Ok(0);
+    }
+    if options.has('v') {
+        let all = std::iter::once(&call.shell.cwd).chain(&call.shell.folders);
+        for (number, folder) in all.enumerate() {
+            let folder = if options.has('l') { folder.clone() } else { from_home(call.shell, folder) };
+            writeln!(call.out, "{number:>2}  {folder}")?;
+        }
+        return Ok(0);
+    }
+    show_folders(call, options.has('l'), if options.has('p') { "\n" } else { " " })
+}
+
+fn show_folders(call: &mut Call, long: bool, between: &str) -> io::Result<i32> {
+    let all = std::iter::once(&call.shell.cwd).chain(&call.shell.folders);
+    let all: Vec<String> = all.map(|folder| if long { folder.clone() } else { from_home(call.shell, folder) }).collect();
+    writeln!(call.out, "{}", all.join(between))?;
     Ok(0)
+}
+
+fn from_home(shell: &Shell, folder: &str) -> String {
+    let rest = shell.get("HOME").filter(|home| *home != "/").and_then(|home| folder.strip_prefix(home));
+    rest.filter(|rest| rest.is_empty() || rest.starts_with('/')).map_or(folder.into(), |rest| format!("~{rest}"))
 }
 
 fn pwd(call: &mut Call) -> io::Result<i32> {
@@ -126,7 +219,11 @@ fn export(call: &mut Call) -> io::Result<i32> {
     for arg in &options.rest {
         let (name, value) = arg.split_once('=').map_or((arg.as_str(), None), |(name, value)| (name, Some(value.to_string())));
         let (name, append) = name.strip_suffix('+').map_or((name, false), |name| (name, true));
-        if value.is_some() || !(options.has('n') || call.shell.variables.contains_key(name)) {
+        if value.is_none() && !call.shell.variables.contains_key(name) {
+            // Once it has a value, programs get it.
+            call.shell.check(name).map_err(|what| usage(&what))?;
+            if options.has('n') { call.shell.promised.remove(name) } else { call.shell.promised.insert(name.into()) };
+        } else if value.is_some() {
             let value = value.unwrap_or_default();
             let value = if append { call.shell.appended(name, None, value) } else { value };
             call.shell.assign(name, None, value).map_err(|what| usage(&what))?;
@@ -252,6 +349,8 @@ fn sh(call: &mut Call) -> io::Result<i32> {
 
 fn source(call: &mut Call) -> io::Result<i32> {
     let (file, arguments) = call.args.split_first().ok_or_else(|| usage("needs a file"))?;
+    let found = if file.contains('/') { None } else { call.shell.search(file).map(from_os) };
+    let file = found.as_ref().unwrap_or(file);
     let text = call.read(file).and_then(|text| bytes::script(&text)).map_err(|error| io::Error::other(format!("{file}: {}", why(&error))))?;
     let before = (!arguments.is_empty()).then(|| {
         let arguments = [&call.shell.arguments[..1], arguments].concat();
@@ -270,12 +369,15 @@ fn which(call: &mut Call) -> io::Result<i32> {
     let options = call.options("", "")?;
     let mut status = 0;
     for name in &options.rest {
-        if let Some(alias) = call.shell.aliases.get(name) {
+        if let Some(alias) = call.shell.known_aliases().get(name) {
             writeln!(call.out, "{name}: alias for {alias}")?;
-        } else if super::find(name).is_some() {
+        } else if super::find(name).is_some() && call.tty_size().is_some() {
             writeln!(call.out, "{name}: in the shell")?;
-        } else if let Some(path) = call.shell.search(name) {
+        } else if let Some(path) = call.shell.executable(name) {
             writeln!(call.out, "{}", from_os(path))?;
+        } else if super::find(name).is_some() && !super::is_only_of_the_shell(name) {
+            // Who asks wants to run it, and by this name the shell does (`stands_in`).
+            writeln!(call.out, "/bin/{name}")?;
         } else {
             status = 1;
         }
@@ -359,10 +461,16 @@ fn hostname(call: &mut Call) -> io::Result<i32> {
 }
 
 fn uptime(call: &mut Call) -> io::Result<i32> {
-    call.options("", "")?;
+    let options = call.options("p", "")?;
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
     let seconds = now.tv_sec;
+    if options.has('p') {
+        let part = |count: i64, unit: &str| (count > 0).then(|| format!("{count} {unit}{}", if count == 1 { "" } else { "s" }));
+        let parts = [part(seconds / 86400, "day"), part(seconds / 3600 % 24, "hour"), Some(part(seconds / 60 % 60, "minute").unwrap_or("0 minutes".into()))];
+        writeln!(call.out, "up {}", parts.into_iter().flatten().collect::<Vec<_>>().join(", "))?;
+        return Ok(0);
+    }
     writeln!(call.out, "up {}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)?;
     Ok(0)
 }
@@ -425,10 +533,17 @@ fn wait(call: &mut Call) -> io::Result<i32> {
     Ok(last)
 }
 
-const SIGNALS: [(&str, i32); 9] = [
+const SIGNALS: [(&str, i32); 16] = [
     ("HUP", libc::SIGHUP),
     ("INT", libc::SIGINT),
     ("QUIT", libc::SIGQUIT),
+    ("ABRT", libc::SIGABRT),
+    ("SEGV", libc::SIGSEGV),
+    ("PIPE", libc::SIGPIPE),
+    ("CONT", libc::SIGCONT),
+    ("STOP", libc::SIGSTOP),
+    ("TSTP", libc::SIGTSTP),
+    ("WINCH", libc::SIGWINCH),
     ("KILL", libc::SIGKILL),
     ("USR1", libc::SIGUSR1),
     ("USR2", libc::SIGUSR2),
@@ -437,9 +552,14 @@ const SIGNALS: [(&str, i32); 9] = [
     ("CHLD", libc::SIGCHLD),
 ];
 
-/// "TERM" or "15"
+/// "TERM", "term" or "15"
 pub fn signal_number(name: &str) -> Option<i32> {
-    SIGNALS.iter().find(|(known, _)| *known == name).map(|(_, number)| *number).or(name.parse().ok())
+    let known = SIGNALS.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, number)| *number);
+    known.or_else(|| name.parse().ok().filter(|number| (0..=64).contains(number)))
+}
+
+pub fn signal_name(number: i32) -> String {
+    SIGNALS.iter().find(|(_, known)| *known == number).map_or_else(|| number.to_string(), |(name, _)| name.to_string())
 }
 
 fn kill(call: &mut Call) -> io::Result<i32> {
@@ -452,7 +572,7 @@ fn kill(call: &mut Call) -> io::Result<i32> {
             let (next, rest) = rest.split_first().ok_or_else(|| usage(&format!("{flag} needs a signal")))?;
             (name, targets) = (next, rest);
         }
-        signal = signal_number(name.trim_start_matches("SIG")).ok_or_else(|| usage(&format!("no signal {name}")))?;
+        signal = signal_number(name.strip_prefix("SIG").or(name.strip_prefix("sig")).unwrap_or(name)).ok_or_else(|| usage(&format!("no signal {name}")))?;
     }
     if targets.first().is_some_and(|target| target == "--") {
         targets = &targets[1..];
@@ -529,7 +649,8 @@ fn leave(call: &mut Call, how: fn(usize) -> Leave) -> io::Result<i32> {
 }
 
 fn exit(call: &mut Call) -> io::Result<i32> {
-    let status = call.args.first().map_or(Ok(call.shell.status), |arg| arg.parse().map_err(|_| usage(&format!("{arg} is not a number"))))?;
+    let usual = call.shell.status_before_traps();
+    let status = call.args.first().map_or(Ok(usual), |arg| arg.parse().map_err(|_| usage(&format!("{arg} is not a number"))))?;
     call.shell.leave = Some(Leave::Exit(status & 0xff));
     Ok(status & 0xff)
 }

@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 pub type Pattern = Vec<(char, bool)>;
 
 pub fn is_pattern(pattern: &[(char, bool)]) -> bool {
-    pattern.iter().any(|&(c, quoted)| !quoted && matches!(c, '*' | '?' | '['))
+    // A `[` alone is a command.
+    let closed = |at: usize| pattern[at + 1..].contains(&(']', false));
+    pattern.iter().enumerate().any(|(at, &(c, quoted))| !quoted && (matches!(c, '*' | '?') || (c == '[' && closed(at))))
 }
 
 pub fn plain(text: &str) -> Pattern {

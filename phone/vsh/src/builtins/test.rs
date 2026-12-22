@@ -121,9 +121,10 @@ fn evaluate(call: &mut Call, args: &[&str]) -> Result<bool, String> {
     }
     match args {
         [] => return Ok(false),
+        [left, "-a", right] => return Ok(!left.is_empty() && !right.is_empty()),
+        [left, "-o", right] => return Ok(!left.is_empty() || !right.is_empty()),
         [text] => return Ok(!text.is_empty()),
         [operator, word] if is_unary_test(operator) => return Ok(test_word(call.shell, call.io, operator, word)),
-        // `! -o NAME` is no `or`.
         ["!", rest @ ..] if rest.len() < 4 => return Ok(!evaluate(call, rest)?),
         _ => {}
     }

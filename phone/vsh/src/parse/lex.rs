@@ -37,6 +37,9 @@ pub struct Lexer<'a> {
     pub line: usize,
     /// What a text that is not complete waits for, if that is known.
     pub missing: Option<Missing>,
+    /// No more text will come: a here-document may do without its end mark.
+    pub whole: bool,
+    pub unended: Option<String>,
 }
 
 /// What a `)` or an `esac` has yet to close.
@@ -82,7 +85,7 @@ fn no_descriptor(number: &str) -> Error {
 
 impl<'a> Lexer<'a> {
     pub fn new(text: &'a [char]) -> Lexer<'a> {
-        Lexer { text, at: 0, documents: Vec::new(), nested: 0, line: 1, missing: None }
+        Lexer { text, at: 0, documents: Vec::new(), nested: 0, line: 1, missing: None, whole: false, unended: None }
     }
 
     /// Reads what may hold more of its kind.
@@ -191,6 +194,9 @@ impl<'a> Lexer<'a> {
                 tokens.push((self.array(word)?, start));
             }
         }
+        if self.whole && self.peek(0).is_none() {
+            self.fill_documents(tokens)?;
+        }
         if !self.documents.is_empty() || self.peek(0) != *end {
             return Err(Error::Incomplete);
         }
@@ -289,7 +295,8 @@ impl<'a> Lexer<'a> {
         }
         let target = match operator {
             "<" => Target::Read(word),
-            ">" | ">|" => Target::Write(word),
+            ">" => Target::Write(word),
+            ">|" => Target::Over(word),
             ">>" => Target::Append(word),
             "<<<" => {
                 push(&mut word, '\n', true);
@@ -298,7 +305,7 @@ impl<'a> Lexer<'a> {
             ">&" | "<&" => match word.plain() {
                 Some("-") => Target::Close,
                 Some(number) if number.chars().all(|c| c.is_ascii_digit()) => Target::Same(number.parse().map_err(|_| no_descriptor(number))?),
-                _ => Target::Named { word, both: digits.is_empty() && !input },
+                _ => Target::Named { word, both: fd == 1 && !input },
             },
             _ => {
                 let quoted = word.0.iter().any(|part| matches!(part, Part::Text { quoted: true, .. }));
@@ -318,6 +325,10 @@ impl<'a> Lexer<'a> {
         for (token, mark, quoted, strip) in std::mem::take(&mut self.documents) {
             let mut body = String::new();
             loop {
+                if self.at >= self.text.len() && self.whole {
+                    self.unended = Some(mark);
+                    break;
+                }
                 if self.at >= self.text.len() {
                     self.missing = Some(Missing::Line(mark, strip));
                     return Err(Error::Incomplete);
@@ -454,7 +465,9 @@ impl<'a> Lexer<'a> {
     /// After `${`, with its `}`.
     fn braced(&mut self, quoted: bool) -> Result<Parameter, Error> {
         let start = self.at;
-        let named = self.peek(1).is_some_and(|c| c.is_ascii_alphanumeric() || "_@*".contains(c)) || self.starts("!#}");
+        // `${!#}` is the last argument, `${#}` their number, and `${!}` the last job.
+        let last = self.starts("!#") && self.peek(2).is_some_and(|c| "}%#/:^,@".contains(c));
+        let named = self.peek(1).is_some_and(|c| c.is_ascii_alphanumeric() || "_@*".contains(c)) || last;
         let before = self.peek(0).filter(|c| "#!".contains(*c) && named);
         self.at += before.is_some() as usize;
         let mut name = self.name().unwrap_or_default();
@@ -490,13 +503,18 @@ impl<'a> Lexer<'a> {
             return Ok(parameter);
         }
         self.at = start;
-        while self.peek(0).ok_or(Error::Incomplete)? != '}' {
-            self.at += 1;
-        }
-        unsupported(&format!("${{{}}}", self.text[start..self.at].iter().collect::<String>()))
+        if quoted { self.default_in_quotes()? } else { self.word(|c| c == '}')? };
+        self.peek(0).ok_or(Error::Incomplete)?;
+        let text: String = self.text[start..self.at].iter().collect();
+        self.at += 1;
+        Ok(Parameter { change: Some(Change::Unknown(format!("${{{text}}}"))), ..Parameter::named(String::new()) })
     }
 
     fn change(&mut self, quoted: bool) -> Result<Option<Change>, Error> {
+        if self.starts("@") && self.peek(2) == Some('}') && let Some(how) = self.peek(1).filter(|c| "QEUuL".contains(*c)) {
+            self.at += 2;
+            return Ok(Some(Change::As(how)));
+        }
         let or_empty = self.starts(":") && self.peek(1).is_some_and(|c| "-=+?".contains(c)) && self.eat(":");
         let Some(operator) = self.peek(0).filter(|c| "-=+?:#%/^,".contains(*c)) else { return Ok(None) };
         self.at += 1;
@@ -591,7 +609,7 @@ impl<'a> Lexer<'a> {
         }
         let list = self.nest(|lexer| {
             let list;
-            (list, lexer.nested) = parse_nested(lexer.line, &text, &Aliases::new())?;
+            (list, lexer.nested) = parse_nested(lexer.line, &text, true, &Aliases::new())?;
             Ok(list)
         })?;
         word.0.push(Part::Command { list, quoted });

@@ -65,6 +65,8 @@ fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
     // every start compiles them again, for several seconds.
     shell.variables.remove("PYTHONDONTWRITEBYTECODE");
     shell.export("PYTHONPYCACHEPREFIX", format!("{home}/.cache/python"));
+    shell.aliases.extend([("ll".into(), "ls -l".into()), ("la".into(), "ls -la".into())]);
+    shell.options.expand_aliases = true;
     let status = match command {
         Some(line) => run_one(&mut shell, line),
         None => converse(&mut shell),
@@ -130,6 +132,7 @@ fn converse(shell: &mut Shell) -> i32 {
         }
         let _ = print(&format!("\x1b]133;C;cmdline_url={}\x07", percent(&text)));
         io.job = Job::new();
+        shell.changed_traps(&io);
         tty.begin(&io.job);
         set_zone(shell);
         shell.run_lines(&list, &mut io);
