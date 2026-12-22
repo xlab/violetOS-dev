@@ -1193,7 +1193,12 @@ mod tests {
         use crate::streams::{Input, Output, Streams};
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
-        for line in ["sleep 60; echo no", "/bin/sleep 60; echo no", "while true; do true; done", "yes > /dev/null", "/bin/sleep 60 | cat", "yes | /bin/cat > /dev/null", "sleep 60 | wc", "for i in 1 2; do (/bin/sleep 60); done"] {
+        for line in [
+            "sleep 60; echo no", "/bin/sleep 60; echo no", "while true; do true; done", "yes > /dev/null", "/bin/sleep 60 | cat", "yes | /bin/cat > /dev/null", "sleep 60 | wc",
+            "for i in 1 2; do (/bin/sleep 60); done",
+            // Somebody in the background keeps a pipe open, and the shell waits for it: to read, or for room to write.
+            "{ /bin/sleep 5 & } | cat; echo no", "{ /bin/sleep 5 & } | read x; echo no", "yes | { exec 3<&0; /bin/sleep 5 <&3 & }; echo no",
+        ] {
             let mut shell = shell(&folder("interrupt"));
             let text = Arc::new(Mutex::new(Vec::new()));
             let job = Job::new();

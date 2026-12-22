@@ -63,7 +63,7 @@ pub struct Call<'a> {
 
 pub fn run(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &mut Streams) -> i32 {
     io.job.begins_with(None);
-    let out = BufWriter::with_capacity(8192, Writer { to: io.out.clone(), job: io.job.clone() });
+    let out = BufWriter::with_capacity(8192, Writer::new(io.out.clone(), &io.job));
     let mut call = Call { shell, name: &words[0], args: &words[1..], io, out, failed: false };
     let result = (builtin.run)(&mut call).and_then(|status| call.out.flush().map(|()| status));
     // The program of the same name may know what the one in the shell does not.

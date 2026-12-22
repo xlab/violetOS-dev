@@ -55,8 +55,9 @@ fn what_it_does_not_understand() {
 
 #[test]
 fn ending_it_ends_what_it_runs() {
-    for line in ["sleep 61", "/bin/sleep 61", "/bin/sleep 61 | cat"] {
-        let mut child = shell(&["-c", &format!("echo; {line}; echo no")]).stdout(Stdio::piped()).spawn().unwrap();
+    for line in ["sleep 61", "/bin/sleep 61", "/bin/sleep 61 | cat", "cat", "read x"] {
+        // Its input stays open and says nothing.
+        let mut child = shell(&["-c", &format!("echo; {line}; echo no")]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let mut output = child.stdout.take().unwrap();
         output.read_exact(&mut [0]).unwrap();
         std::thread::sleep(Duration::from_millis(100));
