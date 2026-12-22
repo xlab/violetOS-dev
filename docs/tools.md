@@ -33,18 +33,24 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
 
 - **Shell**: `/bin/sh` and `/bin/bash` are the phone's own shell, `phone/vsh`. It takes bash's options and most of its
   language: functions, arrays with numbers or names, `[[ ]]`, `$(( ))`, `${...}`, here documents, `<(...)`, descriptors
-  above 2, traps, `set -euo pipefail`. It does not know `>(...)`, `<>`, `select`, `coproc` and extended patterns, and says so.
+  above 2, traps, `declare -n`, `export -f`, `BASH_SOURCE`, `wait -n`, `set -euo pipefail`. It does not know `>(...)`, `<>`,
+  `select`, `coproc`, `fg` and extended patterns, and says so. Only commands of the shell itself get descriptors above 2, not
+  programs. `ulimit` says `unlimited`, and `complete` and `bind` do nothing.
   Of 77 scripts written to compare the two, 75 print the same as with bash 3.2. The other two ask which system they are on, and
   write `\u00E9`, which only a later bash knows. Some messages, `declare -p` and `type` have other words.
-- **Signals**: `trap` works for them. A signal ends whatever the shell runs at that time, a program too; then the commands
-  of the trap run, and the script goes on. bash would let the program end by itself first.
+- **Signals** end the shell's own work at once, and the command after it does not start. `trap` works for them, in each
+  subshell and job by itself. The shell cannot know whether whoever ends it has told its programs too, as `^C` and fx do, or only
+  the shell, as `Popen.terminate` does. So it passes a signal on to a program that still runs 0.3 s later, or 1 s if there is a
+  trap: bash would leave it running. `^C` it never passes on. A program that takes longer to tidy up may get TERM twice.
+  `bash -c` gives its process to its last program, as bash does, so for `bash -c 'python3 x.py'` there is no shell in between.
+  With a trap `sleep` ends at once for TERM; for HUP and USR1 the trap runs and the rest of the time passes.
 - **Text**: the shell takes text as UTF-8, whatever `LC_ALL` says: a character is never a byte, as it is with `LC_ALL=C`. Scripts,
   names, variables and data may hold any other bytes and keep them. Each of these counts as one character, and is in no
   class such as `[:alpha:]`. Two bytes that make a character only once they are joined (`$x$y`) count as two until a
   program or a file has them.
 - **Commands**: `PATH` is `/bin:/apps/vsh`. Each command of toybox has a file there, which any program can start. The
   shell has `ls`, `grep`, `find`, `xargs` and others built in, as that saves a process; with an option that they do not
-  know, the file of the same name runs.
+  know, the file of the same name runs. `command -v less` gives `/bin/less`, which the shell runs though there is no such file.
 - **Network**: programs in `/apps/vsh` have it, with TLS if they bring their own. Programs elsewhere, Python among
   them, do not: VioletOS gives permissions to an app's folder. Names resolve to stand-ins in 198.18.0.0/15; the real
   address is chosen beyond the phone ([network.md](network.md)).
@@ -54,7 +60,8 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
   `EAGAIN`; a branch changes this (below).
 - **Scripts, subshells and background jobs** are threads of the shell that runs them, not processes. `$$` of a script or
   pane and `$!` of anything but a single program are therefore numbers from 1,000,000,000 on, which only `kill` and
-  `wait` of the same app know: the first stands for that script or pane alone, the second for the whole job. A shell that
+  `wait` of the same app know: the first stands for that script or pane alone, the second for the whole job. `$BASHPID` is such a
+  number too. A shell that
   a program has started ends when nothing but programs is left in its background; before that `(sleep 5; echo late) &`
   keeps it, where bash would leave a process behind. `umask` holds for all panes until the subshell or script that set it ends.
 - **Depth**: a function, script, `eval`, `( )` or `$(...)` within itself ends with `too many commands within commands` when 6
@@ -77,7 +84,7 @@ What it took to run, beyond building it:
 | Stops its threads with signals | A signal ends the call a thread waits in: *VioletOS* |
 | Starts itself again as the supervisor of a command | `/proc/self/exe`: *VioletOS* |
 | Finds and ends what a command started | Process groups, sessions, orphans, `/proc/PID` of its own tree: *VioletOS* |
-| Needs three processes for a command: the supervisor, the shell, the program | Apps started in advance make room for any new process: *VioletOS* |
+| Needs up to three processes for a command: the supervisor, the shell, a program that is not its last | Apps started in advance make room for any new process: *VioletOS* |
 | Runs commands with the login shell, which must be bash, zsh or sh, and first asks it for its functions, aliases and options | `/etc/passwd`, `/bin/bash`, and a shell that speaks bash: *this repository* |
 | Refuses pages at addresses that are not public | One line less in its list, 198.18.0.0/15: `phone/tools/fx/stand-in-addresses.patch` |
 
