@@ -4,7 +4,11 @@ use super::usage;
 use std::ffi::{CStr, CString};
 use std::io;
 
-pub struct Regex(libc::regex_t);
+pub struct Regex {
+    compiled: libc::regex_t,
+    /// How many `( )` there are; one in `[ ]` counts too.
+    groups: usize,
+}
 
 impl Regex {
     pub fn new(pattern: &str, extended: bool, any_case: bool) -> io::Result<Regex> {
@@ -18,7 +22,7 @@ impl Regex {
                 libc::regerror(error, &compiled, why.as_mut_ptr(), why.len());
                 return Err(usage(&format!("{pattern}: {}", CStr::from_ptr(why.as_ptr()).to_string_lossy())));
             }
-            Ok(Regex(compiled))
+            Ok(Regex { compiled, groups: pattern.matches('(').count() - pattern.matches("\\(").count() })
         }
     }
 
@@ -27,14 +31,22 @@ impl Regex {
         let mut found = [libc::regmatch_t { rm_so: 0, rm_eo: 0 }];
         let flags = if from > 0 { libc::REG_NOTBOL } else { 0 };
         let rest = text.to_bytes_with_nul().get(from..).filter(|rest| !rest.is_empty())?;
-        let status = unsafe { libc::regexec(&self.0, rest.as_ptr().cast(), 1, found.as_mut_ptr(), flags) };
+        let status = unsafe { libc::regexec(&self.compiled, rest.as_ptr().cast(), 1, found.as_mut_ptr(), flags) };
         (status == 0).then(|| (from + found[0].rm_so as usize, from + found[0].rm_eo as usize))
+    }
+
+    /// The first match, then what each `( )` in it matched. Nothing when there is no match.
+    pub fn groups(&self, text: &CStr) -> Vec<Option<(usize, usize)>> {
+        let mut found = vec![libc::regmatch_t { rm_so: -1, rm_eo: -1 }; self.groups + 1];
+        let status = unsafe { libc::regexec(&self.compiled, text.as_ptr(), found.len(), found.as_mut_ptr(), 0) };
+        let place = |group: libc::regmatch_t| (group.rm_so >= 0).then_some((group.rm_so as usize, group.rm_eo as usize));
+        if status == 0 { found.into_iter().map(place).collect() } else { Vec::new() }
     }
 }
 
 impl Drop for Regex {
     fn drop(&mut self) {
-        unsafe { libc::regfree(&mut self.0) };
+        unsafe { libc::regfree(&mut self.compiled) };
     }
 }
 

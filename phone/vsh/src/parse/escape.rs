@@ -1,0 +1,94 @@
+//! `\n` and its like to characters, and text to what the shell reads back.
+
+use std::iter::Peekable;
+use std::str::Chars;
+
+/// (what the text says, whether a `\c` ended it)
+pub fn unescape(text: &str) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push(b'\n'),
+            Some('t') => out.push(b'\t'),
+            Some('r') => out.push(b'\r'),
+            Some('a') => out.push(7),
+            Some('b') => out.push(8),
+            Some('f') => out.push(0x0c),
+            Some('v') => out.push(0x0b),
+            Some('e' | 'E') => out.push(0x1b),
+            Some('0') => out.push(code(&mut chars, 0, 8, 3) as u8),
+            Some(digit @ '1'..='7') => out.push(code(&mut chars, digit as u32 - '0' as u32, 8, 2) as u8),
+            Some('x') => out.push(code(&mut chars, 0, 16, 2) as u8),
+            Some(letter @ ('u' | 'U')) => {
+                let code = code(&mut chars, 0, 16, if letter == 'u' { 4 } else { 8 });
+                out.extend(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER).to_string().bytes());
+            }
+            Some('c') => return (out, true),
+            Some('\\') | None => out.push(b'\\'),
+            Some(other) => {
+                out.push(b'\\');
+                out.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+        }
+    }
+    (out, false)
+}
+
+/// At most so many digits, after those that `value` stands for.
+fn code(chars: &mut Peekable<Chars>, mut value: u32, radix: u32, most: usize) -> u32 {
+    for _ in 0..most {
+        let Some(digit) = chars.peek().and_then(|c| c.to_digit(radix)) else { break };
+        value = value * radix + digit;
+        chars.next();
+    }
+    value
+}
+
+/// One word that says `text`, as bash's `%q` writes it.
+pub fn quote(text: &str) -> String {
+    if text.is_empty() {
+        return "''".into();
+    }
+    if text.chars().any(|c| c.is_control()) {
+        let mut out = String::from("$'");
+        for c in text.chars() {
+            match c {
+                '\n' => out += "\\n",
+                '\t' => out += "\\t",
+                '\r' => out += "\\r",
+                '\\' | '\'' => out.extend(['\\', c]),
+                c if c.is_control() => out += &format!("\\{:03o}", c as u32),
+                c => out.push(c),
+            }
+        }
+        return out + "'";
+    }
+    let mut out = String::new();
+    for (at, c) in text.char_indices() {
+        if " \t\\'\"$`|;&()<>*?[]{}!^,".contains(c) || (at == 0 && "~#".contains(c)) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn there_and_back() {
+        for (escaped, text) in [("a\\tb\\x41\\101\\0101\\q\\\\", "a\tbAAA\\q\\"), ("\\u00e9\\e", "é\x1b"), ("a\\cb", "a")] {
+            assert_eq!(String::from_utf8(unescape(escaped).0).unwrap(), text, "{escaped}");
+        }
+        for (text, quoted) in [("a-b/c.d", "a-b/c.d"), ("", "''"), ("a b's", "a\\ b\\'s"), ("a\nb'", "$'a\\nb\\''"), ("~", "\\~"), ("a~#", "a~#")] {
+            assert_eq!(quote(text), quoted);
+        }
+    }
+}

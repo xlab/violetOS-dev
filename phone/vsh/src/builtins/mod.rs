@@ -5,10 +5,16 @@ mod files;
 mod find;
 mod hash;
 mod pager;
+mod printf;
 mod regex;
+mod script;
 mod session;
+mod test;
 mod text;
 mod violet;
+
+pub use regex::{Regex, literal};
+pub use test::{BINARY_TESTS, is_unary_test, test_word, test_words};
 
 use crate::job::cancelled;
 use crate::shell::{Shell, why};
@@ -24,8 +30,13 @@ pub struct Builtin {
     pub run: fn(&mut Call) -> io::Result<i32>,
 }
 
-const GROUPS: [(&str, &[Builtin]); 4] =
-    [("Files", files::BUILTINS), ("Text", text::BUILTINS), ("Session", session::BUILTINS), ("This phone", violet::BUILTINS)];
+const GROUPS: [(&str, &[Builtin]); 5] = [
+    ("Files", files::BUILTINS),
+    ("Text", text::BUILTINS),
+    ("Session", session::BUILTINS),
+    ("Scripts", script::BUILTINS),
+    ("This phone", violet::BUILTINS),
+];
 
 pub fn find(name: &str) -> Option<&'static Builtin> {
     GROUPS.iter().flat_map(|(_, group)| group.iter()).find(|builtin| builtin.name == name)
@@ -46,6 +57,7 @@ pub struct Call<'a> {
 }
 
 pub fn run(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &Streams) -> i32 {
+    io.job.begins_with(None);
     let out = BufWriter::with_capacity(8192, Writer { to: io.out.clone(), job: io.job.clone() });
     let mut call = Call { shell, name: &words[0], args: &words[1..], io, out, failed: false };
     let result = (builtin.run)(&mut call).and_then(|status| call.out.flush().map(|()| status));
@@ -90,7 +102,7 @@ impl Call<'_> {
 
     /// A file by its name, or the input for "-".
     pub fn open(&self, name: &str) -> io::Result<Reader> {
-        if name == "-" {
+        if matches!(name, "-" | "/dev/stdin") {
             return Ok(self.input());
         }
         let file = File::open(self.shell.path(name))?;
@@ -218,7 +230,9 @@ fn help(call: &mut Call) -> io::Result<i32> {
     writeln!(
         call.out,
         "\x1b[1mPrograms\x1b[0m\n  /bin/python3. A program has pipes, not a terminal: full-screen ones do not work.\n\
-         \x1b[1mLanguage\x1b[0m\n  | < > >> 2>&1 && || ; & $NAME $(command) if while until for {{ }} ( ) <<END"
+         \x1b[1mLanguage\x1b[0m\n  | |& < > >> 2>&1 &> && || ; & ! {{ }} ( ) if while until for case NAME() {{ }}\n  \
+         $NAME ${{NAME...}} NAME=( ) $(command) $(( )) (( )) [[ ]] {{a,b}} {{1..9}} * ? [a-z] <<END <<< < <(command)\n  \
+         Not here: descriptors above 2, <( ) as a file, declare -A, select, coproc, +( )"
     )?;
     Ok(0)
 }

@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 /// A ^C that no program answered for this long: the next one kills.
 const PATIENCE: Duration = Duration::from_millis(500);
+/// How long a job may take to run its first command.
+const STARTING: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub struct Job {
@@ -21,6 +23,8 @@ pub struct Job {
 #[derive(Default)]
 struct State {
     pids: Vec<i32>,
+    /// What it ran first: a process, or (None) something inside the shell.
+    first: Option<Option<i32>>,
     /// The first ^C since a program last wrote something.
     unanswered: Option<Instant>,
 }
@@ -54,7 +58,20 @@ impl Job {
         self.answer();
     }
 
+    /// Only the first call counts.
+    pub fn begins_with(&self, pid: Option<i32>) {
+        self.state.lock().unwrap().first.get_or_insert(pid);
+        self.changed.notify_all();
+    }
+
+    /// The process it began with, if any. It may have ended.
+    pub fn first_pid(&self) -> Option<i32> {
+        let state = self.state.lock().unwrap();
+        self.changed.wait_timeout_while(state, STARTING, |state| state.first.is_none()).unwrap().0.first.flatten()
+    }
+
     pub fn add(&self, pid: i32) {
+        self.begins_with(Some(pid));
         self.state.lock().unwrap().pids.push(pid);
         if self.is_cancelled() {
             kill(pid, libc::SIGINT);

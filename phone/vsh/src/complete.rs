@@ -80,6 +80,7 @@ fn last_word(text: &str) -> Last {
 fn commands(shell: &Shell) -> Vec<String> {
     let mut out: Vec<String> = builtins::names().map(String::from).collect();
     out.extend(shell.aliases.keys().cloned());
+    out.extend(shell.functions.keys().cloned());
     for folder in shell.get("PATH").unwrap_or("/bin").split(':') {
         out.extend(names(Path::new(folder)));
     }

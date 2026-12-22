@@ -1,0 +1,606 @@
+//! Characters to tokens: quotes, `$`, here-documents, and what has rules of its
+//! own: `[[ ]]`, `(( ))`, `NAME=( )`.
+
+use crate::builtins::{BINARY_TESTS, is_unary_test};
+use crate::parse::escape::unescape;
+use crate::parse::{Aliases, Change, Condition, Error, Index, List, Parameter, Part, Target, Word, is_name, parse, parse_tokens, push, start_at_home};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Token {
+    Word(Word),
+    /// `NAME=(...)`, or `+=`
+    Array { name: String, append: bool, values: Vec<Word> },
+    Condition(Condition),
+    /// What `((...))` holds.
+    Sum(String),
+    Operator(&'static str),
+    Redirect(u8, Target),
+    Newline,
+    End,
+}
+
+/// With where it starts in the text.
+pub type Tokens = Vec<(Token, usize)>;
+
+pub struct Lexer<'a> {
+    text: &'a [char],
+    at: usize,
+    /// Here-documents whose text begins after the next newline: (token, end mark, quoted, strip tabs)
+    documents: Vec<(usize, String, bool, bool)>,
+}
+
+/// What a `)` or an `esac` has yet to close.
+#[derive(Clone, Copy, PartialEq)]
+enum Open {
+    Parenthesis,
+    /// Of `case`: the patterns, up to the `)` that has no `(`.
+    Pattern,
+    /// Of `case`: the commands after them.
+    Arm,
+}
+
+const OPERATORS: [&str; 11] = [";;&", ";;", ";&", "&&", "||", "|&", ";", "&", "|", "(", ")"];
+const REDIRECTS: [&str; 10] = ["<<<", "<<-", "<<", "<>", "<&", ">>", ">&", ">|", "<", ">"];
+const BEFORE_COMMANDS: [&str; 10] = ["if", "then", "elif", "else", "while", "until", "do", "!", "time", "{"];
+
+fn ends_word(c: char) -> bool {
+    " \t\n;&|()<>".contains(c)
+}
+
+fn unsupported<T>(what: &str) -> Result<T, Error> {
+    Err(Error::Syntax(format!("{what} is not supported")))
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(text: &'a [char]) -> Lexer<'a> {
+        Lexer { text, at: 0, documents: Vec::new() }
+    }
+
+    fn peek(&self, ahead: usize) -> Option<char> {
+        self.text.get(self.at + ahead).copied()
+    }
+
+    fn starts(&self, prefix: &str) -> bool {
+        prefix.chars().enumerate().all(|(i, c)| self.peek(i) == Some(c))
+    }
+
+    fn eat(&mut self, text: &str) -> bool {
+        let found = self.starts(text);
+        self.at += if found { text.len() } else { 0 };
+        found
+    }
+
+    fn skip_blanks(&mut self) {
+        while self.starts(" ") || self.starts("\t") || self.starts("\\\n") {
+            self.at += if self.peek(0) == Some('\\') { 2 } else { 1 };
+        }
+        if self.peek(0) == Some('#') {
+            self.at = self.line_end();
+        }
+    }
+
+    fn line_end(&self) -> usize {
+        self.text[self.at..].iter().position(|&c| c == '\n').map_or(self.text.len(), |length| self.at + length)
+    }
+
+    /// All tokens, closed by End.
+    pub fn tokens(&mut self) -> Result<Tokens, Error> {
+        self.tokens_to(None)
+    }
+
+    /// `end`: the `)` of a `$(`.
+    fn tokens_to(&mut self, end: Option<char>) -> Result<Tokens, Error> {
+        let mut tokens: Tokens = Vec::new();
+        let mut open = Vec::new();
+        // Whether a command may begin here, so that `[[` and `case` are more than words.
+        let mut command = true;
+        loop {
+            self.skip_blanks();
+            let start = self.at;
+            let next = self.peek(0);
+            if (next == end && open.is_empty()) || next.is_none() {
+                break;
+            }
+            let in_pattern = open.last() == Some(&Open::Pattern);
+            if self.eat("\n") {
+                self.fill_documents(&mut tokens)?;
+                tokens.push((Token::Newline, start));
+                command = true;
+            } else if self.starts("((") && let Some(text) = self.sum()? {
+                tokens.push((Token::Sum(text), start));
+            } else if let Some(redirect) = self.redirect(&tokens)? {
+                tokens.extend(redirect.into_iter().map(|token| (token, start)));
+            } else if let Some(operator) = OPERATORS.into_iter().find(|operator| self.eat(operator)) {
+                match (operator, open.last_mut()) {
+                    ("(", top) if top != Some(&mut Open::Pattern) => open.push(Open::Parenthesis),
+                    (")", Some(top @ Open::Pattern)) => *top = Open::Arm,
+                    (")", Some(Open::Parenthesis)) => drop(open.pop()),
+                    (";;" | ";&" | ";;&", Some(top @ Open::Arm)) => *top = Open::Pattern,
+                    _ => {}
+                }
+                tokens.push((Token::Operator(operator), start));
+                command = true;
+            } else if command && !in_pattern && self.starts("[[") && self.peek(2).is_none_or(char::is_whitespace) {
+                self.at += 2;
+                let condition = self.either()?;
+                if !self.mark("]]") {
+                    return Err(self.unexpected_in_condition());
+                }
+                tokens.push((Token::Condition(condition), start));
+                command = false;
+            } else {
+                let word = self.word(ends_word)?;
+                let plain = word.plain().unwrap_or_default();
+                match plain {
+                    "case" if command && !in_pattern => open.push(Open::Pattern),
+                    "esac" if in_pattern || (command && open.last() == Some(&Open::Arm)) => drop(open.pop()),
+                    _ if plain.strip_prefix('{').and_then(|name| name.strip_suffix('}')).is_some_and(is_name) && (self.starts("<") || self.starts(">")) => {
+                        return unsupported(&format!("a descriptor in {plain}"));
+                    }
+                    _ => {}
+                }
+                command = (command && BEFORE_COMMANDS.contains(&plain)) || plain == "{";
+                tokens.push((self.array(word)?, start));
+            }
+        }
+        if !self.documents.is_empty() || self.peek(0) != end {
+            return Err(Error::Incomplete);
+        }
+        tokens.push((Token::End, self.at));
+        Ok(tokens)
+    }
+
+    /// `NAME=` before a `(` begins an array; another word there has no meaning.
+    fn array(&mut self, word: Word) -> Result<Token, Error> {
+        let Some(text) = word.plain().filter(|_| self.peek(0) == Some('(')) else { return Ok(Token::Word(word)) };
+        if text.ends_with(['?', '*', '+', '@', '!']) && text != "!" {
+            return unsupported("a pattern with ( )");
+        }
+        let Some(name) = text.strip_suffix('=') else { return Ok(Token::Word(word)) };
+        let (name, append) = name.strip_suffix('+').map_or((name, false), |name| (name, true));
+        if !is_name(name) {
+            return Ok(Token::Word(word));
+        }
+        self.at += 1;
+        let mut values = Vec::new();
+        loop {
+            self.skip_blanks();
+            match self.peek(0) {
+                Some('\n') => self.at += 1,
+                Some(')') => break self.at += 1,
+                None => return Err(Error::Incomplete),
+                Some(c) if ends_word(c) => return Err(Error::Syntax(format!("unexpected {c} in {name}=( )"))),
+                Some('[') if self.text[self.at..self.line_end()].windows(2).take_while(|pair| !ends_word(pair[0])).any(|pair| pair == [']', '=']) => {
+                    return unsupported("[INDEX]=VALUE in ( )");
+                }
+                Some(_) => values.extend(crate::parse::braces::expand(self.word(ends_word)?)?),
+            }
+        }
+        Ok(Token::Array { name: name.into(), append, values })
+    }
+
+    fn redirect(&mut self, tokens: &Tokens) -> Result<Option<Vec<Token>>, Error> {
+        let start = self.at;
+        let digits: String = self.text[start..].iter().take_while(|c| c.is_ascii_digit()).collect();
+        self.at += digits.len();
+        let both = digits.is_empty() && self.starts("&>") && self.eat("&");
+        let Some(operator) = REDIRECTS.into_iter().find(|operator| self.eat(operator)) else {
+            self.at = start;
+            return Ok(None);
+        };
+        let input = operator.starts_with('<');
+        let fd = match digits.as_str() {
+            "" => !input as u8,
+            "0" | "1" | "2" => digits.as_bytes()[0] - b'0',
+            _ => return unsupported(&format!("descriptor {digits}; only 0, 1 and 2 are there: {digits}{operator}")),
+        };
+        if matches!(operator, "<>" | "<&") {
+            return unsupported(operator);
+        }
+        if input != (fd == 0) {
+            return unsupported(&format!("{digits}{operator}"));
+        }
+        self.skip_blanks();
+        if operator == "<" && self.eat("<(") {
+            return Ok(Some(vec![Token::Redirect(0, Target::Output(self.commands()?))]));
+        }
+        if matches!(operator, "<" | ">") && (self.starts("(") || self.starts(">(")) {
+            return unsupported(&format!("{operator}( ), other than as < <( ),"));
+        }
+        let mut word = self.word(ends_word)?;
+        if word.0.is_empty() {
+            return Err(if self.peek(0).is_none() { Error::Incomplete } else { Error::Syntax(format!("{operator} needs a name")) });
+        }
+        let target = match operator {
+            "<" => Target::Read(word),
+            ">" | ">|" => Target::Write(word),
+            ">>" => Target::Append(word),
+            "<<<" => {
+                push(&mut word, '\n', true);
+                Target::Text(word)
+            }
+            ">&" => match word.plain() {
+                Some("1") => Target::Same(1),
+                Some("2") => Target::Same(2),
+                Some(other) if other == "-" || other.parse::<usize>().is_ok() => return unsupported(&format!(">&{other}")),
+                _ if digits.is_empty() => return Ok(Some(vec![Token::Redirect(1, Target::Write(word)), Token::Redirect(2, Target::Same(1))])),
+                _ => return Err(Error::Syntax(">& needs 1 or 2".into())),
+            },
+            _ => {
+                let quoted = word.0.iter().any(|part| matches!(part, Part::Text { quoted: true, .. }));
+                let mark = word.0.iter().map(|part| if let Part::Text { text, .. } = part { text.as_str() } else { "" }).collect();
+                self.documents.push((tokens.len(), mark, quoted, operator == "<<-"));
+                Target::Text(Word::default())
+            }
+        };
+        let mut out = vec![Token::Redirect(fd, target)];
+        if both {
+            out.push(Token::Redirect(2, Target::Same(1)));
+        }
+        Ok(Some(out))
+    }
+
+    fn fill_documents(&mut self, tokens: &mut Tokens) -> Result<(), Error> {
+        for (token, mark, quoted, strip) in std::mem::take(&mut self.documents) {
+            let mut body = String::new();
+            loop {
+                if self.at >= self.text.len() {
+                    return Err(Error::Incomplete);
+                }
+                let end = self.line_end();
+                let line: String = self.text[self.at..end].iter().collect();
+                self.at = (end + 1).min(self.text.len());
+                let line = if strip { line.trim_start_matches('\t') } else { &line };
+                if line == mark {
+                    break;
+                }
+                body.push_str(line);
+                body.push('\n');
+            }
+            let word = if quoted { Word(vec![Part::Text { text: body, quoted: true }]) } else { unquoted(&body)? };
+            tokens[token].0 = Token::Redirect(0, Target::Text(word));
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- words
+
+    fn word(&mut self, ends: fn(char) -> bool) -> Result<Word, Error> {
+        let mut word = Word::default();
+        while let Some(c) = self.peek(0).filter(|&c| !ends(c)) {
+            self.at += 1;
+            self.piece(&mut word, c)?;
+        }
+        start_at_home(&mut word);
+        Ok(word)
+    }
+
+    /// `c`, which was just read, and what belongs to it.
+    fn piece(&mut self, word: &mut Word, c: char) -> Result<(), Error> {
+        match c {
+            '\\' => {
+                let next = self.peek(0).ok_or(Error::Incomplete)?;
+                self.at += 1;
+                if next != '\n' {
+                    push(word, next, true);
+                }
+            }
+            '\'' => {
+                let length = self.text[self.at..].iter().position(|&c| c == '\'').ok_or(Error::Incomplete)?;
+                let text = self.text[self.at..self.at + length].iter().collect();
+                self.at += length + 1;
+                word.0.push(Part::Text { text, quoted: true });
+            }
+            '"' => {
+                let inner = self.quoted("\"")?;
+                self.at += 1;
+                if inner.0.is_empty() {
+                    word.0.push(Part::Text { text: String::new(), quoted: true });
+                }
+                word.0.extend(inner.0);
+            }
+            '$' => self.dollar(word, false)?,
+            '`' => self.backquoted(word, false)?,
+            _ => push(word, c, false),
+        }
+        Ok(())
+    }
+
+    /// Text in which only `$`, backquotes and `\` mean something, up to one of `ends`; without any, to the end.
+    fn quoted(&mut self, ends: &str) -> Result<Word, Error> {
+        let mut word = Word::default();
+        loop {
+            match self.peek(0) {
+                None if ends.is_empty() => return Ok(word),
+                None => return Err(Error::Incomplete),
+                Some(c) if ends.contains(c) => return Ok(word),
+                Some(c) => {
+                    self.at += 1;
+                    match (c, self.peek(0)) {
+                        ('$', _) => self.dollar(&mut word, true)?,
+                        ('`', _) => self.backquoted(&mut word, true)?,
+                        ('\\', Some('\n')) => self.at += 1,
+                        ('\\', Some(next)) if "$`\\".contains(next) || ends.contains(next) => {
+                            self.at += 1;
+                            push(&mut word, next, true);
+                        }
+                        _ => push(&mut word, c, true),
+                    }
+                }
+            }
+        }
+    }
+
+    /// After a `$`.
+    fn dollar(&mut self, word: &mut Word, quoted: bool) -> Result<(), Error> {
+        if self.starts("((") && let Some(text) = self.sum()? {
+            word.0.push(Part::Sum { expression: unquoted(&text)?, quoted });
+        } else if self.eat("(") {
+            word.0.push(Part::Command { list: self.commands()?, quoted });
+        } else if self.eat("{") {
+            word.0.push(Part::Variable { parameter: Box::new(self.braced(quoted)?), quoted });
+        } else if !quoted && self.eat("'") {
+            let start = self.at;
+            while self.peek(0).ok_or(Error::Incomplete)? != '\'' {
+                self.at += if self.peek(0) == Some('\\') { 2 } else { 1 };
+            }
+            let text: String = self.text[start..self.at].iter().collect();
+            self.at += 1;
+            let text = String::from_utf8_lossy(&unescape(&text.replace("\\'", "'").replace("\\\"", "\"")).0).into_owned();
+            word.0.push(Part::Text { text, quoted: true });
+        } else if let Some(name) = self.name() {
+            word.0.push(Part::Variable { parameter: Box::new(Parameter::named(name)), quoted });
+        } else if quoted || self.peek(0) != Some('"') {
+            push(word, '$', quoted);
+        }
+        Ok(())
+    }
+
+    /// A name, or one character that stands for something: `$?`. After `$1` a digit is text.
+    fn name(&mut self) -> Option<String> {
+        let first = self.peek(0)?;
+        let length = if first.is_ascii_alphabetic() || first == '_' {
+            self.text[self.at..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '_').count()
+        } else {
+            ("?#@*$!-".contains(first) || first.is_ascii_digit()) as usize
+        };
+        let name = self.text[self.at..self.at + length].iter().collect();
+        self.at += length;
+        Some(name).filter(|_| length > 0)
+    }
+
+    /// After `${`, with its `}`.
+    fn braced(&mut self, quoted: bool) -> Result<Parameter, Error> {
+        let start = self.at;
+        let before = self.peek(0).filter(|c| "#!".contains(*c) && self.peek(1).is_some_and(|c| c.is_ascii_alphanumeric() || "_@*".contains(c)));
+        self.at += before.is_some() as usize;
+        let mut name = self.name().unwrap_or_default();
+        while name.starts_with(|c: char| c.is_ascii_digit()) && let Some(digit) = self.peek(0).filter(char::is_ascii_digit) {
+            name.push(digit);
+            self.at += 1;
+        }
+        let mut parameter = Parameter::named(name);
+        if is_name(&parameter.name) && self.eat("[") {
+            parameter.index = Some(if self.eat("@]") {
+                Index::Each
+            } else if self.eat("*]") {
+                Index::Joined
+            } else {
+                let index = self.quoted("]")?;
+                self.at += 1;
+                Index::At(index)
+            });
+        }
+        parameter.change = match before {
+            Some('#') => Some(Change::Length),
+            Some(_) => Some(Change::Named),
+            None => self.change(quoted)?,
+        };
+        if self.eat("}") && !parameter.name.is_empty() {
+            return Ok(parameter);
+        }
+        self.at = start;
+        while self.peek(0).ok_or(Error::Incomplete)? != '}' {
+            self.at += 1;
+        }
+        unsupported(&format!("${{{}}}", self.text[start..self.at].iter().collect::<String>()))
+    }
+
+    fn change(&mut self, quoted: bool) -> Result<Option<Change>, Error> {
+        let or_empty = self.starts(":") && self.peek(1).is_some_and(|c| "-=+?".contains(c)) && self.eat(":");
+        let Some(operator) = self.peek(0).filter(|c| "-=+?:#%/^,".contains(*c)) else { return Ok(None) };
+        self.at += 1;
+        let twice = "#%/^,".contains(operator) && self.eat(&operator.to_string());
+        let closes = |c| c == '}';
+        Ok(Some(match operator {
+            ':' => {
+                let from = self.quoted(":}")?;
+                let length = if self.eat(":") { Some(self.quoted("}")?) } else { None };
+                Change::Slice { from, length }
+            }
+            '#' | '%' => Change::Trim { from_end: operator == '%', most: twice, pattern: self.word(closes)? },
+            '/' => {
+                let edge = self.peek(0).filter(|c| !twice && "#%".contains(*c));
+                self.at += edge.is_some() as usize;
+                let pattern = self.word(|c| c == '/' || c == '}')?;
+                let with = if self.eat("/") { self.word(closes)? } else { Word::default() };
+                Change::Replace { every: twice, edge, pattern, with }
+            }
+            '^' | ',' => Change::Case { upper: operator == '^', every: twice },
+            _ if quoted => Change::Default { operator, or_empty, word: self.default_in_quotes()? },
+            _ => Change::Default { operator, or_empty, word: self.word(closes)? },
+        }))
+    }
+
+    /// What follows `:-` in `"${x:-...}"`: of the quotes, only `"` means something.
+    fn default_in_quotes(&mut self) -> Result<Word, Error> {
+        let mut word = self.quoted("\"}")?;
+        while self.eat("\"") {
+            word.0.extend(self.quoted("\"")?.0);
+            self.at += 1;
+            word.0.extend(self.quoted("\"}")?.0);
+        }
+        Ok(word)
+    }
+
+    /// The commands of a `$(` or `<(`, with its `)`.
+    fn commands(&mut self) -> Result<List, Error> {
+        let documents = std::mem::take(&mut self.documents);
+        let tokens = self.tokens_to(Some(')'))?;
+        self.at += 1;
+        self.documents = documents;
+        parse_tokens(tokens, self.text, &Aliases::new())
+    }
+
+    /// What is in `((...))`. None when these are two `(`, and each has its own `)`.
+    fn sum(&mut self) -> Result<Option<String>, Error> {
+        let start = self.at;
+        self.at += 2;
+        self.skip_to_parenthesis()?;
+        let text = self.text[start + 2..self.at - 1].iter().collect();
+        if self.eat(")") {
+            return Ok(Some(text));
+        }
+        self.at = start;
+        Ok(None)
+    }
+
+    /// Past the `)` that closes the `(` before the position.
+    fn skip_to_parenthesis(&mut self) -> Result<(), Error> {
+        let mut depth = 1;
+        while let Some(c) = self.peek(0) {
+            self.at += 1;
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 1 => return Ok(()),
+                ')' => depth -= 1,
+                '\\' | '\'' | '"' => self.piece(&mut Word::default(), c)?,
+                _ => {}
+            }
+        }
+        Err(Error::Incomplete)
+    }
+
+    fn backquoted(&mut self, word: &mut Word, quoted: bool) -> Result<(), Error> {
+        let mut text = String::new();
+        loop {
+            let c = self.peek(0).ok_or(Error::Incomplete)?;
+            self.at += 1;
+            match (c, self.peek(0)) {
+                ('`', _) => break,
+                ('\\', Some(next)) if "$`\\".contains(next) || (quoted && next == '"') => {
+                    self.at += 1;
+                    text.push(next);
+                }
+                _ => text.push(c),
+            }
+        }
+        word.0.push(Part::Command { list: parse(&text, &Aliases::new())?, quoted });
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- [[ ]]
+
+    fn skip_space(&mut self) {
+        while self.starts("\n") || self.starts(" ") || self.starts("\t") || self.starts("\\\n") {
+            self.at += if self.peek(0) == Some('\\') { 2 } else { 1 };
+        }
+    }
+
+    fn mark(&mut self, mark: &str) -> bool {
+        self.skip_space();
+        self.eat(mark)
+    }
+
+    fn unexpected_in_condition(&mut self) -> Error {
+        let rest: String = self.text[self.at..].iter().skip_while(|c| c.is_whitespace()).take_while(|c| !c.is_whitespace()).collect();
+        if rest.is_empty() { Error::Incomplete } else { Error::Syntax(format!("unexpected {rest} in [[ ]]")) }
+    }
+
+    fn either(&mut self) -> Result<Condition, Error> {
+        let mut left = self.both()?;
+        while self.mark("||") {
+            left = Condition::Either(Box::new(left), Box::new(self.both()?));
+        }
+        Ok(left)
+    }
+
+    fn both(&mut self) -> Result<Condition, Error> {
+        let mut left = self.test()?;
+        while self.mark("&&") {
+            left = Condition::Both(Box::new(left), Box::new(self.test()?));
+        }
+        Ok(left)
+    }
+
+    fn test(&mut self) -> Result<Condition, Error> {
+        if self.mark("(") {
+            let inner = self.either()?;
+            return if self.mark(")") { Ok(inner) } else { Err(self.unexpected_in_condition()) };
+        }
+        if self.starts("]]") {
+            return Err(self.unexpected_in_condition());
+        }
+        let first = self.operand()?;
+        if first.plain() == Some("!") {
+            return Ok(Condition::Not(Box::new(self.test()?)));
+        }
+        self.skip_space();
+        if ["]]", "&&", "||", ")"].into_iter().any(|end| self.starts(end)) {
+            return Ok(Condition::Word("-n".into(), first));
+        }
+        if let Some(operator) = first.plain().filter(|operator| is_unary_test(operator)) {
+            return Ok(Condition::Word(operator.into(), self.operand()?));
+        }
+        let start = self.at;
+        let operator = match self.peek(0) {
+            Some(c @ ('<' | '>')) => {
+                self.at += 1;
+                c.to_string()
+            }
+            _ => self.word(ends_word)?.plain().unwrap_or_default().to_string(),
+        };
+        if !BINARY_TESTS.contains(&operator.as_str()) {
+            self.at = start;
+            return Err(self.unexpected_in_condition());
+        }
+        let second = if operator == "=~" { self.regex()? } else { self.operand()? };
+        Ok(Condition::Words(first, operator, second))
+    }
+
+    fn operand(&mut self) -> Result<Word, Error> {
+        self.skip_space();
+        let word = self.word(ends_word)?;
+        if word.0.is_empty() {
+            return Err(self.unexpected_in_condition());
+        }
+        if self.peek(0) == Some('(') && word.plain().is_some_and(|text| text.ends_with(['?', '*', '+', '@', '!'])) {
+            return unsupported("a pattern with ( )");
+        }
+        Ok(word)
+    }
+
+    /// What follows `=~`: here `(`, `|` and what else ends a word belong to it, and `\s` keeps its `\`.
+    fn regex(&mut self) -> Result<Word, Error> {
+        self.skip_space();
+        let (mut word, mut depth) = (Word::default(), 0);
+        while let Some(c) = self.peek(0).filter(|&c| if depth == 0 { !c.is_whitespace() && c != ')' } else { c != '\n' }) {
+            self.at += 1;
+            depth += (c == '(') as i32 - (c == ')') as i32;
+            match self.peek(0) {
+                Some(next) if c == '\\' && next.is_ascii_alphanumeric() => {
+                    push(&mut word, c, false);
+                    push(&mut word, next, false);
+                    self.at += 1;
+                }
+                _ => self.piece(&mut word, c)?,
+            }
+        }
+        if word.0.is_empty() || depth > 0 { Err(self.unexpected_in_condition()) } else { Ok(word) }
+    }
+}
+
+/// A here-document or a sum: text in which only `$`, backquotes and `\` mean something.
+pub fn unquoted(text: &str) -> Result<Word, Error> {
+    Lexer::new(&text.chars().collect::<Vec<_>>()).quoted("")
+}

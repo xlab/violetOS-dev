@@ -1,33 +1,35 @@
 //! The shell itself: folders, variables, jobs, time.
 
+use super::printf::{echo, printf};
 use super::{Builtin, Call, help, number, pause, usage};
 use crate::phone;
 use crate::pane::ending;
 use crate::program::signal;
-use crate::shell::{Leave, Variable, why};
+use crate::shell::{Leave, Shell, why};
+use crate::shell::sum;
 use crate::tty::RESET_MODES;
+use crate::shell::variables::Variable;
 use std::ffi::CString;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "help", usage: "[COMMAND]  this list", run: help },
     Builtin { name: "cd", usage: "[FOLDER | -]  change the folder", run: cd },
     Builtin { name: "pwd", usage: " the folder", run: pwd },
-    Builtin { name: "echo", usage: "[-n] [-e] [TEXT]", run: echo },
-    Builtin { name: "printf", usage: "FORMAT [VALUE]..  %s %d %x %c %%", run: printf },
-    Builtin { name: "read", usage: "[NAME]..  a line of input into variables", run: read },
+    Builtin { name: "echo", usage: "[-n] [-e] [TEXT]..", run: echo },
+    Builtin { name: "printf", usage: "[-v NAME] FORMAT [VALUE]..  %s %b %q %c %d %x %o %f %e %g %%", run: printf },
     Builtin { name: "env", usage: "[NAME=VALUE].. [COMMAND]", run: env },
-    Builtin { name: "export", usage: "[NAME[=VALUE]]..  give a variable to programs", run: export },
-    Builtin { name: "unset", usage: "NAME..", run: unset },
+    Builtin { name: "export", usage: "[-n] [NAME[=VALUE]]..  give a variable to programs", run: export },
+    Builtin { name: "unset", usage: "[-f] NAME..", run: unset },
+    Builtin { name: "umask", usage: "[-S] [MODE]  what new files do not allow", run: umask },
     Builtin { name: "alias", usage: "[NAME='COMMAND']..", run: alias },
     Builtin { name: "unalias", usage: "NAME..", run: unalias },
     Builtin { name: "history", usage: "[-c | N]  lines typed before; -c forgets them", run: history },
     Builtin { name: "sh", usage: "FILE [ARGUMENT].. | -c COMMAND  run a script", run: sh },
-    Builtin { name: "source", usage: "FILE  run a script in this shell", run: source },
+    Builtin { name: "source", usage: "FILE [ARGUMENT]..  run a script in this shell", run: source },
+    Builtin { name: ".", usage: "as source", run: source },
     Builtin { name: "which", usage: "NAME..  what a name runs", run: which },
-    Builtin { name: "test", usage: "EXPRESSION  -e -f -d -s -z -n = != -eq -ne -lt -le -gt -ge", run: test },
-    Builtin { name: "[", usage: "EXPRESSION ]  as test", run: test },
     Builtin { name: "true", usage: "", run: |_| Ok(0) },
     Builtin { name: "false", usage: "", run: |_| Ok(1) },
     Builtin { name: ":", usage: "", run: |_| Ok(0) },
@@ -37,8 +39,8 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "hostname", usage: "", run: hostname },
     Builtin { name: "uptime", usage: "", run: uptime },
     Builtin { name: "id", usage: "", run: id },
-    Builtin { name: "jobs", usage: "commands started with &", run: jobs },
-    Builtin { name: "wait", usage: "[%JOB]  until they end", run: wait },
+    Builtin { name: "jobs", usage: "[-p]  commands started with &; $! is the last", run: jobs },
+    Builtin { name: "wait", usage: "[%JOB | PID]..  until they end", run: wait },
     Builtin { name: "kill", usage: "[-SIGNAL] PID | %JOB ..", run: kill },
     Builtin { name: "break", usage: "[N]", run: |call| leave(call, Leave::Break) },
     Builtin { name: "continue", usage: "[N]", run: |call| leave(call, Leave::Continue) },
@@ -48,8 +50,10 @@ pub const BUILTINS: &[Builtin] = &[
 ];
 
 fn cd(call: &mut Call) -> io::Result<i32> {
-    let back = call.args.first().is_some_and(|arg| arg == "-");
-    let to = match call.args.first() {
+    // There are no links here that these could be about.
+    let to = call.args.iter().find(|arg| !matches!(arg.as_str(), "-P" | "-L" | "--"));
+    let back = to.is_some_and(|arg| arg == "-");
+    let to = match to {
         Some(_) if back => call.shell.get("OLDPWD").ok_or_else(|| usage("no folder before this one"))?,
         Some(name) => name,
         None => call.shell.get("HOME").unwrap_or("/"),
@@ -73,135 +77,6 @@ fn pwd(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
-fn echo(call: &mut Call) -> io::Result<i32> {
-    let flags = call.args.iter().take_while(|arg| matches!(arg.as_str(), "-n" | "-e" | "-ne" | "-en")).count();
-    let has = |letter| call.args[..flags].iter().any(|arg| arg.contains(letter));
-    let mut text = call.args[flags..].join(" ").into_bytes();
-    if has('e') {
-        text = unescape(&String::from_utf8_lossy(&text));
-    }
-    if !has('n') {
-        text.push(b'\n');
-    }
-    call.out.write_all(&text)?;
-    Ok(0)
-}
-
-fn unescape(text: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
-            continue;
-        }
-        let code = |chars: &mut std::iter::Peekable<std::str::Chars>, mut value: u32, radix, most| {
-            for _ in 0..most {
-                let Some(digit) = chars.peek().and_then(|c| c.to_digit(radix)) else { break };
-                value = value * radix + digit;
-                chars.next();
-            }
-            value as u8
-        };
-        match chars.next() {
-            Some('n') => out.push(b'\n'),
-            Some('t') => out.push(b'\t'),
-            Some('r') => out.push(b'\r'),
-            Some('a') => out.push(7),
-            Some('b') => out.push(8),
-            Some('e') => out.push(0x1b),
-            Some('0') => out.push(code(&mut chars, 0, 8, 3)),
-            Some(digit @ '1'..='7') => out.push(code(&mut chars, digit as u32 - '0' as u32, 8, 2)),
-            Some('x') => out.push(code(&mut chars, 0, 16, 2)),
-            Some('\\') | None => out.push(b'\\'),
-            Some(other) => {
-                out.push(b'\\');
-                out.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes());
-            }
-        }
-    }
-    out
-}
-
-fn printf(call: &mut Call) -> io::Result<i32> {
-    let (format, mut values) = call.args.split_first().ok_or_else(|| usage("needs a format"))?;
-    loop {
-        let before = values.len();
-        let out = format_once(format, &mut values)?;
-        call.out.write_all(&out)?;
-        // The format again for the values it has not used.
-        if values.is_empty() || values.len() == before {
-            return Ok(0);
-        }
-    }
-}
-
-fn format_once(format: &str, values: &mut &[String]) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut rest = format;
-    while let Some(at) = rest.find('%') {
-        out.extend(unescape(&rest[..at]));
-        rest = &rest[at + 1..];
-        let length = rest.find(|c: char| c.is_ascii_alphabetic() || c == '%').ok_or_else(|| usage("% at the end"))?;
-        let (spec, kind) = (&rest[..length], rest.as_bytes()[length]);
-        rest = &rest[length + 1..];
-        if kind == b'%' {
-            out.push(b'%');
-            continue;
-        }
-        let value = values.split_first().map_or("", |(value, more)| {
-            *values = more;
-            value
-        });
-        let integer = || if value.is_empty() { Ok(0) } else { value.parse::<i64>().map_err(|_| usage(&format!("{value} is not a number"))) };
-        let (width, precision) = spec.split_once('.').map_or((spec, None), |(width, precision)| (width, precision.parse().ok()));
-        let text = match kind {
-            b's' => precision.map_or(value.to_string(), |most| value.chars().take(most).collect()),
-            b'b' => String::from_utf8_lossy(&unescape(value)).into_owned(),
-            b'c' => value.chars().take(1).collect(),
-            b'd' | b'i' | b'u' => integer()?.to_string(),
-            b'x' => format!("{:x}", integer()?),
-            b'X' => format!("{:X}", integer()?),
-            b'o' => format!("{:o}", integer()?),
-            b'f' => format!("{:.*}", precision.unwrap_or(6), if value.is_empty() { 0.0 } else { value.parse::<f64>().map_err(|_| usage(&format!("{value} is not a number")))? }),
-            other => return Err(usage(&format!("no format %{}", other as char))),
-        };
-        let left = width.starts_with('-');
-        let zero = width.starts_with('0') && kind != b's';
-        let fill = width.trim_start_matches(['-', '0']).parse::<usize>().unwrap_or(0).saturating_sub(text.chars().count());
-        let padded = match (left, zero, text.strip_prefix('-')) {
-            (true, ..) => text.clone() + &" ".repeat(fill),
-            (_, true, Some(digits)) => format!("-{}{digits}", "0".repeat(fill)),
-            (_, true, None) => "0".repeat(fill) + &text,
-            _ => " ".repeat(fill) + &text,
-        };
-        out.extend_from_slice(padded.as_bytes());
-    }
-    out.extend(unescape(rest));
-    Ok(out)
-}
-
-fn read(call: &mut Call) -> io::Result<i32> {
-    let names: Vec<&String> = call.args.iter().filter(|arg| *arg != "-r").collect();
-    // Byte by byte: what follows the line is for whoever reads next.
-    let (mut input, mut line, mut byte, mut ended) = (call.input(), Vec::new(), [0], true);
-    while input.read(&mut byte)? > 0 {
-        if byte[0] == b'\n' {
-            ended = false;
-            break;
-        }
-        line.push(byte[0]);
-    }
-    let line = String::from_utf8_lossy(&line).into_owned();
-    let mut rest = line.trim();
-    for (i, name) in names.iter().enumerate() {
-        let (value, after) = if i + 1 == names.len() { (rest, "") } else { rest.split_once(char::is_whitespace).unwrap_or((rest, "")) };
-        call.shell.set(name, value.into());
-        rest = after.trim_start();
-    }
-    Ok(ended as i32)
-}
-
 fn env(call: &mut Call) -> io::Result<i32> {
     let given = call.args.iter().take_while(|arg| arg.contains('=')).count();
     let mut shell = call.shell.clone();
@@ -210,31 +85,69 @@ fn env(call: &mut Call) -> io::Result<i32> {
     }
     if given < call.args.len() {
         call.out.flush()?;
-        return Ok(shell.external(&call.args[given..], call.io));
+        return Ok(shell.invoke_command(&call.args[given..], call.io));
     }
+    show_exported(&shell, &mut call.out)
+}
+
+fn show_exported(shell: &Shell, out: &mut impl Write) -> io::Result<i32> {
     for (name, Variable { value, .. }) in shell.variables.iter().filter(|(_, variable)| variable.exported) {
-        writeln!(call.out, "{name}={value}")?;
+        writeln!(out, "{name}={value}")?;
     }
     Ok(0)
 }
 
 fn export(call: &mut Call) -> io::Result<i32> {
-    for arg in call.args {
-        let (name, value) = match arg.split_once('=') {
-            Some((name, value)) => (name, value.to_string()),
-            None => (arg.as_str(), call.shell.get(arg).unwrap_or_default().to_string()),
-        };
-        if !crate::parse::is_name(name) {
-            return Err(usage(&format!("{name} is not a name")));
+    let options = call.options("np", "")?;
+    for arg in &options.rest {
+        let (name, value) = arg.split_once('=').map_or((arg.as_str(), None), |(name, value)| (name, Some(value.to_string())));
+        let (name, append) = name.strip_suffix('+').map_or((name, false), |name| (name, true));
+        if value.is_some() || call.shell.get(name).is_none() {
+            let value = value.unwrap_or_default();
+            let value = if append { call.shell.appended(name, 0, value) } else { value };
+            call.shell.assign(name, None, value).map_err(|what| usage(&what))?;
         }
-        call.shell.export(name, value);
+        if let Some(variable) = call.shell.variables.get_mut(name) {
+            variable.exported = !options.has('n');
+        }
     }
-    if call.args.is_empty() { env(call) } else { Ok(0) }
+    if options.rest.is_empty() { show_exported(call.shell, &mut call.out) } else { Ok(0) }
 }
 
 fn unset(call: &mut Call) -> io::Result<i32> {
-    for name in call.args {
-        call.shell.variables.remove(name);
+    let options = call.options("vf", "")?;
+    for name in &options.rest {
+        if options.has('f') || (!options.has('v') && !call.shell.variables.contains_key(name) && call.shell.functions.contains_key(name)) {
+            call.shell.functions.remove(name);
+            continue;
+        }
+        let element = name.strip_suffix(']').and_then(|name| name.split_once('['));
+        let result = match element {
+            Some((name, index)) => sum::evaluate(index, call.shell).and_then(|index| call.shell.unset(name, Some(index))),
+            None => call.shell.unset(name, None),
+        };
+        if let Err(what) = result {
+            call.complain(&what);
+        }
+    }
+    Ok(0)
+}
+
+/// Of the whole process: the phone keeps no other.
+fn umask(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("S", "")?;
+    if let Some(mode) = options.rest.first() {
+        let mode = u32::from_str_radix(mode, 8).ok().filter(|mode| *mode <= 0o777).ok_or_else(|| usage(&format!("{mode} is not a mode such as 022")))?;
+        unsafe { libc::umask(mode as libc::mode_t) };
+        return Ok(0);
+    }
+    let mode = unsafe { libc::umask(0o22) };
+    unsafe { libc::umask(mode) };
+    if options.has('S') {
+        let allowed = |shift: u32| "rwx".chars().zip([4, 2, 1]).filter(|(_, bit)| mode as u32 >> shift & bit == 0).map(|(letter, _)| letter).collect::<String>();
+        writeln!(call.out, "u={},g={},o={}", allowed(6), allowed(3), allowed(0))?;
+    } else {
+        writeln!(call.out, "{mode:04o}")?;
     }
     Ok(0)
 }
@@ -280,22 +193,31 @@ fn history(call: &mut Call) -> io::Result<i32> {
 }
 
 fn sh(call: &mut Call) -> io::Result<i32> {
+    let mut shell = call.shell.fresh();
     match call.args {
-        [flag, line, ..] if flag == "-c" => {
-            let mut shell = call.shell.clone();
-            shell.arguments = if call.args.len() > 2 { call.args[2..].to_vec() } else { vec!["sh".into()] };
-            let status = shell.run_text(line, call.io);
-            Ok(if let Some(Leave::Exit(status)) = shell.leave { status } else { status })
+        [flag, line, arguments @ ..] if flag == "-c" => {
+            shell.arguments = if arguments.is_empty() { vec!["sh".into()] } else { arguments.to_vec() };
+            Ok(shell.run_text(line, call.io))
         }
-        [file, ..] => Ok(call.shell.script(&call.shell.path(file), call.args, call.io)),
+        [file, ..] => Ok(shell.script(&call.shell.path(file), call.args, call.io)),
         [] => Err(usage("needs a file; this is the shell already")),
     }
 }
 
 fn source(call: &mut Call) -> io::Result<i32> {
-    let file = call.args.first().ok_or_else(|| usage("needs a file"))?;
-    let text = String::from_utf8_lossy(&call.read(file)?).into_owned();
-    Ok(call.shell.run_text(&text, call.io))
+    let (file, arguments) = call.args.split_first().ok_or_else(|| usage("needs a file"))?;
+    let text = String::from_utf8_lossy(&call.read(file).map_err(|error| io::Error::other(format!("{file}: {}", why(&error))))?).into_owned();
+    let before = (!arguments.is_empty()).then(|| {
+        let arguments = [&call.shell.arguments[..1], arguments].concat();
+        std::mem::replace(&mut call.shell.arguments, arguments)
+    });
+    call.shell.sources.push(file.clone());
+    let status = call.shell.include(&text, call.io);
+    call.shell.sources.pop();
+    if let Some(before) = before {
+        call.shell.arguments = before;
+    }
+    Ok(call.shell.returned(status))
 }
 
 fn which(call: &mut Call) -> io::Result<i32> {
@@ -312,45 +234,6 @@ fn which(call: &mut Call) -> io::Result<i32> {
         }
     }
     Ok(status)
-}
-
-fn test(call: &mut Call) -> io::Result<i32> {
-    let mut args: Vec<&str> = call.args.iter().map(String::as_str).collect();
-    if call.name == "[" && args.pop() != Some("]") {
-        return Err(usage("needs a ] at the end"));
-    }
-    Ok(!evaluate(call, &args)? as i32)
-}
-
-fn evaluate(call: &Call, args: &[&str]) -> io::Result<bool> {
-    for (operator, any) in [("-o", true), ("-a", false)] {
-        if let Some(at) = args.iter().position(|arg| *arg == operator).filter(|&at| at > 0 && at + 1 < args.len()) {
-            let (left, right) = (evaluate(call, &args[..at])?, evaluate(call, &args[at + 1..])?);
-            return Ok(if any { left || right } else { left && right });
-        }
-    }
-    let about = |name: &str| std::fs::metadata(call.shell.path(name)).ok();
-    let integer = |text: &str| text.trim().parse::<i64>().map_err(|_| usage(&format!("{text} is not a number")));
-    Ok(match args {
-        [] => false,
-        [text] => !text.is_empty(),
-        ["!", rest @ ..] => !evaluate(call, rest)?,
-        ["-n", text] => !text.is_empty(),
-        ["-z", text] => text.is_empty(),
-        ["-e" | "-r" | "-w" | "-x", name] => about(name).is_some(),
-        ["-f", name] => about(name).is_some_and(|file| file.is_file()),
-        ["-d", name] => about(name).is_some_and(|file| file.is_dir()),
-        ["-s", name] => about(name).is_some_and(|file| file.len() > 0),
-        [a, "=" | "==", b] => a == b,
-        [a, "!=", b] => a != b,
-        [a, "-eq", b] => integer(a)? == integer(b)?,
-        [a, "-ne", b] => integer(a)? != integer(b)?,
-        [a, "-lt", b] => integer(a)? < integer(b)?,
-        [a, "-le", b] => integer(a)? <= integer(b)?,
-        [a, "-gt", b] => integer(a)? > integer(b)?,
-        [a, "-ge", b] => integer(a)? >= integer(b)?,
-        _ => return Err(usage(&format!("cannot test {}", args.join(" ")))),
-    })
 }
 
 fn sleep(call: &mut Call) -> io::Result<i32> {
@@ -420,35 +303,46 @@ fn id(call: &mut Call) -> io::Result<i32> {
 }
 
 fn jobs(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("pl", "")?;
     for background in call.shell.background.lock().unwrap().iter() {
+        let status = *background.status.lock().unwrap();
+        if options.has('p') {
+            if status.is_none() {
+                writeln!(call.out, "{}", background.name())?;
+            }
+            continue;
+        }
         let pids: Vec<String> = background.job.pids().iter().map(i32::to_string).collect();
-        let state = background.status.lock().unwrap().map_or("running".into(), ending);
+        let state = status.map_or("running".into(), ending);
         writeln!(call.out, "[{}] {state}  {}  {}", background.number, background.source, pids.join(" "))?;
     }
     Ok(0)
 }
 
-/// "%2" or "2"
-fn job_number(text: &str) -> Option<usize> {
-    text.strip_prefix('%')?.parse().ok()
-}
-
+/// What each name stands for ends with; without a name all have to end, which is 0.
 fn wait(call: &mut Call) -> io::Result<i32> {
-    let wanted = call.args.first().map(|arg| job_number(arg).ok_or_else(|| usage("needs %JOB"))).transpose()?;
-    let mut status = 0;
-    loop {
-        let mut running = false;
-        for background in call.shell.background.lock().unwrap().iter().filter(|b| wanted.is_none_or(|number| number == b.number)) {
-            match *background.status.lock().unwrap() {
-                Some(code) => status = code,
-                None => running = true,
-            }
+    if call.args.is_empty() {
+        while call.shell.background.lock().unwrap().iter().any(|background| background.status.lock().unwrap().is_none()) {
+            pause(call, Duration::from_millis(20))?;
         }
-        if !running {
-            return Ok(status);
-        }
-        pause(call, Duration::from_millis(20))?;
+        return Ok(0);
     }
+    let mut last = 0;
+    for name in call.args {
+        let status = call.shell.background.lock().unwrap().iter().find(|background| background.is(name)).map(|background| background.status.clone());
+        let Some(status) = status else {
+            call.complain(&format!("{name} is no job of this shell"));
+            last = 127;
+            continue;
+        };
+        last = loop {
+            if let Some(status) = *status.lock().unwrap() {
+                break status;
+            }
+            pause(call, Duration::from_millis(20))?;
+        };
+    }
+    Ok(last)
 }
 
 const SIGNALS: [(&str, i32); 9] = [
@@ -463,20 +357,25 @@ const SIGNALS: [(&str, i32); 9] = [
     ("CHLD", libc::SIGCHLD),
 ];
 
+/// "TERM" or "15"
+pub fn signal_number(name: &str) -> Option<i32> {
+    SIGNALS.iter().find(|(known, _)| *known == name).map(|(_, number)| *number).or(name.parse().ok())
+}
+
 fn kill(call: &mut Call) -> io::Result<i32> {
     let (mut number, mut targets) = (libc::SIGTERM, call.args);
     if let Some(name) = targets.first().and_then(|arg| arg.strip_prefix('-')) {
-        let named = SIGNALS.iter().find(|(known, _)| *known == name.trim_start_matches("SIG")).map(|(_, number)| *number);
-        number = named.or(name.parse().ok()).ok_or_else(|| usage(&format!("no signal {name}")))?;
+        number = signal_number(name.trim_start_matches("SIG")).ok_or_else(|| usage(&format!("no signal {name}")))?;
         targets = &targets[1..];
     }
     if targets.is_empty() {
         return Err(usage("needs a PID or %JOB"));
     }
     for target in targets {
-        if let Some(wanted) = job_number(target) {
+        if target.starts_with('%') {
             let background = call.shell.background.lock().unwrap();
-            let Some(found) = background.iter().find(|b| b.number == wanted) else {
+            let found = background.iter().find(|background| background.is(target) && background.status.lock().unwrap().is_none());
+            let Some(found) = found else {
                 drop(background);
                 call.complain(&format!("{target}: no such job"));
                 continue;
@@ -493,9 +392,13 @@ fn kill(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
+/// `break` and `continue`
 fn leave(call: &mut Call, how: fn(usize) -> Leave) -> io::Result<i32> {
     let loops = call.args.first().map_or(Ok(1), |arg| number(arg))?.max(1);
-    call.shell.leave = Some(how(loops));
+    if call.shell.loops == 0 {
+        return Err(usage("is only for loops"));
+    }
+    call.shell.leave = Some(how(loops.min(call.shell.loops)));
     Ok(0)
 }
 
