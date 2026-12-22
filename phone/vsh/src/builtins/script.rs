@@ -1,6 +1,6 @@
 //! What scripts are made of: options, arguments, functions, reading lines.
 
-use super::session::signal_number;
+use super::session::{SIGNALS, signal_number};
 use super::test::test;
 use super::{Builtin, Call, Options, number, usage};
 use crate::bytes::{self, decode, encode, from_os};
@@ -32,7 +32,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "type", usage: "[-a] [-t|-p|-P] NAME..  what a name is", run: kind },
     Builtin { name: "trap", usage: "[-p] COMMANDS EXIT|ERR|SIGNAL..  when the shell ends, a command fails or a signal comes", run: trap },
     Builtin { name: "hash", usage: "[-r] [NAME]..  whether there is such a command", run: hash },
-    Builtin { name: "compgen", usage: "[-abckv] [-A KIND] [-W WORDS] [START]  names there are", run: compgen },
+    Builtin { name: "compgen", usage: "[-abcekv] [-A KIND] [-W WORDS] [START]  names there are", run: compgen },
     Builtin { name: "getopts", usage: "LETTERS NAME [ARGUMENT]..", run: getopts },
     Builtin { name: "let", usage: "SUM..", run: arithmetic },
     Builtin { name: "read", usage: "[-r] [-s] [-p PROMPT] [-t SECONDS] [-u DESCRIPTOR] [-d END] [-n COUNT | -N COUNT] [-a ARRAY] [NAME]..", run: read },
@@ -154,9 +154,10 @@ fn getopts(call: &mut Call) -> io::Result<i32> {
     let args = if rest.is_empty() { call.shell.arguments[1..].to_vec() } else { rest.to_vec() };
     let mut at: usize = call.shell.get("OPTIND").and_then(|text| text.parse().ok()).unwrap_or(1).max(1);
     let quiet = letters.starts_with(':');
+    let tells = call.shell.get("OPTERR") != Some("0");
     let set = |call: &mut Call, name: &str, value: String| call.shell.assign(name, None, value).map_err(wrong);
     // The status stays 0, so that the loop comes to its `?`.
-    let complain = |call: &Call, what: &str| call.shell.complain(call.io, &format!("getopts: {what}"));
+    let complain = |call: &Call, what: &str| if tells { call.shell.complain(call.io, &format!("getopts: {what}")) };
     let word = args.get(at - 1).filter(|word| word.starts_with('-') && *word != "-");
     let Some(word) = word.filter(|word| *word != "--") else {
         set(call, "OPTIND", (at + word.is_some() as usize).to_string())?;
@@ -572,10 +573,11 @@ fn hash(call: &mut Call) -> io::Result<i32> {
 }
 
 fn compgen(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("abckv", "AW")?;
+    let options = call.options("abcekv", "AW")?;
     let start = options.rest.first().map_or("", String::as_str);
     let kinds: Vec<&str> = options.all("A").map(|(_, kind)| kind).collect();
-    if let Some(kind) = kinds.iter().find(|kind| !["alias", "function", "builtin", "keyword", "variable", "command"].contains(kind)) {
+    let known = ["alias", "arrayvar", "builtin", "command", "export", "function", "keyword", "setopt", "shopt", "signal", "variable"];
+    if let Some(kind) = kinds.iter().find(|kind| !known.contains(kind)) {
         return Err(usage(&format!("no kind {kind}")));
     }
     let wanted = |letter, kind| options.has(letter) || kinds.contains(&kind);
@@ -594,7 +596,23 @@ fn compgen(call: &mut Call) -> io::Result<i32> {
         names.extend(KEYWORDS.map(String::from));
     }
     if wanted('v', "variable") {
-        names.extend(call.shell.variables.keys().cloned());
+        names.extend(call.shell.names().into_iter().map(String::from));
+    }
+    let variables = |of_these: fn(&Variable) -> bool| call.shell.variables.iter().filter(move |(_, variable)| of_these(variable)).map(|(name, _)| name.clone());
+    if wanted('e', "export") {
+        names.extend(variables(|variable| variable.exported));
+    }
+    if kinds.contains(&"arrayvar") {
+        names.extend(variables(|variable| variable.array.is_some()));
+    }
+    if kinds.contains(&"setopt") {
+        names.extend(shell::Options::NAMES.map(String::from));
+    }
+    if kinds.contains(&"shopt") {
+        names.extend(shell::Options::known().into_iter().map(String::from));
+    }
+    if kinds.contains(&"signal") {
+        names.extend(SIGNALS.map(|(name, _)| format!("SIG{name}")));
     }
     names.extend(options.value('W').unwrap_or_default().split_whitespace().map(String::from));
     names.retain(|name| name.starts_with(start));

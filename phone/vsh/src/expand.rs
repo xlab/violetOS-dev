@@ -178,7 +178,7 @@ impl Shell {
             (true, Some(Change::Keys)) => self.array(name).iter().flat_map(|array| array.keys()).map(Key::to_string).collect(),
             // Not one by one: `for ((i = 0; i < ${#a[@]}; i++))` asks each time.
             (true, Some(Change::Length)) => vec![self.array(name).map_or(0, |array| array.len()).to_string()],
-            (true, Some(Change::Names)) => self.variables.keys().filter(|known| known.starts_with(name.as_str())).cloned().collect(),
+            (true, Some(Change::Names)) => self.names().into_iter().filter(|known| known.starts_with(name.as_str())).map(String::from).collect(),
             (true, _) => self.array(name).iter().flat_map(|array| array.values()).cloned().collect(),
             _ => self.element(name, key.as_ref()).into_iter().collect(),
         };

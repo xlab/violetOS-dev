@@ -67,6 +67,7 @@ fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
     shell.export("PYTHONPYCACHEPREFIX", format!("{home}/.cache/python"));
     shell.aliases.extend([("ll".into(), "ls -l".into()), ("la".into(), "ls -la".into())]);
     shell.options.expand_aliases = true;
+    shell.count_level();
     let status = match command {
         Some(line) => run_one(&mut shell, line),
         None => converse(&mut shell),

@@ -9,6 +9,7 @@ use crate::builtins;
 use crate::bytes::{decode, encode, from_os, to_os};
 use crate::parse::escape::quote;
 use crate::history::History;
+use crate::phone;
 use crate::job::{Job, Process, Trapped, know, new_number};
 use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Script, Simple, TOO_DEEP, Target, Value, Word, parse_begun};
 use crate::stack;
@@ -465,11 +466,23 @@ impl Shell {
                 None => shell.export(&name, value),
             }
         }
+        let [_, host, ..] = phone::system();
+        for (name, value) in [("HOSTNAME", host.as_str()), ("HOSTTYPE", "aarch64"), ("MACHTYPE", "aarch64-unknown-linux-gnu"), ("PS4", "+ "), ("OPTERR", "1")] {
+            shell.variables.entry(name.into()).or_insert_with(|| Variable { value: value.into(), ..Variable::default() });
+        }
+        // Not what a parent has these as.
+        shell.set("OPTIND", "1".into());
         shell.export("HOME", home.into());
         shell.export("TERM", shell.tty.term.clone());
         shell.export("PWD", shell.cwd.clone());
         shell.variables.insert("IFS".into(), Variable { value: SPACES.into(), ..Variable::default() });
         shell
+    }
+
+    /// `$SHLVL`: for a shell that another one started, one more.
+    pub fn count_level(&mut self) {
+        let level: i64 = self.get("SHLVL").and_then(|text| text.trim().parse().ok()).unwrap_or(0);
+        self.export("SHLVL", if (0..999).contains(&level) { level + 1 } else { (level >= 0) as i64 }.to_string());
     }
 
     fn exported_variables(&self) -> impl Iterator<Item = (String, String)> {
@@ -1890,6 +1903,10 @@ mod tests {
                 "z\nx 1\na\nb $1\nf() { cat <<X; }\nx $1\nX\n"),
             ("unalias -a; alias a='b c'; alias -p; compgen -a; \\builtin eval -- 'echo $1' $((1+1))", 0, "alias a='b c'\na\n2\n"),
             ("shopt -p nullglob globasciiranges; shopt -s nullglob; shopt -p nullglob; trap - DEBUG; set +x +v", 0, "shopt -u nullglob\nshopt -s globasciiranges\nshopt -s nullglob\n"),
+            ("export E1=1; F1=2; compgen -e E1; compgen -e F1 || compgen -v F1; a1=(x); compgen -A arrayvar; compgen -A shopt nocase; compgen -v EPOCH; echo ${!EPOCH@}", 0,
+                "E1\nF1\na1\nnocaseglob\nnocasematch\nEPOCHREALTIME\nEPOCHSECONDS\nEPOCHREALTIME EPOCHSECONDS\n"),
+            ("((EPOCHSECONDS > 1700000000)) && [[ $EPOCHREALTIME == *.?????? ]] && [ $HOSTNAME = $(uname -n) ] && [ $GROUPS = $(id -g) ] && ((SRANDOM != SRANDOM)) && echo $OPTIND \"$PS4\" $HOSTTYPE", 0, "1 +  aarch64\n"),
+            ("sh -c 'echo $SHLVL; sh -c \"echo \\$SHLVL\"; env' | grep -E '^(.$|SHLVL)'; SHLVL=x PS4=y OPTIND=7 sh -c 'echo $SHLVL $PS4 $OPTIND; OPTERR=0; getopts a x -b; echo $x'", 0, "1\n2\nSHLVL=1\n1 y 1\n?\n"),
             ("env -i A=1 env -0 | tr '\\0' ,; /usr/local/bin/pwd > /dev/null && echo is; ((BASH_VERSINFO[0] > 3)) && echo new", 0, "A=1,is\nnew\n"),
             ("read -t 0.05 x < <(sleep 0.3); echo $?; read -t 5 x <<< in; echo $? $x", 0, "142\n0 in\n"),
         ]);

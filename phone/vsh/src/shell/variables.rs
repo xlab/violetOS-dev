@@ -3,11 +3,11 @@
 use crate::parse::is_name;
 use crate::shell::{Frame, Options, Shell};
 use crate::shell::sum;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The bash whose language this shell takes.
 pub const BASH_VERSION: &str = "5.2.0(1)-vsh";
@@ -54,6 +54,13 @@ pub struct Variable {
 
 /// What `IFS` is at first: the characters that split `$name`.
 pub const SPACES: &str = " \t\n";
+
+/// Names that `own` and `array` have a value for.
+const OWN: [&str; 24] = [
+    "BASH", "BASHOPTS", "BASHPID", "BASH_COMMAND", "BASH_LINENO", "BASH_SOURCE", "BASH_SUBSHELL", "BASH_VERSINFO", "BASH_VERSION",
+    "EPOCHREALTIME", "EPOCHSECONDS", "EUID", "FUNCNAME", "GROUPS", "LINENO", "OSTYPE", "PIPESTATUS", "PPID", "RANDOM", "SECONDS",
+    "SHELLOPTS", "SRANDOM", "UID", "_",
+];
 
 impl Shell {
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -223,6 +230,7 @@ impl Shell {
             // Scripts ask for these before they use what only bash has.
             "BASH_VERSINFO" => return numbered(["5", "2", "0", "1", "vsh", "aarch64"].map(String::from).to_vec()),
             "@" | "*" => return numbered(self.arguments[1..].to_vec()),
+            "GROUPS" => return numbered(groups().iter().map(u32::to_string).collect()),
             "PIPESTATUS" => return numbered(self.statuses.iter().map(i32::to_string).collect()),
             "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO" => {
                 let tell = |frame: &Frame| match name {
@@ -237,6 +245,11 @@ impl Shell {
         }
         let variable = self.variables.get(name)?;
         variable.array.clone().or_else(|| numbered(vec![variable.value.clone()]))
+    }
+
+    /// The variables, and what else `$name` knows.
+    pub fn names(&self) -> BTreeSet<&str> {
+        self.variables.keys().map(String::as_str).chain(OWN).collect()
     }
 
     /// The value of a name that is no variable.
@@ -259,11 +272,30 @@ impl Shell {
             "BASH" => "/bin/bash".into(),
             "BASH_VERSION" => BASH_VERSION.into(),
             "LINENO" => self.line.to_string(),
+            "EPOCHSECONDS" => since_1970().as_secs().to_string(),
+            "EPOCHREALTIME" => format!("{}.{:06}", since_1970().as_secs(), since_1970().subsec_micros()),
             "SECONDS" => self.started.elapsed().as_secs().to_string(),
-            "RANDOM" => (RandomState::new().build_hasher().finish() & 0x7fff).to_string(),
+            "RANDOM" => (random() & 0x7fff).to_string(),
+            "SRANDOM" => (random() as u32).to_string(),
             _ => return self.arguments.get(name.parse::<usize>().ok()?).cloned(),
         })
     }
+}
+
+fn since_1970() -> Duration {
+    SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default()
+}
+
+fn random() -> u64 {
+    RandomState::new().build_hasher().finish()
+}
+
+/// The user's own first.
+fn groups() -> Vec<u32> {
+    let mut all = [0; 64];
+    let count = unsafe { libc::getgroups(all.len() as i32, all.as_mut_ptr()) }.max(0) as usize;
+    let own = unsafe { libc::getgid() };
+    std::iter::once(own).chain(all[..count].iter().copied().filter(|&group| group != own)).collect()
 }
 
 /// Where `$name` finds the value of an array.

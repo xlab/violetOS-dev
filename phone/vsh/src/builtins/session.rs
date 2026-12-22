@@ -535,7 +535,7 @@ fn wait(call: &mut Call) -> io::Result<i32> {
     Ok(last)
 }
 
-const SIGNALS: [(&str, i32); 16] = [
+pub const SIGNALS: [(&str, i32); 16] = [
     ("HUP", libc::SIGHUP),
     ("INT", libc::SIGINT),
     ("QUIT", libc::SIGQUIT),
