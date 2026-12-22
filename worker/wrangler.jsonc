@@ -1,0 +1,37 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "violetos-net",
+  "main": "./src/index.ts",
+  "compatibility_date": "2026-12-20",
+  // One door only, the one below.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{"pattern": "net.violetos.dev", "zone_name": "violetos.dev", "custom_domain": true}],
+  // The address of every connection is in its URL. An invocation log would keep where each visitor went.
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": {"enabled": true, "invocation_logs": false},
+    "traces": {"enabled": false}
+  },
+  "vars": {
+    // Pages that may use the tunnel. "*." stands for one label.
+    "ALLOWED_ORIGINS": "https://violetos.dev https://www.violetos.dev https://violetos.pages.dev https://*.violetos.pages.dev",
+    // Where a visitor of the bare address is sent.
+    "SITE": "https://violetos.dev",
+    // What each region's container may carry in one UTC day, both ways together.
+    "DAY_GIB": "20"
+  },
+  // Stops a flood before it wakes a container or costs a Durable Object request. The container's own limits are the
+  // exact ones: these counts are kept per Cloudflare location and lag behind.
+  "ratelimits": [{"name": "CONNECTS", "namespace_id": "7681", "simple": {"limit": 240, "period": 60}}],
+  "containers": [
+    {
+      "class_name": "Tunnel",
+      "scheduling_policy": "durable_object",
+      "images": {"tunnel": {"dockerfile": "../tunnel/Dockerfile", "build_context": "../tunnel"}}
+    }
+  ],
+  "durable_objects": {"bindings": [{"name": "TUNNEL", "class_name": "Tunnel"}]},
+  "migrations": [{"tag": "v1", "new_sqlite_classes": ["Tunnel"]}]
+}
