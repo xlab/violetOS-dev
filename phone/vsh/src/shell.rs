@@ -623,23 +623,30 @@ impl Shell {
         for (name, values) in &simple.arrays {
             arrays.push((name, self.elements(values, io)?));
         }
+        // To where the shell writes, not the command: `$(command 2>&1)` is without it.
+        let trace = |shell: &Shell, io: &Streams| {
+            if shell.options.xtrace {
+                shell.complain(io, &format!("+ {}", words.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" ")));
+            }
+        };
         let mut redirected = None;
         if !redirects.is_empty() {
             let streams = match self.redirect(redirects, io) {
                 Ok(streams) => streams,
                 Err(error) => {
+                    trace(self, io);
                     self.complain(io, &error);
                     return Ok(1);
                 }
             };
             // `command exec > file` too
             if words.iter().skip_while(|word| *word == "command").eq(["exec"]) {
+                trace(self, io);
                 *io = streams;
                 return Ok(0);
             }
             redirected = Some(streams);
         }
-        let io = redirected.as_mut().unwrap_or(io);
         // `NAME=value command`: for this command only.
         let mut hidden = Hidden::new();
         for assignment in &simple.assignments {
@@ -650,9 +657,8 @@ impl Shell {
             }
             self.variables.entry(assignment.name.clone()).and_modify(|variable| variable.exported = true);
         }
-        if self.options.xtrace {
-            self.complain(io, &format!("+ {}", words.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" ")));
-        }
+        trace(self, io);
+        let io = redirected.as_mut().unwrap_or(io);
         let status = io.job.cancelled_status().unwrap_or_else(|| self.invoke(&words, io));
         if let Some(streams) = redirected {
             outer.follow(streams, redirects);
@@ -1054,6 +1060,17 @@ mod tests {
             ("while true; do exec > l; break; done 2> m; echo in; cat l >&2", 0, "in\n"),
             ("trap 'cat o >&2' EXIT; f() { exec > o; }; f; echo in", 0, "in\n"),
             ("sh -c 'exec > p; echo in'; echo out; cat p", 0, "out\nin\n"),
+        ]);
+    }
+
+    /// `set -x` writes to where the shell does, not where the command does.
+    #[test]
+    fn traces() {
+        check("traces", &[
+            ("set -x; v=$(echo a 2>&1); echo $v b > f 2>&1; set +x; cat f", 0, "a b\n+ echo a\n+ v=a\n+ echo a b\n+ set +x\n"),
+            ("set -x; f() { echo in; }; f 2> /dev/null; x=1 echo c 2> /dev/null; echo > no/where; set +x", 0,
+             "in\nc\n+ f\n+ x=1\n+ echo c\n+ echo\nno/where: No such file or directory\n+ set +x\n"),
+            ("x=1; x=2 echo a > f$x; ls f?; x=$(echo err >&2) echo b 2> /dev/null", 0, "f1\nb\nerr\n"),
         ]);
     }
 
