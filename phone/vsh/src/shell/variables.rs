@@ -9,6 +9,9 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The bash whose language this shell takes.
+pub const BASH_VERSION: &str = "5.2.0(1)-vsh";
+
 /// Where an element of an array is.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
@@ -236,6 +239,7 @@ impl Shell {
         Some(match name {
             "?" => self.status.to_string(),
             "$" => self.process().to_string(),
+            "BASHPID" => self.own_number().to_string(),
             "#" => (self.arguments.len() - 1).to_string(),
             "!" => return self.last_job.as_ref().map(|job| job.process().to_string()),
             "-" => self.options.letters(self.interactive),
@@ -243,7 +247,7 @@ impl Shell {
             "UID" | "EUID" => unsafe { libc::getuid() }.to_string(),
             "OSTYPE" => "linux".into(),
             "BASH" => "/bin/bash".into(),
-            "BASH_VERSION" => "5.2.0(1)-vsh".into(),
+            "BASH_VERSION" => BASH_VERSION.into(),
             "LINENO" => self.line.to_string(),
             "SECONDS" => self.started.elapsed().as_secs().to_string(),
             "RANDOM" => (RandomState::new().build_hasher().finish() & 0x7fff).to_string(),

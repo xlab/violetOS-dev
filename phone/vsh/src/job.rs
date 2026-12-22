@@ -101,10 +101,15 @@ impl Drop for Busy {
     }
 }
 
+/// For what is no process and is still told apart by a number.
+pub fn new_number() -> i32 {
+    static NUMBER: AtomicI32 = AtomicI32::new(1_000_000_000);
+    NUMBER.fetch_add(1, SeqCst)
+}
+
 impl Default for Job {
     fn default() -> Job {
-        static NUMBER: AtomicI32 = AtomicI32::new(1_000_000_000);
-        Job { number: NUMBER.fetch_add(1, SeqCst), outer: None, ending: 0.into(), busy: 0.into(), state: Mutex::default(), changed: Condvar::new() }
+        Job { number: new_number(), outer: None, ending: 0.into(), busy: 0.into(), state: Mutex::default(), changed: Condvar::new() }
     }
 }
 

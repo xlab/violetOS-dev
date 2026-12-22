@@ -8,6 +8,7 @@ use crate::history::History;
 use crate::job::{Job, Process, know};
 use crate::link::Outbox;
 use crate::phone;
+use crate::shell::variables::BASH_VERSION;
 use crate::shell::{Options, Shell, why};
 use crate::streams::{Input, Output, Streams, pipe};
 use crate::tty::Tty;
@@ -57,6 +58,8 @@ pub enum Source {
     Command(String),
     File(String),
     Input,
+    /// `--version`
+    About,
 }
 
 /// What a shell is asked for: by a program, by a script's first line, or as `sh`.
@@ -80,6 +83,9 @@ impl Request {
             if matches!(word.as_str(), "--login" | "--noprofile" | "--norc" | "--posix" | "--noediting") {
                 rest = after;
                 continue;
+            }
+            if matches!(word.as_str(), "--version" | "--help") {
+                return Ok(Request { from: Source::About, arguments: vec![name.clone()], options });
             }
             if matches!(word.as_str(), "--rcfile" | "--init-file") {
                 rest = after.get(1..).ok_or(format!("{word} needs a file"))?;
@@ -136,6 +142,11 @@ impl Request {
         match self.from {
             Source::Command(text) => shell.include(&text, io),
             Source::Input => shell.run_input(io),
+            Source::About => {
+                let name = &shell.arguments[0];
+                let text = format!("vsh, the shell of this phone, version {BASH_VERSION}: it takes the language and the options of bash\n{name} [OPTIONS] [-c COMMAND | FILE] [ARGUMENT]...\n");
+                return io.out.write(text.as_bytes(), Some(&io.job)).is_err() as i32;
+            }
             Source::File(name) => match std::fs::read(shell.path(&name)).and_then(|text| bytes::script(&text)) {
                 Ok(text) => shell.include(&text, io),
                 Err(error) => {

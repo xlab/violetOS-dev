@@ -2,7 +2,7 @@
 
 use super::{Call, usage};
 use crate::bytes::{byte, decode, encode};
-use crate::parse::escape::{quote, unescape, unescape_value};
+use crate::parse::escape::{quote, unescape, unescape_echo, unescape_value};
 use std::ffi::CString;
 use std::io::{self, Write};
 
@@ -13,7 +13,7 @@ pub fn echo(call: &mut Call) -> io::Result<i32> {
     let has = |letter| letters.contains(letter);
     let text = call.args[flags..].join(" ");
     // The last of -e and -E counts.
-    let (text, ended) = if letters.rfind('e') > letters.rfind('E') { unescape_value(&text) } else { (encode(&text).into_owned(), false) };
+    let (text, ended) = if letters.rfind('e') > letters.rfind('E') { unescape_echo(&text) } else { (encode(&text).into_owned(), false) };
     call.out.write_all(&text)?;
     if !has('n') && !ended {
         call.out.write_all(b"\n")?;
@@ -67,8 +67,10 @@ fn format_once(call: &mut Call, format: &str, values: &mut &[String], out: &mut 
         while let Some(at) = spec.find('*') {
             spec.replace_range(at..=at, &integer(call, next().unwrap_or("0")).to_string());
         }
-        let kind = rest[length..].chars().next().unwrap();
-        rest = &rest[length + kind.len_utf8()..];
+        // The length of a number in C, as in `%ld`, says nothing here.
+        rest = rest[length..].trim_start_matches(['h', 'l', 'L', 'j', 'z', 't']);
+        let kind = rest.chars().next().ok_or_else(|| usage("% at the end"))?;
+        rest = &rest[kind.len_utf8()..];
         match kind {
             '%' => out.push(b'%'),
             'd' | 'i' | 'u' | 'x' | 'X' | 'o' => out.extend(formatted(&format!("%{spec}ll{kind}"), Number::Integer(integer(call, next().unwrap_or("0"))))),

@@ -9,7 +9,7 @@ use crate::bytes::{decode, encode, from_os, to_os};
 use crate::parse::escape::quote;
 use crate::glob::{self, characters};
 use crate::history::History;
-use crate::job::{Job, Process, Trapped, know};
+use crate::job::{Job, Process, Trapped, know, new_number};
 use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Script, Simple, TOO_DEEP, Target, Value, Word, parse_begun};
 use crate::stack;
 use crate::standalone::Request;
@@ -40,24 +40,24 @@ pub enum Leave {
     Continue(usize),
 }
 
-/// The shells that a shell is a subshell of, and itself. A clone is one more.
-pub struct Family(Vec<Arc<()>>);
+/// The shells that a shell is a subshell of, and itself: their `$BASHPID`. A clone is one more.
+pub struct Family(Vec<Arc<i32>>);
 
 impl Default for Family {
     fn default() -> Family {
-        Family(vec![Arc::default()])
+        Family(vec![Arc::new(new_number())])
     }
 }
 
 impl Clone for Family {
     fn clone(&self) -> Family {
-        Family(self.0.iter().cloned().chain([Arc::default()]).collect())
+        Family(self.0.iter().cloned().chain([Arc::new(new_number())]).collect())
     }
 }
 
 impl Family {
     /// How far this shell is from the one that started a job: 0 is itself.
-    fn distance(&self, owner: &Weak<()>) -> Option<usize> {
+    fn distance(&self, owner: &Weak<i32>) -> Option<usize> {
         self.0.iter().rev().position(|shell| Arc::as_ptr(shell) == owner.as_ptr())
     }
 }
@@ -66,7 +66,7 @@ impl Family {
 pub struct Background {
     pub number: usize,
     /// The shell that started it.
-    owner: Weak<()>,
+    owner: Weak<i32>,
     /// The scripts that it belongs to.
     pub processes: Vec<i32>,
     pub source: String,
@@ -165,6 +165,12 @@ impl Options {
         };
         self.letter(letter, on)
     }
+
+    /// What `set -o` lists.
+    pub const NAMES: [&str; 22] = [
+        "allexport", "braceexpand", "emacs", "errexit", "errtrace", "functrace", "hashall", "histexpand", "history", "interactive-comments",
+        "monitor", "noclobber", "noexec", "noglob", "notify", "nounset", "physical", "pipefail", "posix", "verbose", "vi", "xtrace",
+    ];
 
     /// `[[ -o NAME ]]`: what is on, or how it is here anyway.
     pub fn has(&self, name: &str) -> bool {
@@ -448,6 +454,11 @@ impl Shell {
 
     pub fn is_subshell(&self) -> bool {
         self.family.0.len() > 1
+    }
+
+    /// `$BASHPID`: `$$`, but in a subshell a number that nothing else has.
+    fn own_number(&self) -> i32 {
+        self.family.0.last().filter(|_| self.is_subshell()).map_or(self.process(), |number| **number)
     }
 
     /// Absolute: the process has one working directory for every pane, so nothing relies on it. An empty name is

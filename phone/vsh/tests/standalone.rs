@@ -30,6 +30,8 @@ fn a_command_with_its_arguments() {
     assert_eq!(run(&["--login", "-O", "expand_aliases", "-c", line, "name", "a", "b"], ""), expected);
     assert_eq!(run(&["--noprofile", "--norc", "-lc", line, "name", "a", "b"], ""), expected);
     assert_eq!(run(&["-c", "echo $0; tr a-z A-Z | cat; nosuch"], "in"), (127, "/bin/bash\nIN".into(), "nosuch: not found\n".into()));
+    let (status, about, _) = run(&["--version"], "");
+    assert!(status == 0 && about.lines().next().is_some_and(|line| line.contains(" version 5.")), "{about}");
 }
 
 #[test]

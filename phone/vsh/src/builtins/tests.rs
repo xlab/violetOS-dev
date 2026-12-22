@@ -238,7 +238,11 @@ fn as_bash_has_it() {
         ("n=(1 2 3); printf -v 'n[1]' x; read 'n[2]' <<< y; echo ${n[@]}; printf 'éàb' | { read -n1 x; read -N2 y; echo $x $y; }", 0, "1 x y\né àb\n"),
         ("[ ! -a / ] && [ ! -o errexit ] && [ '' -o x ] && ! [ '' -a x ] && shopt -s nullglob && [ a = a ] && echo [ no*thing ]; shopt -u nullglob", 0, "[ ]\n"),
         ("x=\"it's\" y='a b' z=$'a\\nb'; echo ${x@Q} \"${y@Q}\" ${z@Q} ${x@U} ${x@u}; e='a\\tb'; echo \"${e@E}\"; n=x; echo ${!n@Q}", 0, "'it'\\''s' 'a b' $'a\\nb' IT'S It's\na\tb\n'it'\\''s'\n"),
-        ("if false; then ${x!}; ${x@Z}; fi; echo ${x^^a}\necho on; echo \"${x!\"}\"}\"", 1, "on\n${x^^a} is not supported\n${x!\"}\"} is not supported\n"),
+        ("x=hello z=straße; echo ${x^^[!l]} ${x^[h]} ${x^[e]} ${x,,?} \"${x^^[hl]}\" ${z^^}", 0, "HEllO Hello hello hello HeLLo STRAßE\n"),
+        ("printf '%b|' '\\101' '\\1010'; echo -e '\\101 \\0101'; printf '%ld %5.1lf %zu\\n' 1 4.5 6", 0, "A|A0|\\101 A\n1   4.5 6\n"),
+        ("set -e; set -o | grep -E '^(errexit|xtrace)'; set +o | grep errexit; eval \"$(set +o)\"; echo $-; set -u; eval \"$(set +o)\"; echo $-", 0, "errexit        \ton\nxtrace         \toff\nset -o errexit\nhB\nhuB\n"),
+        ("[ $BASHPID = $$ ]; echo $?; ([ $BASHPID = $$ ]; echo $?)", 0, "0\n1\n"),
+        ("if false; then ${x!}; ${x@Z}; fi; echo ${x@Z}\necho on; echo \"${x!\"}\"}\"", 1, "on\n${x@Z} is not supported\n${x!\"}\"} is not supported\n"),
         ("env -u HOME sh -c 'echo ${HOME-none}'; uptime -p | grep -c minute", 0, "none\n1\n"),
         // The phone would take an empty path for its root.
         ("rm -rv ''; echo $?", 0, "1\nrm: an empty name, and options that the shell does not know: nothing is done\n"),

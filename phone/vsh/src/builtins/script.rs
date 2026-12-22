@@ -76,7 +76,7 @@ fn set(call: &mut Call) -> io::Result<i32> {
         }
         for letter in letters.chars() {
             let done = if letter == 'o' {
-                let name = args.next().ok_or_else(|| usage("-o needs a name"))?;
+                let Some(name) = args.next() else { return list_options(call, on) };
                 call.shell.options.name(name, on)
             } else {
                 call.shell.options.letter(letter, on)
@@ -85,6 +85,19 @@ fn set(call: &mut Call) -> io::Result<i32> {
         }
     }
     call.shell.arguments.extend(args.cloned());
+    Ok(0)
+}
+
+/// `set -o` for people, `set +o` for a shell to read again.
+fn list_options(call: &mut Call, for_people: bool) -> io::Result<i32> {
+    for name in crate::shell::Options::NAMES {
+        let on = call.shell.options.has(name);
+        if for_people {
+            writeln!(call.out, "{name:<15}\t{}", if on { "on" } else { "off" })?;
+        } else {
+            writeln!(call.out, "set {}o {name}", if on { '-' } else { '+' })?;
+        }
+    }
     Ok(0)
 }
 

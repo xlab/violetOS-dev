@@ -59,7 +59,8 @@ pub enum Change {
     /// `edge`: `#` or `%`, only at the start or the end.
     Replace { every: bool, edge: Option<char>, pattern: Word, with: Word },
     Slice { from: Word, length: Option<Word> },
-    Case { upper: bool, every: bool },
+    /// Without a pattern: every character.
+    Case { upper: bool, every: bool, pattern: Word },
     /// `${name@Q}`: `Q`, `E`, `U`, `u`, `L`.
     As(char),
     /// What it says means nothing. An error only once it is asked for: `if` may lead around it.

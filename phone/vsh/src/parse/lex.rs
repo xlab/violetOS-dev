@@ -534,7 +534,7 @@ impl<'a> Lexer<'a> {
                 let with = if self.eat("/") { self.word(closes)? } else { Word::default() };
                 Change::Replace { every: twice, edge, pattern, with }
             }
-            '^' | ',' => Change::Case { upper: operator == '^', every: twice },
+            '^' | ',' => Change::Case { upper: operator == '^', every: twice, pattern: self.word(closes)? },
             _ if quoted => Change::Default { operator, or_empty, word: self.default_in_quotes()? },
             _ => Change::Default { operator, or_empty, word: self.word(closes)? },
         }))

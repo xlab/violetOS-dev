@@ -6,15 +6,20 @@ use std::str::Chars;
 
 /// (what the text says, whether a `\c` ended it)
 pub fn unescape(text: &str) -> (Vec<u8>, bool) {
-    characters(text, 2)
+    characters(text, 2, true)
 }
 
-/// The same for `echo -e` and `%b`, where the 0 of `\0101` is not one of the three digits.
+/// The same for `%b`, where the 0 of `\0101` is not one of the three digits.
 pub fn unescape_value(text: &str) -> (Vec<u8>, bool) {
-    characters(text, 3)
+    characters(text, 3, true)
 }
 
-fn characters(text: &str, after_zero: usize) -> (Vec<u8>, bool) {
+/// The same for `echo -e`, where digits mean something only after that 0.
+pub fn unescape_echo(text: &str) -> (Vec<u8>, bool) {
+    characters(text, 3, false)
+}
+
+fn characters(text: &str, after_zero: usize, without_zero: bool) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -32,7 +37,7 @@ fn characters(text: &str, after_zero: usize) -> (Vec<u8>, bool) {
             Some('v') => out.push(0x0b),
             Some('e' | 'E') => out.push(0x1b),
             Some('0') => out.push(code(&mut chars, 0, 8, after_zero) as u8),
-            Some(digit @ '1'..='7') => out.push(code(&mut chars, digit as u32 - '0' as u32, 8, 2) as u8),
+            Some(digit @ '1'..='7') if without_zero => out.push(code(&mut chars, digit as u32 - '0' as u32, 8, 2) as u8),
             Some('x') => out.push(code(&mut chars, 0, 16, 2) as u8),
             Some(letter @ ('u' | 'U')) => {
                 let code = code(&mut chars, 0, 16, if letter == 'u' { 4 } else { 8 });

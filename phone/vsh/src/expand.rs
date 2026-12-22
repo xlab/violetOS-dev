@@ -213,11 +213,15 @@ impl Shell {
                     values = vec![value[span(value.len(), from, length).ok_or_else(wrong)?].iter().collect()];
                 }
             }
-            Some(Change::Case { upper, every }) => values.iter_mut().for_each(|value| change_case(value, *upper, *every)),
+            Some(Change::Case { upper, every, pattern }) => {
+                let pattern = self.pattern(pattern, io)?;
+                let is_meant = |c| pattern.is_empty() || glob::matches(&pattern, &[c]);
+                values.iter_mut().for_each(|value| change_case(value, *upper, *every, is_meant));
+            }
             Some(Change::As(how)) => values.iter_mut().for_each(|value| match how {
-                'U' => change_case(value, true, true),
-                'u' => change_case(value, true, false),
-                'L' => change_case(value, false, true),
+                'U' => change_case(value, true, true, |_| true),
+                'u' => change_case(value, true, false, |_| true),
+                'L' => change_case(value, false, true, |_| true),
                 'E' => *value = bytes::decode(&unescape(value).0),
                 _ => *value = always_quoted(value),
             }),
@@ -263,10 +267,18 @@ impl Shell {
     }
 }
 
-fn change_case(value: &mut String, upper: bool, every: bool) {
-    let rest = if every { value.len() } else { value.chars().next().map_or(0, char::len_utf8) };
-    let changed = if upper { value[..rest].to_uppercase() } else { value[..rest].to_lowercase() };
-    value.replace_range(..rest, &changed);
+fn change_case(value: &mut String, upper: bool, every: bool, is_meant: impl Fn(char) -> bool) {
+    let mut changed = String::with_capacity(value.len());
+    for (i, c) in value.chars().enumerate() {
+        match c {
+            c if (i > 0 && !every) || !is_meant(c) => changed.push(c),
+            // As in C, where a character becomes one character: ß stays.
+            c if upper && c.to_uppercase().len() == 1 => changed.extend(c.to_uppercase()),
+            c if !upper && c.to_lowercase().len() == 1 => changed.extend(c.to_lowercase()),
+            c => changed.push(c),
+        }
+    }
+    *value = changed;
 }
 
 /// `$(<file)`
