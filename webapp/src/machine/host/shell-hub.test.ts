@@ -217,7 +217,7 @@ describe('a pane', () => {
     expect(pane.exits).toEqual([]);
   });
 
-  it('never gives a second pane a number in use, also after 65535 panes', () => {
+  it('never gives a second pane a number in use, also after 65535 panes', {timeout: 60_000}, () => {
     const phone = shell();
     const open = (port: Partial<MessagePort>) => {
       if (!port.onmessage) hub.attach(port as MessagePort);

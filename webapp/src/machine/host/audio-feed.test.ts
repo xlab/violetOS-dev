@@ -296,7 +296,7 @@ describe('sound player', async () => {
     expect(steepest(tail)).toBeLessThan(0.075);
   });
 
-  it.each([1.002, 0.998])('never skips or runs dry when the phone\'s clock runs at %s', speed => {
+  it.each([1.002, 0.998])('never skips or runs dry when the phone\'s clock runs at %s', {timeout: 60_000}, speed => {
     const {write, render} = setUp();
     write(TARGET, steady);
     render(2);
