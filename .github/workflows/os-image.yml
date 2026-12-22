@@ -1,0 +1,73 @@
+# The phone's image from VioletOS's sources, packed with the shell, tried on a
+# native boot and, on main, uploaded for the page.
+name: OS image
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_r2:
+        description: "Upload the pack to Cloudflare R2 (main only)"
+        type: boolean
+        default: true
+  push:
+    branches: ["main"]
+    paths:
+      - "VioletOS"
+      - "vendor/tinyarm"
+      - "phone/vsh/**"
+      - "image/**"
+      - "scripts/build-image.sh"
+      - "scripts/build-vsh.sh"
+      - "scripts/builder-image.sh"
+      - "scripts/pack.mjs"
+      - "scripts/native.py"
+      - "scripts/native_shell.py"
+      - "scripts/test-shell.py"
+      - "scripts/publish-pack.mjs"
+      - "scripts/ci/**"
+      - ".github/workflows/os-image.yml"
+
+# Two uploads at once could leave the older one in place.
+concurrency:
+  group: os-image-${{ github.ref }}
+
+env:
+  IMAGE_REGISTRY: container.cloud/xlab
+  R2_BUCKET: violetos-images
+
+jobs:
+  os-image:
+    name: Build, try and publish the phone's image
+    runs-on: ubuntu-latest-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out VioletOS and TinyARM
+        run: git submodule update --init VioletOS vendor/tinyarm
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to container.cloud
+        env:
+          CONTAINER_CLOUD_BOT_TOKEN: ${{ secrets.CONTAINER_CLOUD_BOT_TOKEN }}
+          TRYLLE_BOT_TOKEN: ${{ secrets.TRYLLE_BOT_TOKEN }}
+          CONTAINER_CLOUD_USERNAME: ${{ secrets.CONTAINER_CLOUD_USERNAME }}
+          CONTAINER_CLOUD_PASSWORD: ${{ secrets.CONTAINER_CLOUD_PASSWORD }}
+        run: bash scripts/ci/docker-oidc-login.sh "${IMAGE_REGISTRY}" --mode pull
+      - name: Get the builder image
+        run: scripts/builder-image.sh --ensure
+      # With the secret the same sources give the same file, which browsers then keep.
+      # Without it every run signs with a new key: that works too.
+      - name: Build VioletOS
+        env:
+          VIOLET_DEV_KEY_SEED: ${{ secrets.VIOLET_DEV_KEY_SEED }}
+        run: scripts/build-image.sh
+      - name: Build the shell and pack it
+        run: scripts/builder-image.sh --run make vsh pack
+      - name: Boot it and try the shell
+        run: scripts/builder-image.sh --run make test-pack test-shell STATE=/tmp/state
+      - name: Upload the pack to R2
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || (inputs.upload_r2 != false && inputs.upload_r2 != 'false')) }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          BUILDER_ENV: CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID R2_BUCKET
+        run: scripts/builder-image.sh --run node scripts/publish-pack.mjs --upload
