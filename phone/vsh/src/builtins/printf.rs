@@ -8,9 +8,11 @@ use std::io::{self, Write};
 pub fn echo(call: &mut Call) -> io::Result<i32> {
     let is_flags = |arg: &&String| arg.strip_prefix('-').is_some_and(|letters| !letters.is_empty() && letters.chars().all(|c| "neE".contains(c)));
     let flags = call.args.iter().take_while(is_flags).count();
-    let has = |letter| call.args[..flags].iter().any(|arg| arg.contains(letter));
+    let letters = call.args[..flags].concat();
+    let has = |letter| letters.contains(letter);
     let text = call.args[flags..].join(" ");
-    let (text, ended) = if has('e') { unescape(&text) } else { (text.into_bytes(), false) };
+    // The last of -e and -E counts.
+    let (text, ended) = if letters.rfind('e') > letters.rfind('E') { unescape(&text) } else { (text.into_bytes(), false) };
     call.out.write_all(&text)?;
     if !has('n') && !ended {
         call.out.write_all(b"\n")?;

@@ -9,9 +9,9 @@ use std::path::Path;
 struct Wanted {
     /// (pattern, whatever case)
     names: Vec<(Pattern, bool)>,
-    kind: Option<char>,
+    kinds: Vec<char>,
     /// (at least instead of at most, bytes)
-    size: Option<(bool, u64)>,
+    sizes: Vec<(bool, u64)>,
     depth: Option<usize>,
 }
 
@@ -30,8 +30,8 @@ pub fn find(call: &mut Call) -> io::Result<i32> {
         match arg.as_str() {
             "-name" => wanted.names.push((glob::plain(value), false)),
             "-iname" => wanted.names.push((glob::plain(&value.to_lowercase()), true)),
-            "-type" if matches!(value.as_str(), "f" | "d") => wanted.kind = value.chars().next(),
-            "-size" => wanted.size = Some(size(value)?),
+            "-type" if matches!(value.as_str(), "f" | "d") => wanted.kinds.extend(value.chars()),
+            "-size" => wanted.sizes.push(size(value)?),
             "-maxdepth" => wanted.depth = Some(number(value)?),
             _ => return Err(unknown(&format!("no test {arg} {value}"))),
         }
@@ -64,8 +64,8 @@ fn walk(call: &mut Call, wanted: &Wanted, shown: &str, path: &Path, depth: usize
     let about = std::fs::symlink_metadata(path)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let named = wanted.names.iter().all(|(pattern, any_case)| glob::matches(pattern, &glob::characters(&if *any_case { name.to_lowercase() } else { name.to_string() })));
-    let sized = wanted.size.is_none_or(|(more, bytes)| if more { about.len() > bytes } else { about.len() < bytes });
-    if named && sized && wanted.kind.is_none_or(|kind| (kind == 'd') == about.is_dir()) {
+    let sized = wanted.sizes.iter().all(|&(more, bytes)| if more { about.len() > bytes } else { about.len() < bytes });
+    if named && sized && wanted.kinds.iter().all(|kind| if *kind == 'd' { about.is_dir() } else { about.is_file() }) {
         writeln!(call.out, "{shown}")?;
     }
     if !about.is_dir() || wanted.depth.is_some_and(|most| depth >= most) {

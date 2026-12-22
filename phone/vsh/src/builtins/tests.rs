@@ -43,6 +43,23 @@ fn characters() {
     ]);
 }
 
+#[test]
+fn options_given_more_than_once() {
+    check("repeated", &[
+        ("printf 'a\\nb\\nc\\n' > f; grep -e a -e b f; grep -ve a -e b f; grep -c -e a -e 'c\nb' f", 0, "a\nb\nc\n3\n"),
+        ("printf 'a 2\\nb 1\\na 1\\n' > s; sort -k1,1 -k2,2n s; echo; sort -k2,2n -k1,1r s; echo; sort -k1,1 -k2,2nr s", 0,
+            "a 1\na 2\nb 1\n\nb 1\na 1\na 2\n\na 2\na 1\nb 1\n"),
+        // The letters of a key are its own: lines that are equal by it stay in order.
+        ("printf 'x 10\\ny 9\\nx 9\\n' > s; sort -k2,2nr s; echo; sort -r -k2,2n s; echo; sort -rnk2 s", 0, "x 10\nx 9\ny 9\n\ny 9\nx 9\nx 10\n\nx 10\ny 9\nx 9\n"),
+        ("printf 'a:3:x\\nb:1:y\\nc:2:x\\nd::x\\ne\\n' | sort -t: -k3,3 -k2,2nr; printf 'a  z\\nb y\\n' | sort -k2; printf 'a 1\\nb 1\\na 2\\n' | sort -uk2,2", 0,
+            "e\na:3:x\nc:2:x\nd::x\nb:1:y\na  z\nb y\na 1\na 2\n"),
+        ("printf '10.1.2\\n9.1.1\\n-3\\n' | sort -n; printf 'b\\n_\\nA\\n' | sort -f; sort -k0 s", 1, "-3\n9.1.1\n10.1.2\nA\nb\n_\nsort: fields are counted from 1\n"),
+        ("mkdir d; head -c 30 /dev/zero > d/x; head -c 3000 /dev/zero > d/y; find d -type f -size +20c -size -1k; find d -type f -type d", 0, "d/x\n"),
+        ("printf 'a:b:c\\n' | cut -d: -f1 -f3 2> /dev/null | grep -cx c; h() { :; }; alias a=b; unalias ll la; compgen -A function -A alias", 0, "0\na\nh\n"),
+        ("echo -e -E 'a\\tb'; echo -E -e 'a\\tb'; seq 5 | head -n 1 -n 2; seq 5 | head -c 3 -n1", 0, "a\\tb\na\tb\n1\n2\n1\n"),
+    ]);
+}
+
 /// What one command leaves in a file is there for the next.
 #[test]
 fn input_that_is_shared() {

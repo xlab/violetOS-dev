@@ -431,13 +431,17 @@ fn trap(call: &mut Call) -> io::Result<i32> {
 fn compgen(call: &mut Call) -> io::Result<i32> {
     let options = call.options("abckv", "AW")?;
     let start = options.rest.first().map_or("", String::as_str);
-    let wanted = |letter, kind| options.has(letter) || options.value('A') == Some(kind);
+    let kinds: Vec<&str> = options.all("A").map(|(_, kind)| kind).collect();
+    if let Some(kind) = kinds.iter().find(|kind| !["alias", "function", "builtin", "keyword", "variable", "command"].contains(kind)) {
+        return Err(usage(&format!("no kind {kind}")));
+    }
+    let wanted = |letter, kind| options.has(letter) || kinds.contains(&kind);
     let commands = wanted('c', "command");
     let mut names: Vec<String> = Vec::new();
     if commands || wanted('a', "alias") {
         names.extend(call.shell.aliases.keys().cloned());
     }
-    if commands || options.value('A') == Some("function") {
+    if commands || kinds.contains(&"function") {
         names.extend(call.shell.functions.keys().cloned());
     }
     if commands || wanted('b', "builtin") {

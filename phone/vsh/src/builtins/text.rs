@@ -4,6 +4,7 @@ use super::regex::{Regex, literal};
 use super::{Builtin, Call, Options, number, pager, pause, unknown, usage};
 use crate::glob::CLASSES;
 use crate::streams::{Input, Reader};
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -15,8 +16,8 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "less", usage: "[FILE]  a page at a time: space b j k g G / n q", run: pager::less },
     Builtin { name: "head", usage: "[-n LINES | -c BYTES] [FILE]..  -n -5: all but the last 5", run: head },
     Builtin { name: "tail", usage: "[-n LINES | -c BYTES] [-f] [FILE]..  -n +5: from the fifth on", run: tail },
-    Builtin { name: "grep", usage: "[-E|-F] [-i] [-v] [-w] [-r] [-n] [-c] [-l|-L] [-o] [-q] [-h|-H] PATTERN [FILE]..", run: grep },
-    Builtin { name: "sort", usage: "[-n] [-r] [-u] [-f] [-k FIELD] [-t CHARACTER] [FILE]..", run: sort },
+    Builtin { name: "grep", usage: "[-E|-F] [-i] [-v] [-w] [-r] [-n] [-c] [-l|-L] [-o] [-q] [-h|-H] PATTERN | -e PATTERN.. [FILE]..", run: grep },
+    Builtin { name: "sort", usage: "[-n] [-r] [-u] [-f] [-k FIELD[,FIELD][nrf]].. [-t CHARACTER] [FILE]..", run: sort },
     Builtin { name: "uniq", usage: "[-c] [-d] [-u] [FILE]", run: uniq },
     Builtin { name: "cut", usage: "-d CHARACTER -f LIST | -c LIST  [FILE]..", run: cut },
     Builtin { name: "tr", usage: "[-c] [-d] [-s] SET [SET]", run: tr },
@@ -232,12 +233,14 @@ struct Search {
 
 fn grep(call: &mut Call) -> io::Result<i32> {
     let mut options = call.options("EFivwrRnclLoqhH", "e")?;
-    let pattern = match options.value('e') {
-        Some(pattern) => pattern.to_string(),
-        None if options.rest.is_empty() => return Err(usage("needs a pattern")),
-        None => options.rest.remove(0),
-    };
-    let patterns = pattern.split('\n').map(|line| {
+    let mut patterns: Vec<String> = options.all("e").map(|(_, pattern)| pattern.to_string()).collect();
+    if patterns.is_empty() {
+        if options.rest.is_empty() {
+            return Err(usage("needs a pattern"));
+        }
+        patterns.push(options.rest.remove(0));
+    }
+    let patterns = patterns.iter().flat_map(|pattern| pattern.split('\n')).map(|line| {
         let (mut line, mut extended) = (line.to_string(), options.has('E'));
         if options.has('F') {
             (line, extended) = (literal(&line), true);
@@ -371,46 +374,106 @@ impl Search {
 
 // ---------------------------------------------------------------- sort, uniq, cut, tr
 
-/// The number a line begins with; 0 when it does not.
+/// The number a line begins with; 0 when it does not. "1.2.3" begins with 1.2.
 fn leading_number(text: &[u8]) -> f64 {
     let text = String::from_utf8_lossy(text);
     let text = text.trim_start();
-    let end = text.char_indices().find(|&(i, c)| !(c.is_ascii_digit() || c == '.' || (i == 0 && c == '-'))).map_or(text.len(), |(i, _)| i);
-    text[..end].parse().unwrap_or(0.0)
+    let mut points = 0;
+    let end = text.char_indices().find(|&(i, c)| {
+        points += (c == '.') as i32;
+        !(c.is_ascii_digit() || (c == '.' && points == 1) || (i == 0 && c == '-'))
+    });
+    text[..end.map_or(text.len(), |(i, _)| i)].parse().unwrap_or(0.0)
 }
+
+/// What `-k` asks for: the fields it is about, and how they are compared.
+struct SortKey {
+    first: usize,
+    last: Option<usize>,
+    numeric: bool,
+    reverse: bool,
+    fold: bool,
+}
+
+impl SortKey {
+    /// "2": from field 2 on; "2,3n". Letters replace those of the whole sort.
+    fn new(text: &str, options: &Options) -> io::Result<SortKey> {
+        let (first, last) = text.split_once(',').map_or((text, None), |(first, last)| (first, Some(last)));
+        let mut letters = String::new();
+        let mut field = |text: &str| {
+            let digits = text.trim_end_matches(char::is_alphabetic);
+            letters += &text[digits.len()..];
+            number(digits).and_then(|field| if field == 0 { Err(usage("fields are counted from 1")) } else { Ok(field) })
+        };
+        let (first, last) = (field(first)?, last.map(&mut field).transpose()?);
+        if let Some(letter) = letters.chars().find(|letter| !"nrf".contains(*letter)) {
+            return Err(unknown(&format!("no {letter} for a field")));
+        }
+        let has = |letter| if letters.is_empty() { options.has(letter) } else { letters.contains(letter) };
+        Ok(SortKey { first, last, numeric: has('n'), reverse: has('r'), fold: has('f') })
+    }
+
+    /// Where it is in the line.
+    fn place(&self, line: &[u8], separator: Option<u8>) -> (usize, usize) {
+        let start = field(line, self.first, separator).0;
+        (start, self.last.map_or(line.len(), |last| field(line, last, separator).1).max(start))
+    }
+
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+        let order = if self.numeric {
+            leading_number(a).partial_cmp(&leading_number(b)).unwrap_or(Ordering::Equal)
+        } else if self.fold {
+            a.iter().map(u8::to_ascii_uppercase).cmp(b.iter().map(u8::to_ascii_uppercase))
+        } else {
+            a.cmp(b)
+        };
+        if self.reverse { order.reverse() } else { order }
+    }
+}
+
+/// Start and end of a field, or of nothing at the line's end. Without a separator the blanks before a field are its own.
+fn field(line: &[u8], number: usize, separator: Option<u8>) -> (usize, usize) {
+    let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+    let (mut start, mut at) = (0, 1);
+    loop {
+        let rest = &line[start..];
+        let blanks = if separator.is_none() { rest.iter().take_while(|byte| blank(byte)).count() } else { 0 };
+        let length = rest[blanks..].iter().position(|byte| separator.map_or(blank(byte), |separator| *byte == separator));
+        if at == number {
+            return (start, start + blanks + length.unwrap_or(rest.len() - blanks));
+        }
+        let Some(length) = length else { return (line.len(), line.len()) };
+        start += blanks + length + separator.is_some() as usize;
+        at += 1;
+    }
+}
+
+/// A line, and where its keys are.
+type Placed = (Vec<(usize, usize)>, Vec<u8>);
 
 fn sort(call: &mut Call) -> io::Result<i32> {
     let options = call.options("nruf", "kt")?;
-    let separator = options.value('t').map(|value| value.bytes().next().unwrap_or(b' '));
-    // "2", "2n", "2,2": from field 2 on, or that field alone.
-    let field = options.value('k').map(|key| {
-        let (first, last) = key.split_once(',').map_or((key, None), |(first, last)| (first, Some(last)));
-        let digits = |text: &str| number(text.trim_end_matches(char::is_alphabetic));
-        Ok::<_, io::Error>((digits(first)?, last.map(digits).transpose()?, key.contains('n'), key.contains('r')))
-    });
-    let field = field.transpose()?;
-    if field.is_some_and(|(first, ..)| first == 0) {
-        return Err(usage("fields are counted from 1"));
-    }
-    let numeric = options.has('n') || field.is_some_and(|(_, _, numeric, _)| numeric);
-    let reverse = options.has('r') || field.is_some_and(|(.., reverse)| reverse);
-    let key = |line: &[u8]| -> Vec<u8> {
-        let Some((first, last, ..)) = field else { return if options.has('f') { line.to_ascii_lowercase() } else { line.to_vec() } };
-        let fields: Vec<&[u8]> = match separator {
-            Some(separator) => line.split(|&byte| byte == separator).collect(),
-            None => line.split(|byte| byte.is_ascii_whitespace()).filter(|part| !part.is_empty()).collect(),
-        };
-        let end = last.unwrap_or(fields.len()).min(fields.len());
-        let key = fields.get(first - 1..end).unwrap_or_default().join(&separator.unwrap_or(b' '));
-        if options.has('f') { key.to_ascii_lowercase() } else { key }
+    let separator = match options.value('t').map(str::as_bytes) {
+        None => None,
+        Some([separator]) => Some(*separator),
+        Some(_) => return Err(unknown("-t needs one character")),
     };
-    let mut lines: Vec<(Vec<u8>, Vec<u8>)> = all_lines(call, &options.rest)?.into_iter().map(|line| (key(&line), line)).collect();
-    let compare = |a: &(Vec<u8>, Vec<u8>), b: &(Vec<u8>, Vec<u8>)| {
-        if numeric { leading_number(&a.0).total_cmp(&leading_number(&b.0)) } else { a.0.cmp(&b.0) }
+    let mut keys = options.all("k").map(|(_, key)| SortKey::new(key, &options)).collect::<io::Result<Vec<_>>>()?;
+    if keys.is_empty() {
+        keys.push(SortKey::new("1", &options)?);
+    }
+    let place = |line: Vec<u8>| (keys.iter().map(|key| key.place(&line, separator)).collect(), line);
+    let mut lines: Vec<Placed> = all_lines(call, &options.rest)?.into_iter().map(place).collect();
+    let compare = |a: &Placed, b: &Placed| {
+        let mut orders = keys.iter().enumerate().map(|(i, key)| key.compare(&a.1[a.0[i].0..a.0[i].1], &b.1[b.0[i].0..b.0[i].1]));
+        orders.find(|order| order.is_ne()).unwrap_or(Ordering::Equal)
     };
     lines.sort_by(|a, b| {
-        let order = compare(a, b).then_with(|| if options.has('u') { std::cmp::Ordering::Equal } else { a.1.cmp(&b.1) });
-        if reverse { order.reverse() } else { order }
+        compare(a, b).then_with(|| match () {
+            () if options.has('u') => Ordering::Equal,
+            () if options.has('r') => b.1.cmp(&a.1),
+            () => a.1.cmp(&b.1),
+        })
     });
     if options.has('u') {
         lines.dedup_by(|a, b| compare(a, b).is_eq());
@@ -447,30 +510,38 @@ fn ranges(text: &str) -> io::Result<Vec<(usize, usize)>> {
         let last = if last.is_empty() { usize::MAX } else { number(last)? };
         if first == 0 || first > last { Err(usage(&format!("{part} is not a range"))) } else { Ok((first, last)) }
     };
-    text.split(',').map(range).collect()
+    text.split([',', ' ']).map(range).collect()
 }
 
 fn cut(call: &mut Call) -> io::Result<i32> {
     let options = call.options("s", "dfcb")?;
-    let by_field = options.value('f');
-    let list = by_field.or(options.value('c')).or(options.value('b')).ok_or_else(|| usage("needs -f or -c"))?;
+    let mut lists = options.all("fcb");
+    let (kind, list) = lists.next().ok_or_else(|| usage("needs -f or -c"))?;
+    if lists.next().is_some() {
+        return Err(unknown("takes one list"));
+    }
     let ranges = ranges(list)?;
     let chosen = |at: usize| ranges.iter().any(|&(first, last)| (first..=last).contains(&(at + 1)));
-    let separator = options.value('d').unwrap_or("\t").to_string();
+    let &[separator] = options.value('d').unwrap_or("\t").as_bytes() else { return Err(unknown("-d needs one character")) };
     call.each_file(&options.rest, |call, _, reader| {
         each_line(reader, |line| {
-            let line = String::from_utf8_lossy(without_newline(line)).into_owned();
-            let kept: String = if by_field.is_none() {
-                line.chars().enumerate().filter(|(at, _)| chosen(*at)).map(|(_, c)| c).collect()
+            let line = without_newline(line);
+            let kept: Vec<u8> = if kind == 'c' {
+                let line = String::from_utf8_lossy(line);
+                line.chars().enumerate().filter(|(at, _)| chosen(*at)).map(|(_, c)| c).collect::<String>().into_bytes()
+            } else if kind == 'b' {
+                line.iter().enumerate().filter(|(at, _)| chosen(*at)).map(|(_, byte)| *byte).collect()
             } else if !line.contains(&separator) {
                 if options.has('s') {
                     return Ok(true);
                 }
-                line
+                line.to_vec()
             } else {
-                line.split(&separator).enumerate().filter(|(at, _)| chosen(*at)).map(|(_, part)| part).collect::<Vec<_>>().join(&separator)
+                let fields = line.split(|byte| *byte == separator).enumerate();
+                fields.filter(|(at, _)| chosen(*at)).map(|(_, part)| part).collect::<Vec<_>>().join(&separator)
             };
-            writeln!(call.out, "{kept}")?;
+            call.out.write_all(&kept)?;
+            call.out.write_all(b"\n")?;
             Ok(true)
         })
     })?;
