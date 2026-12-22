@@ -109,7 +109,7 @@ impl Shell {
     /// `$name` or `${name[index]}`: None when it is not set.
     pub fn element(&self, name: &str, index: i64) -> Option<String> {
         if let Some(value) = self.own(name) {
-            return Some(value).filter(|_| index == 0);
+            return (index == 0).then_some(value);
         }
         let array = self.array(name)?;
         array.get(&place(&array, index)?).cloned()

@@ -230,7 +230,7 @@ impl Word {
             Part::Text { text, quoted: false } => text.split_once(mark).map(|(before, after)| (at, before, after)),
             _ => None,
         })?;
-        let text = |text: &str| Some(Part::Text { text: text.into(), quoted: false }).filter(|_| !text.is_empty());
+        let text = |text: &str| (!text.is_empty()).then(|| Part::Text { text: text.into(), quoted: false });
         let before = self.0[..at].iter().cloned().chain(text(before)).collect();
         Some((Word(before), Word(text(after).into_iter().chain(self.0[at + 1..].iter().cloned()).collect())))
     }

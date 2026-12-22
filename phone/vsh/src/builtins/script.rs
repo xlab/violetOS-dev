@@ -437,7 +437,7 @@ fn read(call: &mut Call) -> io::Result<i32> {
         }
         // The last gets all that is left, unless that is one value with a separator after it.
         let value = match cut(rest, &separators) {
-            Some((value, after)) if after.is_empty() => value,
+            Some((value, [])) => value,
             _ => {
                 let blank = |&(c, kept): &(char, bool)| !kept && c.is_ascii_whitespace() && separators.contains(c);
                 let start = rest.iter().position(|c| !blank(c)).unwrap_or(rest.len());

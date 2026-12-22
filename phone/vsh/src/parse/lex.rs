@@ -366,7 +366,7 @@ impl<'a> Lexer<'a> {
         };
         let name = self.text[self.at..self.at + length].iter().collect();
         self.at += length;
-        Some(name).filter(|_| length > 0)
+        (length > 0).then_some(name)
     }
 
     /// After `${`, with its `}`.
