@@ -1,6 +1,7 @@
 //! The shell itself: folders, variables, jobs, time.
 
 use super::printf::{echo, printf};
+use super::script::declaration;
 use super::{Builtin, Call, help, number, pause, unknown, usage};
 use crate::phone;
 use crate::pane::ending;
@@ -20,7 +21,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "echo", usage: "[-n] [-e] [TEXT]..", run: echo },
     Builtin { name: "printf", usage: "[-v NAME] FORMAT [VALUE]..  %s %b %q %c %d %x %o %f %e %g %%", run: printf },
     Builtin { name: "env", usage: "[-i] [-u NAME] [-0] [NAME=VALUE].. [COMMAND]", run: env },
-    Builtin { name: "export", usage: "[-n] [NAME[=VALUE]]..  give a variable to programs", run: export },
+    Builtin { name: "export", usage: "[-n] [-p] [NAME[=VALUE]]..  give a variable to programs", run: export },
     Builtin { name: "unset", usage: "[-f] NAME..", run: unset },
     Builtin { name: "umask", usage: "[-S] [MODE]  what new files do not allow", run: umask },
     Builtin { name: "alias", usage: "[-p] [NAME='COMMAND']..", run: alias },
@@ -36,10 +37,10 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "sleep", usage: "SECONDS", run: sleep },
     Builtin { name: "date", usage: "[-u] [+FORMAT]", run: date },
     Builtin { name: "uname", usage: "[-a]", run: uname },
-    Builtin { name: "hostname", usage: "", run: hostname },
+    Builtin { name: "hostname", usage: "[-s]", run: hostname },
     Builtin { name: "uptime", usage: "", run: uptime },
-    Builtin { name: "id", usage: "", run: id },
-    Builtin { name: "jobs", usage: "[-p]  commands started with &; $! is the last", run: jobs },
+    Builtin { name: "id", usage: "[-u | -g]", run: id },
+    Builtin { name: "jobs", usage: "[-p] [%JOB]..  commands started with &; $! is the last", run: jobs },
     Builtin { name: "wait", usage: "[%JOB | PID]..  until they end", run: wait },
     Builtin { name: "kill", usage: "[-SIGNAL] PID | %JOB ..", run: kill },
     Builtin { name: "break", usage: "[N]", run: |call| leave(call, Leave::Break) },
@@ -51,7 +52,11 @@ pub const BUILTINS: &[Builtin] = &[
 
 fn cd(call: &mut Call) -> io::Result<i32> {
     // There are no links here that these could be about.
-    let to = call.args.iter().find(|arg| !matches!(arg.as_str(), "-P" | "-L" | "--"));
+    let mut folders = call.args.iter().skip_while(|arg| matches!(arg.as_str(), "-P" | "-L" | "--"));
+    let to = folders.next();
+    if folders.next().is_some() {
+        return Err(usage("goes to one folder"));
+    }
     let back = to.is_some_and(|arg| arg == "-");
     let to = match to {
         Some(_) if back => call.shell.get("OLDPWD").ok_or_else(|| usage("no folder before this one"))?,
@@ -73,6 +78,7 @@ fn cd(call: &mut Call) -> io::Result<i32> {
 }
 
 fn pwd(call: &mut Call) -> io::Result<i32> {
+    call.options("LP", "")?;
     writeln!(call.out, "{}", call.shell.cwd)?;
     Ok(0)
 }
@@ -91,7 +97,7 @@ fn env(call: &mut Call) -> io::Result<i32> {
                 args = rest;
             }
             "--" => {}
-            flag if flag.starts_with('-') => return Err(usage(&format!("no option {flag}"))),
+            flag if flag.starts_with('-') => return Err(unknown(&format!("no option {flag}"))),
             arg => match arg.split_once('=') {
                 Some((name, value)) => shell.export(name, value.into()),
                 None => {
@@ -116,7 +122,7 @@ fn export(call: &mut Call) -> io::Result<i32> {
     for arg in &options.rest {
         let (name, value) = arg.split_once('=').map_or((arg.as_str(), None), |(name, value)| (name, Some(value.to_string())));
         let (name, append) = name.strip_suffix('+').map_or((name, false), |name| (name, true));
-        if value.is_some() || call.shell.get(name).is_none() {
+        if value.is_some() || !(options.has('n') || call.shell.variables.contains_key(name)) {
             let value = value.unwrap_or_default();
             let value = if append { call.shell.appended(name, None, value) } else { value };
             call.shell.assign(name, None, value).map_err(|what| usage(&what))?;
@@ -125,7 +131,13 @@ fn export(call: &mut Call) -> io::Result<i32> {
             variable.exported = !options.has('n');
         }
     }
-    if options.rest.is_empty() { show_exported(call.shell, '\n', &mut call.out) } else { Ok(0) }
+    if options.rest.is_empty() {
+        // To be read back, unlike what env prints.
+        for (name, _) in call.shell.variables.iter().filter(|(_, variable)| variable.exported) {
+            writeln!(call.out, "{}", declaration(call.shell, name))?;
+        }
+    }
+    Ok(0)
 }
 
 fn unset(call: &mut Call) -> io::Result<i32> {
@@ -170,19 +182,27 @@ fn alias(call: &mut Call) -> io::Result<i32> {
     let options = call.options("p", "")?;
     for arg in &options.rest {
         match arg.split_once('=') {
+            // It would be read as something else, also from what this prints.
+            Some((name, _)) if name.is_empty() || name.contains(|c: char| c.is_whitespace() || "$`'\"\\/;&|()<>".contains(c)) => {
+                call.complain(&format!("{name} is not a name"));
+            }
             Some((name, value)) => drop(call.shell.aliases.insert(name.into(), value.into())),
             None => match call.shell.aliases.get(arg) {
-                Some(value) => writeln!(call.out, "alias {arg}={}", in_quotes(value))?,
+                Some(value) => writeln!(call.out, "{}", alias_text(arg, value))?,
                 None => call.complain(&format!("{arg}: no such alias")),
             },
         }
     }
     if options.rest.is_empty() {
         for (name, value) in &call.shell.aliases {
-            writeln!(call.out, "alias {name}={}", in_quotes(value))?;
+            writeln!(call.out, "{}", alias_text(name, value))?;
         }
     }
     Ok(0)
+}
+
+fn alias_text(name: &str, value: &str) -> String {
+    format!("alias {}{name}={}", if name.starts_with('-') { "-- " } else { "" }, in_quotes(value))
 }
 
 fn unalias(call: &mut Call) -> io::Result<i32> {
@@ -240,8 +260,9 @@ fn source(call: &mut Call) -> io::Result<i32> {
 }
 
 fn which(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("", "")?;
     let mut status = 0;
-    for name in call.args {
+    for name in &options.rest {
         if let Some(alias) = call.shell.aliases.get(name) {
             writeln!(call.out, "{name}: alias for {alias}")?;
         } else if super::find(name).is_some() {
@@ -256,22 +277,38 @@ fn which(call: &mut Call) -> io::Result<i32> {
 }
 
 fn sleep(call: &mut Call) -> io::Result<i32> {
-    let time = call.args.first().and_then(|arg| arg.trim_end_matches('s').parse().ok());
+    let time = if let [arg] = call.args { arg.trim_end_matches('s').parse().ok() } else { None };
     let time = time.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()).ok_or_else(|| unknown("needs a number of seconds"))?;
     pause(call, time)?;
     Ok(0)
 }
 
 fn date(call: &mut Call) -> io::Result<i32> {
-    let utc = call.args.iter().any(|arg| arg == "-u");
-    let format = match call.args.iter().find(|arg| *arg != "-u") {
-        Some(arg) => arg.strip_prefix('+').ok_or_else(|| unknown("the clock is set by the phone; +FORMAT shows it"))?,
-        None => "%a %b %e %H:%M:%S %Z %Y",
+    let options = call.options("u", "")?;
+    let utc = options.has('u');
+    let format = match options.rest.as_slice() {
+        [] => "%a %b %e %H:%M:%S %Z %Y",
+        [format] => format.strip_prefix('+').filter(|format| is_known(format)).ok_or_else(|| unknown("shows the time now, by a +FORMAT of strftime"))?,
+        _ => return Err(unknown("takes one +FORMAT")),
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let zone = if utc { "UTC0" } else { call.shell.get("TZ").unwrap_or("UTC0") }.to_string();
     writeln!(call.out, "{}", time_text(now, format, &zone))?;
     Ok(0)
+}
+
+/// Whether the phone's strftime knows all of a format: it writes nothing at all for one such as `%N`.
+fn is_known(format: &str) -> bool {
+    let mut parts = format.split('%').skip(1);
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            // `%%`, and text after it.
+            parts.next();
+        } else if !part.trim_start_matches(['-', '_', '0']).starts_with(|c| "aAbBcCdDeFgGhHIjmMnprRsStTuUVwWxXyYzZ".contains(c)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// strftime in a time zone. The zone is a variable of the whole process, so one at a time.
@@ -282,7 +319,7 @@ pub fn time_text(seconds: i64, format: &str, zone: &str) -> String {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _lock = ONE_AT_A_TIME.lock().unwrap();
     let (Ok(format), Ok(zone)) = (CString::new(format), CString::new(zone)) else { return String::new() };
-    let mut buffer = vec![0u8; 512];
+    let mut buffer = vec![0u8; 512 + format.count_bytes() * 32];
     let length = unsafe {
         libc::setenv(c"TZ".as_ptr(), zone.as_ptr(), 1);
         tzset();
@@ -303,11 +340,17 @@ fn uname(call: &mut Call) -> io::Result<i32> {
 }
 
 fn hostname(call: &mut Call) -> io::Result<i32> {
-    writeln!(call.out, "{}", phone::system()[1])?;
+    let options = call.options("sf", "")?;
+    if !options.rest.is_empty() {
+        return Err(unknown("cannot be changed"));
+    }
+    let name = &phone::system()[1];
+    writeln!(call.out, "{}", if options.has('s') { name.split('.').next().unwrap_or_default() } else { name })?;
     Ok(0)
 }
 
 fn uptime(call: &mut Call) -> io::Result<i32> {
+    call.options("", "")?;
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
     let seconds = now.tv_sec;
@@ -316,14 +359,24 @@ fn uptime(call: &mut Call) -> io::Result<i32> {
 }
 
 fn id(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("ug", "")?;
     let (user, group) = unsafe { (libc::getuid(), libc::getgid()) };
-    writeln!(call.out, "uid={user} gid={group} pid={}", std::process::id())?;
+    match (options.has('u'), options.has('g')) {
+        _ if !options.rest.is_empty() => return Err(unknown("knows only who runs it")),
+        (true, true) => return Err(unknown("takes -u or -g")),
+        (true, false) => writeln!(call.out, "{user}")?,
+        (false, true) => writeln!(call.out, "{group}")?,
+        _ => writeln!(call.out, "uid={user} gid={group} pid={}", std::process::id())?,
+    }
     Ok(0)
 }
 
 fn jobs(call: &mut Call) -> io::Result<i32> {
     let options = call.options("pl", "")?;
     for background in call.shell.background.lock().unwrap().iter() {
+        if !options.rest.is_empty() && !options.rest.iter().any(|name| background.is(name)) {
+            continue;
+        }
         let status = *background.status.lock().unwrap();
         if options.has('p') {
             if status.is_none() {

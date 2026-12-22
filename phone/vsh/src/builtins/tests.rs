@@ -26,11 +26,79 @@ fn text() {
 }
 
 #[test]
+fn characters() {
+    check("characters", &[
+        ("printf '105 lines\\r\\n' | tr -d '\\015'; printf 'a\\0b0c\\n' | tr '\\000' _; echo X | tr X '\\101'; printf 'a b' | tr '\\040' '\\012'", 0,
+            "105 lines\na_b0c\nA\na\nb"),
+        ("printf 'f\\fv\\va\\ab\\b' | tr -d '\\f\\v\\a\\b'; echo; printf 'hello World 123\\1\\n' | tr -cd '\\11\\12\\15\\40-\\176'; echo abcd | tr 'a-\\143' x", 0,
+            "fvab\nhello World 123\nxxxd\n"),
+        ("echo 'a4 a78' | tr '\\644\\78' xyz; echo 'c:\\d' | tr '\\' /; echo 1-2 | tr - _; echo 'a[b]' | tr '[]' '()'", 0, "ay a7z\nc:/d\n1_2\na(b)\n"),
+        ("echo 'some  words, here' | tr -cs 'A-Za-z' '[\\n*]'; echo abcdef | tr a-f '[x*3]y'; echo abcdef | tr a-f '[x*]z'; echo 'aa  bb' | tr -cs 'a-z\\n'", 0,
+            "some\nwords\nhere\nxxxyyy\nxxxxxz\naa bb\n"),
+        // What is not UTF-8 stays as it is, and a byte can be named.
+        ("printf 'a\\377b' | tr ab xy | xxd; printf 'a\\303\\251b\\377' | tr -d '\\200-\\377'; printf ' caf\\303\\251\\n' | tr \u{e9} e; printf 'a\\tb \\1c' | tr -cd '[:graph:]'", 0,
+            "00000000: 78ff 79                                  x.y\nab cafe\nabc"),
+        ("tr z-a x; tr '[:foo:]' x; tr '[x*]' y; tr a", 1,
+            "tr: a range ends before it begins\ntr: no such class: [:foo:]\ntr: [x*] is for the second set\ntr: needs a second set\n"),
+    ]);
+}
+
+#[test]
+fn options_given_more_than_once() {
+    check("repeated", &[
+        ("printf 'a\\nb\\nc\\n' > f; grep -e a -e b f; grep -ve a -e b f; grep -c -e a -e 'c\nb' f", 0, "a\nb\nc\n3\n"),
+        ("printf 'a 2\\nb 1\\na 1\\n' > s; sort -k1,1 -k2,2n s; echo; sort -k2,2n -k1,1r s; echo; sort -k1,1 -k2,2nr s", 0,
+            "a 1\na 2\nb 1\n\nb 1\na 1\na 2\n\na 2\na 1\nb 1\n"),
+        // The letters of a key are its own: lines that are equal by it stay in order.
+        ("printf 'x 10\\ny 9\\nx 9\\n' > s; sort -k2,2nr s; echo; sort -r -k2,2n s; echo; sort -rnk2 s", 0, "x 10\nx 9\ny 9\n\ny 9\nx 9\nx 10\n\nx 10\ny 9\nx 9\n"),
+        ("printf 'a:3:x\\nb:1:y\\nc:2:x\\nd::x\\ne\\n' | sort -t: -k3,3 -k2,2nr; printf 'a  z\\nb y\\n' | sort -k2; printf 'a 1\\nb 1\\na 2\\n' | sort -uk2,2", 0,
+            "e\na:3:x\nc:2:x\nd::x\nb:1:y\na  z\nb y\na 1\na 2\n"),
+        ("printf '10.1.2\\n9.1.1\\n-3\\n' | sort -n; printf 'b\\n_\\nA\\n' | sort -f; sort -k0 s", 1, "-3\n9.1.1\n10.1.2\nA\nb\n_\nsort: fields are counted from 1\n"),
+        ("mkdir d; head -c 30 /dev/zero > d/x; head -c 3000 /dev/zero > d/y; find d -type f -size +20c -size -1k; find d -type f -type d", 0, "d/x\n"),
+        ("printf 'a:b:c\\n' | cut -d: -f1 -f3 2> /dev/null | grep -cx c; h() { :; }; alias a=b; unalias ll la; compgen -A function -A alias", 0, "0\na\nh\n"),
+        ("echo -e -E 'a\\tb'; echo -E -e 'a\\tb'; seq 5 | head -n 1 -n 2; seq 5 | head -c 3 -n1", 0, "a\\tb\na\tb\n1\n2\n1\n"),
+    ]);
+}
+
+/// What one command leaves in a file is there for the next.
+#[test]
+fn input_that_is_shared() {
+    check("shared", &[
+        ("printf 'id\\nb\\na\\n' > t; { head -n1; sort; } < t; seq 10000 > big; (head -n 1 > /dev/null; wc -l) < big | tr -d ' '", 0, "id\na\nb\n9999\n"),
+        ("{ head -n 0; read a; head -n 2; head -c 2; grep -q 7; tail -n +3 | head -n 1; } < big; echo $a", 0, "2\n3\n4\n10\n1\n"),
+    ]);
+}
+
+/// What the command in the shell does not know is for the program of the same name, never something else.
+#[test]
+fn options_of_the_programs() {
+    check("options", &[
+        ("echo x > f; for c in touch stat rmdir id dirname which pwd hostname uptime free sha256sum; do $c -y f 2> /dev/null && echo $c; done; ls", 0, "f\n"),
+        ("touch -c nofile; TZ=UTC0 touch -t 200102030405 old; ls; TZ=UTC0 ls -l old | grep -o '2001-02-03 04:05'", 0, "f\nold\n2001-02-03 04:05\n"),
+        ("mkdir -p a/b; rmdir -p a/b; ls -d a; seq 1 2 7; seq -w 8 10; [ $(id -u) = $(/usr/bin/id -u) ] && [ $(id -un) = $(/usr/bin/id -un) ] && id -g | grep -c '^[0-9]*$'", 0,
+            "1\n3\n5\n7\n08\n09\n10\n1\nls: a: No such file or directory\n"),
+        ("date +%Y 2001 > g 2> /dev/null; echo $?; cat g; sleep 0 0; echo $?; date +%% | cat; date \"+$(seq -s ' ' 300 2> /dev/null)\" | grep -c 299", 0, "1\n0\n%\n1\n"),
+        ("printf abcdef | tail -c +3; printf '\\na\\nb\\nc\\n' | tail -n -2; seq 5 | head -n -3; echo abcdef | head -c -3; echo; seq 5 | head -2; seq 9 | tail -f -1", 0,
+            "cdefb\nc\n1\n2\nabcd\n1\n2\n9\n"),
+        ("echo a > in; uniq in out; cat out; printf 'b1\\na2\\n' | sort -k1.2; basename foo-a -a; basename a b c; cd / /; less f f", 1,
+            "a\nb1\na2\nfoo\nbasename: needs -a for several paths\ncd: goes to one folder\nless: shows one file\n"),
+        ("chmod 755 f; mkdir d; ls -F; realpath -q no/file; echo $?; realpath d/new | grep -o d/new; type -a cat | wc -l | tr -d ' '", 0, "d/\nf*\ng\nin\nold\nout\n1\nd/new\n2\n"),
+        ("env -u HOME -u TERM env | grep -cE '^(HOME|TERM)='; shopt -p | grep -c nullglob; shopt -s", 1, "0\n1\nshopt: -s and -u need a NAME\n"),
+    ]);
+}
+
+#[test]
 fn arguments_from_the_input() {
     check("xargs", &[
         ("printf '1 \"2 3\" 4\\\\ 5\\n6' | xargs printf '[%s]'; echo a b c | xargs -n 2; echo | xargs echo none; echo | xargs -r echo none", 0, "[1][2 3][4 5][6]a b\nc\nnone\n"),
         ("printf 'a b\\n c\\n' | xargs -I{} echo '<{}>' {}; printf 'a b\\0c' | xargs -0 -n1 echo; printf a,b | xargs -d, -t echo", 0, "<a b> a b\n<c> c\na b\nc\na b\necho a b\n"),
         ("echo 1 2 | xargs -n1 false; echo $?; echo 1 | xargs nosuch; echo $?; echo f | xargs /bin/echo -n -- ; seq 30000 | xargs | wc -l", 0, "123\n127\n-- f3\nnosuch: not found\n"),
+        ("printf 'a \"b c\"\\n\\nd \\ne\\nf\\n' | xargs -L1 printf '<%s>'; echo; printf 'a b\\nc d\\ne\\n' | xargs -L 2 echo; printf '\"a b\" c \\n' | xargs -I_ echo '<_>'", 0,
+            "<a><b c><d><e><f>\na b c d\ne\n<a b c >\n"),
+        ("printf 'a\\nEND\\nb\\n' | xargs -E END echo; printf 'a b\\nc END d\\ne\\n' | xargs -L1 -E END echo; seq 3 | xargs -n1 -I X echo -X; seq 9 | xargs -s 12 echo", 0,
+            "a\na b\nc\n-1\n-2\n-3\n1 2 3\n4 5 6\n7 8 9\n"),
+        ("echo \"it's\" | xargs echo; printf 'a\\302\\240b\\r c' | xargs -n1 echo | xxd", 0,
+            "00000000: 61c2 a062 0d0a 630a                      a..b..c.\nxargs: a ' without its other one; -0 or -d takes quotes as they are\n"),
     ]);
 }
 
@@ -69,7 +137,7 @@ fn what_stays() {
     for name in [".", "..", "./", "a/..", "a/./", "/", "//", "/.", "/tmp/..", "/tmp/../"] {
         assert!(super::files::protect(&shell, name).is_err(), "{name}");
     }
-    for name in ["a", "a/", "./a", "../a", "/tmp", ".a", "...", ""] {
+    for name in ["a", "./a", "../a", "/tmp", ".a", "...", ""] {
         assert!(super::files::protect(&shell, name).is_ok(), "{name}");
     }
     assert!(!shell.path("").exists() && shell.path("").is_absolute());
@@ -93,6 +161,8 @@ fn names() {
         ("echo 1 > a; echo 2 > b; for f in a b; do mv $f new/; cp $f new/; done; cat a b; ls", 0,
             "1\n2\na\nb\np\nmv: new/ is not a folder\ncp: new/ is not a folder\nmv: new/ is not a folder\ncp: new/ is not a folder\n"),
         ("mkdir d; cp -r p/. d; cd p; cp -r . ../e; cp a ../d/; cd ..; ls d e; mv e/ f/; cat f/keep", 0, "d:\nkeep\n\ne:\nkeep\nk\ncp: a: No such file or directory\n"),
+        ("cp a/ c; mv a/ c; rm -f a/; touch a/ c/; cat a; ls c", 1,
+            "1\ncp: a/: Not a directory\nmv: a/: Not a directory\nrm: a/: Not a directory\ntouch: a/: Not a directory\ntouch: c/: No such file or directory\nls: c: No such file or directory\n"),
     ]);
 }
 
@@ -111,5 +181,39 @@ fn session() {
         ("find / -maxdepth 0 -user root", 0, "/\n"),
         ("[ 1 -lt 2 -a a != b ] && test ! -e /nowhere && echo yes; [ 1 -lt x ]; [ a", 2, "yes\n[: \"x\" is not a number\n[: needs a ] at the end\n"),
         ("help cut", 0, "cut -d CHARACTER -f LIST | -c LIST  [FILE]..\n"),
+    ]);
+}
+
+#[test]
+fn letters_of_arguments() {
+    check("getopts", &[
+        ("n() { local OPTIND=1 o; while getopts n: o; do echo n=$OPTARG; done; }; while getopts vf o -vf; do echo $o; n -n 5; done", 0, "v\nn=5\nf\nn=5\n"),
+        ("f() { while getopts ab o; do echo $o; break; done; }; OPTIND=1; f -ab; OPTIND=1; f -ab; f -ab", 0, "a\na\nb\n"),
+        ("f() { local OPTIND o; while getopts ab o; do echo $o; return; done; }; f -ab; f -ab", 0, "a\na\n"),
+        ("OPTIND=1; while getopts ab: o -xab c -b; do echo $o $OPTARG; done; echo $OPTIND", 0, "?\na\nb c\n?\n4\ngetopts: no option -x\ngetopts: -b needs a value\n"),
+    ]);
+}
+
+#[test]
+fn what_a_shell_reads_back() {
+    check("declared", &[
+        ("export A='x; echo no' B=$'a\\nb' C='q:~/x'; export -p | grep -E ' [ABC]=' > f; cat f; unset A B C; . ./f; printf '[%s]' \"$A\" \"$B\" \"$C\"; env | grep -c '^[ABC]='", 0,
+            "declare -x A=x\\;\\ echo\\ no\ndeclare -x B=$'a\\nb'\ndeclare -x C=q:\\~/x\n[x; echo no][a\nb][q:~/x]3\n"),
+        ("declare +x A; env | grep -c ^A=; echo $A; declare -i n=3; n=2+2; declare +i n; n=$n+4; echo $n; r=1; declare +r r; r=2; echo $r", 0, "0\nx; echo no\n4+4\n2\n"),
+        ("readonly R=1 S; readonly -p | grep ' [ARS]='; declare -x | grep ' [ARSn]='; readonly R; declare -x R; env | grep ^R=; declare +x R; declare +r R", 1,
+            "declare -r R=1\ndeclare -r S=''\nR=1\ndeclare: R is readonly\n"),
+        ("declare +a A; readonly -f A; local; export -n NO; echo ${NO-unset}; f() { local; }; f", 1,
+            "unset\ndeclare: no option +a\nreadonly: no option -f\nlocal: is only for functions\nlocal: needs a NAME; declare shows all\n"),
+        ("alias a=\"it's\" 'b;c=d'; alias -- -x=y; alias a -- -x > g; cat g; unalias a; . ./g; alias a", 0, "alias a='it'\\''s'\nalias -- -x='y'\nalias a='it'\\''s'\nalias: b;c is not a name\n"),
+        ("trap 'echo \"bye\"' EXIT; trap -p EXIT > t; trap -p ERR; trap 0; trap -p; . ./t; trap - EXIT; cat t; trap -x EXIT", 1, "trap -- 'echo \"bye\"' EXIT\ntrap: no option -x\n"),
+    ]);
+}
+
+#[test]
+fn reading_a_part() {
+    check("reading", &[
+        ("printf 'hello world\\nmore' | { read -N 12 a b; echo \"[$a][$b]\"; read -N 9; echo $? $REPLY; }", 0, "[hello world\n][]\n1 more\n"),
+        ("printf 'x\\ny\\n' > f; { read -t 0 && read a; read b; echo $a $b; } < f; sleep 0.5 | { read -t 0; echo $?; }", 0, "x y\n1\n"),
+        ("printf -vx '%s-' 1 2; printf -v y -- %s z; echo $x$y", 0, "1-2-z\n"),
     ]);
 }

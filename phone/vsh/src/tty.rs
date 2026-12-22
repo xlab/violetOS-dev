@@ -46,6 +46,8 @@ struct State {
     /// Typed, for the line editor and the pager.
     keys: VecDeque<u8>,
     raw: bool,
+    /// What is typed is not shown: a password.
+    hidden: bool,
     front: Option<Arc<Job>>,
     /// Cooked: the line being typed, then whole lines.
     line: Vec<u8>,
@@ -72,6 +74,7 @@ impl Tty {
             column: Column::default(),
             keys: VecDeque::new(),
             raw: false,
+            hidden: false,
             front: None,
             line: Vec::new(),
             ready: VecDeque::new(),
@@ -116,7 +119,7 @@ impl Tty {
                 state.keys.push_back(byte);
             }
         }
-        if !self.unattended {
+        if !self.unattended && !state.hidden {
             self.send(&mut state, &echo);
         }
         self.changed.notify_all();
@@ -190,6 +193,10 @@ impl Tty {
         }
     }
 
+    pub fn set_echo(&self, echo: bool) {
+        self.lock().hidden = !echo;
+    }
+
     /// Waits for keys, at most until `limit`.
     pub fn keys(&self, limit: Option<Duration>) -> Keys {
         let end = limit.map(|limit| Instant::now() + limit);
@@ -247,6 +254,12 @@ impl Tty {
             }
             state = self.changed.wait(state).unwrap();
         }
+    }
+
+    /// Whether there is a line to read, or the end.
+    pub fn is_ready(&self) -> bool {
+        let state = self.lock();
+        !state.ready.is_empty() || state.end || state.closed
     }
 
     /// Lines a program was given and did not read.
@@ -465,8 +478,14 @@ mod tests {
         assert_eq!(line(&tty), "third");
         tty.typed(b"\x04");
         assert_eq!(line(&tty), "", "^D on an empty line is the end");
+        assert!(!tty.is_ready());
         tty.typed(b"more\r");
+        assert!(tty.is_ready());
         assert_eq!(line(&tty), "more\n", "but not for ever");
+        shown(&outbox);
+        tty.set_echo(false);
+        tty.typed(b"secret\r");
+        assert_eq!((shown(&outbox).as_str(), line(&tty).as_str()), ("", "secret\n"));
     }
 
     #[test]

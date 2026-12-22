@@ -200,8 +200,6 @@ pub struct Shell {
     trapped: bool,
     /// When `$SECONDS` was 0.
     pub started: Instant,
-    /// How far `getopts` is in an argument that holds several letters.
-    pub letter: usize,
     /// What `<(...)` wrote for the commands that run now.
     files: Vec<PathBuf>,
     pub background: Arc<Mutex<Vec<Background>>>,
@@ -233,7 +231,6 @@ impl Shell {
             line: 1,
             trapped: false,
             started: Instant::now(),
-            letter: 0,
             files: Vec::new(),
             background: Arc::default(),
             last_job: None,

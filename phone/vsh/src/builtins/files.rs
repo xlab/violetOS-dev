@@ -21,9 +21,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "touch", usage: "FILE..", run: touch },
     Builtin { name: "stat", usage: "PATH..", run: stat },
     Builtin { name: "du", usage: "[-s] [-h] [PATH]..", run: du },
-    Builtin { name: "basename", usage: "PATH [ENDING]", run: basename },
+    Builtin { name: "basename", usage: "PATH [ENDING] | -a [-s ENDING] PATH..", run: basename },
     Builtin { name: "dirname", usage: "PATH..", run: dirname },
-    Builtin { name: "realpath", usage: "PATH..", run: realpath },
+    Builtin { name: "realpath", usage: "[-e | -m] PATH..  -e: it is there, -m: nothing of it need be", run: realpath },
     Builtin { name: "sha256sum", usage: "[FILE]..", run: super::hash::sha256sum },
 ];
 
@@ -98,7 +98,12 @@ fn list(call: &mut Call, options: &Options, mut entries: Vec<Entry>) -> io::Resu
         entries.reverse();
     }
     let tty = call.tty_size();
-    let mark = |entry: &Entry| if options.has('F') && entry.about.is_dir() { "/" } else { "" };
+    let mark = |entry: &Entry| match () {
+        () if !options.has('F') => "",
+        () if entry.about.is_dir() => "/",
+        () if entry.about.is_file() && entry.about.mode() & 0o111 != 0 => "*",
+        () => "",
+    };
     let coloured = |entry: &Entry| {
         let colour = if entry.about.is_dir() { "34" } else if entry.about.mode() & 0o111 != 0 { "32" } else { "" };
         if tty.is_none() || colour.is_empty() { entry.name.clone() } else { format!("\x1b[{colour}m{}\x1b[0m", entry.name) }
@@ -140,10 +145,11 @@ fn mode(about: &Metadata) -> String {
 }
 
 fn stat(call: &mut Call) -> io::Result<i32> {
-    if call.args.is_empty() {
+    let options = call.options("", "")?;
+    if options.rest.is_empty() {
         return Err(usage("needs a path"));
     }
-    for name in call.args {
+    for name in &options.rest {
         match fs::metadata(call.shell.path(name)) {
             Ok(about) => {
                 let zone = call.shell.get("TZ").unwrap_or("UTC0").to_string();
@@ -159,10 +165,12 @@ fn stat(call: &mut Call) -> io::Result<i32> {
 // ---------------------------------------------------------------- names
 
 fn basename(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("a", "s")?;
+    let options = call.leading_options("a", "s")?;
     let (names, ending) = match options.rest.as_slice() {
-        [name, ending] if !options.has('a') && options.value('s').is_none() => (std::slice::from_ref(name), ending.as_str()),
-        names => (names, options.value('s').unwrap_or("")),
+        names if options.has('a') || options.value('s').is_some() => (names, options.value('s').unwrap_or("")),
+        [name, ending] => (std::slice::from_ref(name), ending.as_str()),
+        names @ ([] | [_]) => (names, ""),
+        _ => return Err(usage("needs -a for several paths")),
     };
     if names.is_empty() {
         return Err(usage("needs a path"));
@@ -177,10 +185,11 @@ fn basename(call: &mut Call) -> io::Result<i32> {
 }
 
 fn dirname(call: &mut Call) -> io::Result<i32> {
-    if call.args.is_empty() {
+    let options = call.options("", "")?;
+    if options.rest.is_empty() {
         return Err(usage("needs a path"));
     }
-    for name in call.args.iter().filter(|arg| *arg != "--") {
+    for name in &options.rest {
         let folder = match name.trim_end_matches('/').rsplit_once('/') {
             Some((folder, _)) if !folder.trim_end_matches('/').is_empty() => folder.trim_end_matches('/'),
             None if !name.starts_with('/') => ".",
@@ -196,16 +205,18 @@ fn realpath(call: &mut Call) -> io::Result<i32> {
     if options.rest.is_empty() {
         return Err(usage("needs a path"));
     }
+    let mut status = 0;
     for name in &options.rest {
         let path = call.shell.path(name);
-        // The phone has no links to look through, and may refuse to look.
-        let found = fs::canonicalize(&path).or_else(|error| if path.exists() || options.has('m') { Ok(path) } else { Err(error) });
-        match found {
+        // The phone has no links to look through, and may refuse to look. Only the end of a path may be missing.
+        let known = path.exists() || options.has('m') || (!options.has('e') && path.parent().is_some_and(Path::is_dir));
+        match fs::canonicalize(&path).or_else(|error| if known { Ok(path) } else { Err(error) }) {
             Ok(path) => writeln!(call.out, "{}", path.display())?,
+            Err(_) if options.has('q') => status = 1,
             Err(error) => call.complain(&format!("{name}: {}", why(&error))),
         }
     }
-    Ok(0)
+    Ok(status)
 }
 
 // ---------------------------------------------------------------- changing
@@ -215,12 +226,21 @@ fn last(name: &str) -> &str {
     name.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
 }
 
+/// `NAME/` is a folder or nothing, never a file.
+fn no_file_with_slash(shell: &Shell, name: &str) -> io::Result<()> {
+    let path = shell.path(name);
+    if !name.ends_with('/') || path.is_dir() {
+        return Ok(());
+    }
+    fs::symlink_metadata(&path).and(Err(io::Error::from_raw_os_error(libc::ENOTDIR)))
+}
+
 /// Neither `.` nor `..`, and not everything: a variable without a value makes `/` of "$FOLDER/".
 pub fn protect(shell: &Shell, name: &str) -> io::Result<()> {
     if matches!(last(name), "." | "..") || shell.path(name) == Path::new("/") {
         return Err(usage("is not to be moved or removed"));
     }
-    Ok(())
+    no_file_with_slash(shell, name)
 }
 
 /// The last argument, and whether it is a folder that the others go into. `new/` can only become a folder.
@@ -245,7 +265,7 @@ fn cp(call: &mut Call) -> io::Result<i32> {
         let from = call.shell.path(name);
         // What is in FOLDER/. goes there without a folder of its own.
         let to = if inside && !matches!(last(name), "." | "..") { to.join(from.file_name().unwrap_or_default()) } else { to.clone() };
-        let result = if from.is_dir() && !deep { Err(usage("is a folder; -r copies it")) } else { copy(call, &from, &to) };
+        let result = if from.is_dir() && !deep { Err(usage("is a folder; -r copies it")) } else { no_file_with_slash(call.shell, name).and_then(|()| copy(call, &from, &to)) };
         call.about(name, result)?;
     }
     Ok(0)
@@ -335,7 +355,11 @@ fn mkdir(call: &mut Call) -> io::Result<i32> {
 }
 
 fn rmdir(call: &mut Call) -> io::Result<i32> {
-    for name in call.args {
+    let options = call.options("", "")?;
+    if options.rest.is_empty() {
+        return Err(usage("needs a folder"));
+    }
+    for name in &options.rest {
         let result = protect(call.shell, name).and_then(|()| fs::remove_dir(call.shell.path(name)));
         call.about(name, result)?;
     }
@@ -343,8 +367,12 @@ fn rmdir(call: &mut Call) -> io::Result<i32> {
 }
 
 fn touch(call: &mut Call) -> io::Result<i32> {
-    for name in call.args {
-        let file = OpenOptions::new().append(true).create(true).open(call.shell.path(name));
+    let options = call.options("", "")?;
+    if options.rest.is_empty() {
+        return Err(usage("needs a name"));
+    }
+    for name in &options.rest {
+        let file = no_file_with_slash(call.shell, name).and_then(|()| OpenOptions::new().append(true).create(true).open(call.shell.path(name)));
         call.about(name, file.and_then(|file| file.set_modified(SystemTime::now())))?;
     }
     Ok(0)

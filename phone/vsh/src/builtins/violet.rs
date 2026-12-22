@@ -1,6 +1,6 @@
 //! Commands about this phone: its runtime answers, or the page around it.
 
-use super::{Builtin, Call, usage};
+use super::{Builtin, Call, unknown, usage};
 use crate::frame::HOSTREQ;
 use crate::phone;
 use std::io::{self, Write};
@@ -9,7 +9,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "open", usage: "APP  bring an app to the front", run: open },
     Builtin { name: "home", usage: "show the Home screen", run: |call| ask_host(call, "home") },
     Builtin { name: "ps", usage: "running apps, and what this pane runs", run: ps },
-    Builtin { name: "free", usage: "memory, by app", run: |call| ask_phone(call, "memory") },
+    Builtin { name: "free", usage: "memory, by app", run: free },
     Builtin { name: "wifi", usage: "[list]", run: wifi },
     Builtin { name: "notify", usage: "TEXT  a notification", run: |call| with_text(call, "notify") },
     Builtin { name: "log", usage: "TEXT  a line in the phone's log", run: |call| with_text(call, "log") },
@@ -39,7 +39,16 @@ fn open(call: &mut Call) -> io::Result<i32> {
     ask_host(call, &format!("open {app}"))
 }
 
+fn free(call: &mut Call) -> io::Result<i32> {
+    call.options("", "")?;
+    ask_phone(call, "memory")
+}
+
 fn ps(call: &mut Call) -> io::Result<i32> {
+    // These ask for all, or for more about each. What chooses, or says what to show, is not here.
+    if let Some(arg) = call.args.iter().find(|arg| !arg.trim_start_matches('-').chars().all(|letter| "aAdefluwx".contains(letter))) {
+        return Err(unknown(&format!("shows all there is, not {arg}")));
+    }
     ask_phone(call, "running")?;
     for background in call.shell.background.lock().unwrap().iter() {
         for pid in background.job.pids() {

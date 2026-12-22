@@ -59,7 +59,8 @@ fn sha256(reader: &mut impl Read) -> io::Result<String> {
 }
 
 pub fn sha256sum(call: &mut Call) -> io::Result<i32> {
-    call.each_file(call.args, |call, name, mut reader| {
+    let options = call.options("", "")?;
+    call.each_file(&options.rest, |call, name, mut reader| {
         let sum = sha256(&mut reader)?;
         writeln!(call.out, "{sum}  {name}")
     })?;

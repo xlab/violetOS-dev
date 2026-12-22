@@ -1,16 +1,18 @@
 //! `printf` and `echo`.
 
 use super::{Call, usage};
-use crate::parse::escape::{quote, unescape};
+use crate::parse::escape::{quote, unescape, unescape_value};
 use std::ffi::CString;
 use std::io::{self, Write};
 
 pub fn echo(call: &mut Call) -> io::Result<i32> {
     let is_flags = |arg: &&String| arg.strip_prefix('-').is_some_and(|letters| !letters.is_empty() && letters.chars().all(|c| "neE".contains(c)));
     let flags = call.args.iter().take_while(is_flags).count();
-    let has = |letter| call.args[..flags].iter().any(|arg| arg.contains(letter));
+    let letters = call.args[..flags].concat();
+    let has = |letter| letters.contains(letter);
     let text = call.args[flags..].join(" ");
-    let (text, ended) = if has('e') { unescape(&text) } else { (text.into_bytes(), false) };
+    // The last of -e and -E counts.
+    let (text, ended) = if letters.rfind('e') > letters.rfind('E') { unescape_value(&text) } else { (text.into_bytes(), false) };
     call.out.write_all(&text)?;
     if !has('n') && !ended {
         call.out.write_all(b"\n")?;
@@ -20,10 +22,11 @@ pub fn echo(call: &mut Call) -> io::Result<i32> {
 
 pub fn printf(call: &mut Call) -> io::Result<i32> {
     let (name, args) = match call.args {
-        [flag, name, rest @ ..] if flag == "-v" => (Some(name), rest),
-        [flag, rest @ ..] if flag == "--" => (None, rest),
+        [flag, name, rest @ ..] if flag == "-v" => (Some(name.as_str()), rest),
+        [flag, rest @ ..] if flag.starts_with("-v") => (Some(&flag[2..]), rest),
         args => (None, args),
     };
+    let args = if args.first().is_some_and(|arg| arg == "--") { &args[1..] } else { args };
     let (format, mut values) = args.split_first().ok_or_else(|| usage("needs a format"))?;
     let mut out = Vec::new();
     loop {
@@ -72,7 +75,7 @@ fn format_once(call: &mut Call, format: &str, values: &mut &[String], out: &mut 
             's' | 'b' | 'q' | 'c' => {
                 let value = next().unwrap_or("");
                 let (text, ended) = match kind {
-                    'b' => unescape(value),
+                    'b' => unescape_value(value),
                     'q' => (quote(value).into_bytes(), false),
                     'c' => (value.chars().take(1).collect::<String>().into_bytes(), false),
                     _ => (value.as_bytes().to_vec(), false),

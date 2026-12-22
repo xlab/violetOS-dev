@@ -143,17 +143,24 @@ impl Call<'_> {
     }
 
     pub fn options(&self, flags: &str, valued: &str) -> io::Result<Options> {
-        parse_options(self.args, flags, valued)
+        parse_options(self.args, flags, valued, false)
+    }
+
+    /// The same, for a command whose options end at its first operand: what follows may be another command's.
+    pub fn leading_options(&self, flags: &str, valued: &str) -> io::Result<Options> {
+        parse_options(self.args, flags, valued, true)
     }
 }
 
 /// `flags`: letters that stand alone. `valued`: letters with a value, joined or next.
-fn parse_options(args: &[String], flags: &str, valued: &str) -> io::Result<Options> {
+fn parse_options(args: &[String], flags: &str, valued: &str, leading: bool) -> io::Result<Options> {
     let mut options = Options::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--" {
             options.rest.extend(args.by_ref().cloned());
+        } else if arg.starts_with("--") {
+            return Err(unknown(&format!("no option {arg}")));
         } else if let Some(letters) = arg.strip_prefix('-').filter(|letters| !letters.is_empty()) {
             for (at, letter) in letters.char_indices() {
                 if valued.contains(letter) {
@@ -169,6 +176,9 @@ fn parse_options(args: &[String], flags: &str, valued: &str) -> io::Result<Optio
             }
         } else {
             options.rest.push(arg.clone());
+            if leading {
+                options.rest.extend(args.by_ref().cloned());
+            }
         }
     }
     Ok(options)
@@ -186,8 +196,14 @@ impl Options {
         self.flags.contains(letter)
     }
 
+    /// The last one counts. Where each does, there is `all`.
     pub fn value(&self, letter: char) -> Option<&str> {
         self.values.iter().rev().find(|(l, _)| *l == letter).map(|(_, value)| value.as_str())
+    }
+
+    /// Every value of any of these letters, in the order given.
+    pub fn all(&self, letters: &str) -> impl DoubleEndedIterator<Item = (char, &str)> {
+        self.values.iter().filter(move |(letter, _)| letters.contains(*letter)).map(|(letter, value)| (*letter, value.as_str()))
     }
 
     pub fn number(&self, letter: char) -> io::Result<Option<usize>> {
@@ -195,8 +211,9 @@ impl Options {
     }
 }
 
+/// Another command of the same name may know more: `1k`, `0x10`.
 pub fn number(text: &str) -> io::Result<usize> {
-    text.parse().map_err(|_| usage(&format!("{text} is not a number")))
+    text.parse().map_err(|_| unknown(&format!("{text} is not a number")))
 }
 
 pub fn usage(text: &str) -> io::Error {
