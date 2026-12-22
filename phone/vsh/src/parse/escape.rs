@@ -5,6 +5,15 @@ use std::str::Chars;
 
 /// (what the text says, whether a `\c` ended it)
 pub fn unescape(text: &str) -> (Vec<u8>, bool) {
+    characters(text, 2)
+}
+
+/// The same for `echo -e` and `%b`, where the 0 of `\0101` is not one of the three digits.
+pub fn unescape_value(text: &str) -> (Vec<u8>, bool) {
+    characters(text, 3)
+}
+
+fn characters(text: &str, after_zero: usize) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -21,7 +30,7 @@ pub fn unescape(text: &str) -> (Vec<u8>, bool) {
             Some('f') => out.push(0x0c),
             Some('v') => out.push(0x0b),
             Some('e' | 'E') => out.push(0x1b),
-            Some('0') => out.push(code(&mut chars, 0, 8, 3) as u8),
+            Some('0') => out.push(code(&mut chars, 0, 8, after_zero) as u8),
             Some(digit @ '1'..='7') => out.push(code(&mut chars, digit as u32 - '0' as u32, 8, 2) as u8),
             Some('x') => out.push(code(&mut chars, 0, 16, 2) as u8),
             Some(letter @ ('u' | 'U')) => {
@@ -92,9 +101,10 @@ mod tests {
 
     #[test]
     fn there_and_back() {
-        for (escaped, text) in [("a\\tb\\x41\\101\\0101\\q\\\\", "a\tbAAA\\q\\"), ("\\u00e9\\e", "é\x1b"), ("a\\cb", "a")] {
+        for (escaped, text) in [("a\\tb\\x41\\101\\0010\\q\\\\", "a\tbAA\x010\\q\\"), ("\\u00e9\\e", "é\x1b"), ("a\\cb", "a")] {
             assert_eq!(String::from_utf8(unescape(escaped).0).unwrap(), text, "{escaped}");
         }
+        assert_eq!(unescape_value("\\0101\\0"), (b"A\0".to_vec(), false));
         for (text, quoted) in [("a-b/c.d", "a-b/c.d"), ("", "''"), ("a b's", "a\\ b\\'s"), ("a\nb'", "$'a\\nb\\''"), ("~", "\\~"), ("a~#", "a~#"), ("a:~/b", "a:\\~/b"), ("\u{85}1", "$'\\u00851'")] {
             assert_eq!(quote(text), quoted);
         }

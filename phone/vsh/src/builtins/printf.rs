@@ -1,7 +1,7 @@
 //! `printf` and `echo`.
 
 use super::{Call, usage};
-use crate::parse::escape::{quote, unescape};
+use crate::parse::escape::{quote, unescape, unescape_value};
 use std::ffi::CString;
 use std::io::{self, Write};
 
@@ -12,7 +12,7 @@ pub fn echo(call: &mut Call) -> io::Result<i32> {
     let has = |letter| letters.contains(letter);
     let text = call.args[flags..].join(" ");
     // The last of -e and -E counts.
-    let (text, ended) = if letters.rfind('e') > letters.rfind('E') { unescape(&text) } else { (text.into_bytes(), false) };
+    let (text, ended) = if letters.rfind('e') > letters.rfind('E') { unescape_value(&text) } else { (text.into_bytes(), false) };
     call.out.write_all(&text)?;
     if !has('n') && !ended {
         call.out.write_all(b"\n")?;
@@ -75,7 +75,7 @@ fn format_once(call: &mut Call, format: &str, values: &mut &[String], out: &mut 
             's' | 'b' | 'q' | 'c' => {
                 let value = next().unwrap_or("");
                 let (text, ended) = match kind {
-                    'b' => unescape(value),
+                    'b' => unescape_value(value),
                     'q' => (quote(value).into_bytes(), false),
                     'c' => (value.chars().take(1).collect::<String>().into_bytes(), false),
                     _ => (value.as_bytes().to_vec(), false),
