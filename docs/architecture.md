@@ -1,0 +1,71 @@
+# Architecture
+
+A web page boots VioletOS, an operating system for phones on the seL4 microkernel, and puts its screen, buttons, sound and
+shell in a window. Everything runs in the browser. Servers only deliver files and, because a page cannot open TCP
+connections, forward the phone's network traffic.
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ Browser tab, cross-origin isolated (COOP + COEP)                            │
+│                                                                             │
+│  Page (React)                          Host worker                          │
+│   ├── phone panel: WebGPU screen,       ├── commands, touch, power, clock   │
+│   │   touch, keys, sound, microphone    ├── log, telemetry                  │
+│   └── chat and terminal panes ─────────►├── shell hub: one link, many panes │
+│        (WraithTerm)                     └── network relay ──────────┐       │
+│            │                                   │                    │       │
+│            └──── shared WebAssembly memory ────┤ = the phone's RAM  │       │
+│                                                │                    │       │
+│  4 CPU workers: TinyARM (Wasm) translates the phone's AArch64 code  │       │
+│   to WebAssembly while it runs; GICv3, timers, UARTs, virtio        │       │
+│            │                                                        │       │
+│            └── the phone's disk ──► OPFS, the browser's file store  │       │
+└────────────┬────────────────────────────────────────────────────────┼───────┘
+             │ HTTPS                                                  │ WebSocket
+             ▼                                                        ▼
+   Pages: the site    R2: the phone's image              Worker + Container: TCP
+```
+
+## The phone
+
+The machine is QEMU's `virt` board as TinyARM implements it: four Cortex-A53 cores, 1 GiB of RAM, a GICv3, two
+UARTs, a clock and virtio disks. The operating system is VioletOS's own emulator target, built from its sources with one
+program added. [kernel.md](kernel.md) describes both.
+
+## The host's half
+
+An emulator for VioletOS has to do more than run it. The phone expects a *host* that shares memory with it, as the Mac app
+and QEMU do: the framebuffer, touch reports, commands ("open this app", "set the volume"), battery and power key, sound,
+wall clock and all network sockets are rings and words at fixed physical addresses. The phone's RAM is one
+`SharedArrayBuffer`, so the page reads and writes them directly, with no copies between processes and no protocol on top.
+
+- **Screen.** The phone draws 720 × 1600 pixels into its RAM and changes a word when it has drawn. The panel uploads the
+  changed rows to a texture (WebGPU, else WebGL, else a 2D canvas).
+- **Sound.** Playback and the microphone are sample rings between the phone and audio worklets.
+- **Host worker.** Everything that must go on while the page is busy: `webapp/src/machine/host`.
+- **Network.** VioletOS's apps have no virtio network card. They hand sockets, not packets, to the host. The relay
+  answers names under `.violet` itself and sends the rest through a WebSocket tunnel, one per connection.
+
+`docs/specs` has these protocols down to the byte, with where each fact was found.
+
+## The shell
+
+VioletOS has no terminal and no shell. `phone/vsh`, one static Rust program, is both: line editing, completion, pipes, jobs
+and some sixty commands. It is added to the image as `/apps/vsh`. The page starts it, and it dials `shell.violet:7681`, a
+name that only the page's relay answers. That one connection carries every pane.
+
+## Storage
+
+The phone sees a 1 GiB disk. The page stores only the 64 KiB blocks the phone wrote, in OPFS, with a random root key made
+on the first start; VioletOS encrypts its files with keys that need it. One tab at a time holds the disk. Clearing the
+site's data erases the phone.
+
+## Other projects
+
+| Path | Project | Pinned to |
+| --- | --- | --- |
+| `VioletOS` | [VioletOS](https://github.com/Immortal-Protocols/VioletOS), the operating system | a commit of `main` |
+| `vendor/tinyarm` | [TinyARM](https://trylle.com/xlab/tinyarm), the emulator, in Zig | branch `f/virt` |
+| `vendor/wraithterm` | [WraithTerm](https://wraithterm.com), the terminal, on Ghostty's engine | a release tag of the VibeDuo fork |
+
+The page began as Microterm, which boots Linux with the same emulator and terminal.
