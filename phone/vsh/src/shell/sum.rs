@@ -4,6 +4,7 @@ use crate::parse::is_name;
 use crate::shell::Shell;
 use crate::shell::variables::Key;
 use crate::stack;
+use std::borrow::Cow;
 
 /// A variable's value may be a sum itself: `x=x+1; echo $((x))` must end.
 const DEEPEST: usize = 32;
@@ -140,8 +141,8 @@ impl<'a> Sum<'a> {
             if after.is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')) {
                 self.eat(operator);
                 let (name, key) = self.name()?;
-                let value = self.value(name, &key)?.wrapping_add(step);
-                return self.assign(name, key, value);
+                let value = self.value(&name, &key)?.wrapping_add(step);
+                return self.assign(&name, key, value);
             }
         }
         if self.eat("-") {
@@ -188,20 +189,22 @@ impl<'a> Sum<'a> {
     }
 
     /// `x`, or `x[i]` with where that is.
-    fn name(&mut self) -> Result<(&'a str, Option<Key>), String> {
+    fn name(&mut self) -> Result<(Cow<'a, str>, Option<Key>), String> {
         let name = self.take(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !is_name(name) || !self.rest.starts_with('[') {
-            return Ok((name, None));
+        let has_index = is_name(name) && self.rest.starts_with('[');
+        let (name, element) = self.shell.meant(name)?;
+        if !has_index {
+            return Ok((name, element));
         }
         self.eat("[");
-        let key = if self.shell.variables.get(name).is_some_and(|variable| variable.named) {
+        let key = if self.shell.variables.get(name.as_ref()).is_some_and(|variable| variable.named) {
             let (key, rest) = self.rest.split_at(self.rest.find(']').unwrap_or(self.rest.len()));
             self.rest = rest;
             let unquoted = ['"', '\''].into_iter().find_map(|quote| key.strip_prefix(quote)?.strip_suffix(quote));
             Key::Name(unquoted.unwrap_or(key).into())
         } else {
             let index = self.comma()?;
-            self.shell.place(name, index)
+            self.shell.place(&name, index)
         };
         if self.eat("]") { Ok((name, Some(key))) } else { Err(self.wrong()) }
     }
@@ -219,14 +222,14 @@ impl<'a> Sum<'a> {
             let value = match operator.trim_end_matches('=') {
                 "" => right,
                 _ if self.skipped => 0,
-                operator => apply(operator, self.value(name, &key)?, right).map_err(|what| self.error(what))?,
+                operator => apply(operator, self.value(&name, &key)?, right).map_err(|what| self.error(what))?,
             };
-            return self.assign(name, key, value);
+            return self.assign(&name, key, value);
         }
-        let value = self.value(name, &key)?;
+        let value = self.value(&name, &key)?;
         for (operator, step) in [("++", 1), ("--", -1)] {
             if self.eat(operator) {
-                self.assign(name, key, value.wrapping_add(step))?;
+                self.assign(&name, key, value.wrapping_add(step))?;
                 break;
             }
         }

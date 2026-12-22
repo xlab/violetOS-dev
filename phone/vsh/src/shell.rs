@@ -2,15 +2,17 @@
 
 mod condition;
 pub mod sum;
+mod timing;
 pub mod variables;
 
 use crate::builtins;
 use crate::bytes::{decode, encode, from_os, to_os};
-use crate::parse::escape::quote;
+use crate::parse::escape::quoted_if_needed;
 use crate::glob::{self, characters};
 use crate::history::History;
+use crate::phone;
 use crate::job::{Job, Trapped, new_number};
-use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Script, Simple, TOO_DEEP, Target, Value, Word, parse_begun};
+use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Script, Simple, TOO_DEEP, Target, Value, Word, parse_begun, unquoted};
 use crate::signals;
 use crate::stack;
 use crate::standalone::Request;
@@ -23,7 +25,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
+use timing::Clock;
 use variables::{Elements, Key, SPACES, Variable};
 
 /// Threads that a thread comes from: the phone has 250 of them for all panes, and `f() { f | cat; }` may not take all.
@@ -137,6 +140,14 @@ pub struct Options {
     pub inherit_errexit: bool,
     /// Aliases mean something: where somebody types, and in `sh`, but not in `bash`.
     pub expand_aliases: bool,
+    /// A pattern that matches nothing is an error.
+    pub failglob: bool,
+    /// Patterns match names whatever their case is.
+    pub nocaseglob: bool,
+    /// The same for `case`, `[[ ]]` and `${name/pattern/text}`.
+    pub nocasematch: bool,
+    /// The last part of a pipeline is no subshell.
+    pub lastpipe: bool,
 }
 
 impl Options {
@@ -213,9 +224,54 @@ impl Options {
             "globstar" => &mut self.globstar,
             "inherit_errexit" => &mut self.inherit_errexit,
             "expand_aliases" => &mut self.expand_aliases,
+            "failglob" => &mut self.failglob,
+            "nocaseglob" => &mut self.nocaseglob,
+            "nocasematch" => &mut self.nocasematch,
+            "lastpipe" => &mut self.lastpipe,
             _ => return None,
         })
     }
+
+    /// `shopt -s NAME` and `-u`
+    pub fn turn(&mut self, name: &str, on: bool) -> Result<(), String> {
+        match self.extra(name) {
+            Some(option) => *option = on,
+            None if on && Self::MISSING.contains(&name) => return Err(format!("{name} is not supported")),
+            None if !Self::known().contains(&name) => return Err(format!("no option {name}")),
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Whether `shopt` has it on.
+    pub fn is_on(&self, name: &str) -> bool {
+        self.clone().extra(name).map_or(Self::ALWAYS.contains(&name), |option| *option)
+    }
+
+    /// What `shopt` lists.
+    pub fn known() -> Vec<&'static str> {
+        let here = ["dotglob", "expand_aliases", "failglob", "globstar", "inherit_errexit", "lastpipe", "nocaseglob", "nocasematch", "nullglob"];
+        let mut all = [&here[..], &Self::ALWAYS, &Self::IDLE, &Self::MISSING].concat();
+        all.sort();
+        all
+    }
+
+    /// How it is here anyway,
+    const ALWAYS: [&str; 13] = [
+        "checkwinsize", "cmdhist", "complete_fullquote", "extquote", "force_fignore", "globasciiranges", "globskipdots", "hostcomplete",
+        "interactive_comments", "patsub_replacement", "progcomp", "promptvars", "sourcepath",
+    ];
+    /// what makes no difference to a script, and
+    const IDLE: [&str; 21] = [
+        "array_expand_once", "assoc_expand_once", "autocd", "cdspell", "checkhash", "checkjobs", "direxpand", "dirspell", "gnu_errfmt",
+        "histappend", "histreedit", "histverify", "huponexit", "lithist", "login_shell", "mailwarn", "no_empty_cmd_completion",
+        "noexpand_translation", "progcomp_alias", "restricted_shell", "varredir_close",
+    ];
+    /// what a script would miss.
+    const MISSING: [&str; 16] = [
+        "bash_source_fullpath", "cdable_vars", "compat31", "compat32", "compat40", "compat41", "compat42", "compat43", "compat44", "execfail",
+        "extdebug", "extglob", "localvar_inherit", "localvar_unset", "shift_verbose", "xpg_echo",
+    ];
 
     /// `$-`
     pub fn letters(&self, interactive: bool) -> String {
@@ -238,10 +294,29 @@ enum Place {
 /// Variables as they were, to be put back in the opposite order.
 type Hidden = Vec<(String, Option<Variable>)>;
 
+/// A function, once its definition has run.
+#[derive(Clone)]
+pub struct Defined {
+    pub function: Arc<Function>,
+    /// The file it is from.
+    source: Arc<str>,
+    /// `export -f`: programs get it too.
+    pub exported: bool,
+}
+
+/// What `BASH_SOURCE` and its like tell: a function that runs, a file that `source` reads, or the script itself.
+#[derive(Clone)]
+pub struct Frame {
+    /// `source` and `main` for files.
+    pub name: String,
+    pub source: Arc<str>,
+    /// Where it was called.
+    pub line: usize,
+}
+
 /// A function that has not returned.
 #[derive(Clone)]
 pub struct Call {
-    pub name: String,
     /// What its `local` hides.
     hidden: Hidden,
     /// After `local -`: the options it was called with.
@@ -315,7 +390,7 @@ impl Traps {
 pub struct Shell {
     pub cwd: String,
     pub variables: BTreeMap<String, Variable>,
-    pub functions: BTreeMap<String, Arc<Function>>,
+    pub functions: BTreeMap<String, Defined>,
     pub aliases: Aliases,
     pub options: Options,
     /// Somebody types the commands.
@@ -330,15 +405,21 @@ pub struct Shell {
     pub statuses: Vec<i32>,
     /// Of the last `$(...)`: what `NAME=$(command)` ends with.
     pub substituted: i32,
+    /// `$_`: of the last command.
+    pub last_word: String,
+    /// `$BASH_COMMAND`: the one that runs, in a trap the one before that.
+    pub command: Arc<str>,
     pub leave: Option<Leave>,
     /// Functions that run, the innermost last.
     pub calls: Vec<Call>,
-    /// Files that `source` reads, likewise.
-    pub sources: Vec<String>,
+    /// The same with the files around them, likewise.
+    pub frames: Vec<Frame>,
     /// Loops around the command, in this function.
     pub loops: usize,
     /// Somebody looks at the status, as `if` does: a failure does not end the shell.
     guarded: bool,
+    /// A redirect of a loop, `if` or `{ }` failed, so that nothing in it has run.
+    unopened: bool,
     place: Place,
     /// The threads that this one comes from.
     depth: usize,
@@ -352,6 +433,12 @@ pub struct Shell {
     pub promised: BTreeSet<String>,
     /// When `$SECONDS` was 0.
     pub started: Instant,
+    /// When this shell started: `printf '%(%T)T' -2`
+    pub born: SystemTime,
+    /// `exec -a`: what the program that starts next is told that it is called.
+    pub called: Option<String>,
+    /// Texts and `$(...)` that run within one another: `eval`, a file, a trap. `set -x` shows how many.
+    pub nested: usize,
     /// What `<(...)` wrote for the commands that run now.
     pub files: Vec<PathBuf>,
     family: Family,
@@ -380,11 +467,14 @@ impl Shell {
             status: 0,
             statuses: Vec::new(),
             substituted: 0,
+            last_word: String::new(),
+            command: "".into(),
             leave: None,
             calls: Vec::new(),
-            sources: Vec::new(),
+            frames: Vec::new(),
             loops: 0,
             guarded: false,
+            unopened: false,
             place: Place::Aside,
             depth: 0,
             line: 1,
@@ -392,6 +482,9 @@ impl Shell {
             folders: Vec::new(),
             promised: BTreeSet::new(),
             started: Instant::now(),
+            born: SystemTime::now(),
+            called: None,
+            nested: 0,
             files: Vec::new(),
             family: Family::default(),
             processes: vec![std::process::id() as i32],
@@ -400,9 +493,22 @@ impl Shell {
             tty,
             history,
         };
-        for (name, value) in environment {
-            shell.export(&name, value);
+        // `_` says how whoever started this was called.
+        for (name, value) in environment.into_iter().filter(|(name, _)| name != "_") {
+            match name.strip_prefix("BASH_FUNC_").and_then(|name| name.strip_suffix("%%")) {
+                Some(name) => {
+                    let defined = |function| (name.into(), Defined { function, source: "environment".into(), exported: true });
+                    shell.functions.extend(Function::imported(name, &value).map(defined));
+                }
+                None => shell.export(&name, value),
+            }
         }
+        let [_, host, ..] = phone::system();
+        for (name, value) in [("HOSTNAME", host.as_str()), ("HOSTTYPE", "aarch64"), ("MACHTYPE", "aarch64-unknown-linux-gnu"), ("PS4", "+ "), ("OPTERR", "1")] {
+            shell.variables.entry(name.into()).or_insert_with(|| Variable { value: value.into(), ..Variable::default() });
+        }
+        // Not what a parent has these as.
+        shell.set("OPTIND", "1".into());
         shell.export("HOME", home.into());
         shell.export("TERM", shell.tty.term.clone());
         shell.export("PWD", shell.cwd.clone());
@@ -410,10 +516,28 @@ impl Shell {
         shell
     }
 
+    /// `$SHLVL`: for a shell that another one started, one more.
+    pub fn count_level(&mut self) {
+        let level: i64 = self.get("SHLVL").and_then(|text| text.trim().parse().ok()).unwrap_or(0);
+        self.export("SHLVL", if (0..999).contains(&level) { level + 1 } else { (level >= 0) as i64 }.to_string());
+    }
+
+    fn exported_variables(&self) -> impl Iterator<Item = (String, String)> {
+        self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (name.clone(), variable.value.clone()))
+    }
+
+    /// What programs are given.
+    pub fn environment(&self) -> impl Iterator<Item = (String, String)> {
+        let functions = self.functions.iter().filter(|(_, defined)| defined.exported);
+        self.exported_variables().chain(functions.map(|(name, defined)| (format!("BASH_FUNC_{name}%%"), defined.function.exported())))
+    }
+
     /// The shell that a program or a script starts in: of this one, only what is exported.
     pub fn fresh(&self) -> Shell {
-        let environment = self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (name.clone(), variable.value.clone()));
-        let mut shell = Shell::new(self.tty.clone(), self.history.clone(), self.get("HOME").unwrap_or("/"), environment);
+        let mut shell = Shell::new(self.tty.clone(), self.history.clone(), self.get("HOME").unwrap_or("/"), self.exported_variables());
+        // Not as text, which would be parsed again for each program.
+        let functions = self.functions.iter().filter(|(_, defined)| defined.exported);
+        shell.functions.extend(functions.map(|(name, defined)| (name.clone(), Defined { source: "environment".into(), ..defined.clone() })));
         // Programs are looked for where this shell would, exported or not.
         if let Some(path) = self.variables.get("PATH") {
             shell.variables.insert("PATH".into(), path.clone());
@@ -457,7 +581,7 @@ impl Shell {
 
     /// A subshell for a part of a command.
     pub fn aside(&self) -> Shell {
-        Shell { place: Place::Aside, ..self.subshell() }
+        Shell { place: Place::Aside, nested: self.nested + 1, ..self.subshell() }
     }
 
     /// Whether a background job has nothing to do any more after the command that runs now.
@@ -487,6 +611,11 @@ impl Shell {
 
     pub fn is_subshell(&self) -> bool {
         self.family.0.len() > 1
+    }
+
+    /// `$BASH_SUBSHELL`: how many `( )` and the like are around this one.
+    fn subshells(&self) -> usize {
+        self.family.0.len() - 1
     }
 
     /// `$BASHPID`: `$$`, but in a subshell a number that nothing else has.
@@ -574,6 +703,22 @@ impl Shell {
         let _ = io.err.write(&encode(&format!("{text}\n")), None);
     }
 
+    /// `set -x`: what runs now, after `$PS4`, whose first character stands there once for each text around it.
+    pub fn trace(&mut self, text: &str, io: &Streams) {
+        let mut start = self.get("PS4").unwrap_or_default().to_string();
+        if start.contains(['$', '`']) && let Ok((word, _)) = unquoted(&start) {
+            // On a copy, that is not traced itself and changes nothing here.
+            let mut shell = self.aside();
+            shell.options.xtrace = false;
+            start = shell.text(&word, io).unwrap_or(start);
+        }
+        let first = start.chars().next().map_or(String::new(), |c| c.to_string());
+        let line = format!("{}{start}{text}\n", first.repeat(self.nested.saturating_sub(1)));
+        let other = self.get("BASH_XTRACEFD").and_then(|fd| io.get(fd.parse().ok()?).ok());
+        let to = if let Some(End::Output(output)) = &other { output } else { &io.err };
+        let _ = to.write(&encode(&line), None);
+    }
+
     /// Runs a script's text, or a line that is known to be whole, and ends the shell.
     pub fn run_text(&mut self, text: &str, io: &mut Streams) -> i32 {
         self.include(text, io);
@@ -583,6 +728,7 @@ impl Shell {
     /// Runs a script's text as part of this shell, each line before the next one is read.
     pub fn include(&mut self, text: &str, io: &mut Streams) -> i32 {
         let line = self.line;
+        self.nested += 1;
         let text: Vec<char> = text.chars().collect();
         let mut script = Script::new(&text);
         let mut status = 0;
@@ -602,6 +748,7 @@ impl Shell {
                 }
             }
         }
+        self.nested -= 1;
         (self.line, self.status) = (line, io.job.ended_status().unwrap_or(status));
         self.status
     }
@@ -609,6 +756,7 @@ impl Shell {
     /// Runs the commands that the input holds, each line as soon as it is whole: what follows is for whoever reads next,
     /// and that may be one of the commands.
     pub fn run_input(&mut self, io: &mut Streams) -> i32 {
+        self.nested = 1;
         let (mut read, mut text, mut line, mut next) = (Vec::new(), String::new(), 1, 1);
         // Else a long function would be parsed again for each of its lines.
         let mut missing = Missing::Anything;
@@ -633,7 +781,9 @@ impl Shell {
             if !may_be_complete {
                 continue;
             }
-            match parse_begun(line, text.strip_suffix('\n').unwrap_or(&text), read.is_empty(), self.known_aliases()) {
+            // The end of the line stays after a last `\`, which would be a character without it.
+            let whole = text.strip_suffix('\n').filter(|text| !read.is_empty() || !text.ends_with('\\')).unwrap_or(&text);
+            match parse_begun(line, whole, read.is_empty(), self.known_aliases()) {
                 Ok(list) if !self.options.noexec => drop(self.before(true, |shell| shell.run_lines(&list, io))),
                 Ok(_) => {}
                 Err((Error::Incomplete, waits_for)) if !read.is_empty() => {
@@ -787,7 +937,7 @@ impl Shell {
         let fate = Arc::new(Mutex::new(Fate::default()));
         let number = self.jobs().iter().filter(|job| !job.fate().told).map(|job| job.number).max().unwrap_or(0) + 1;
         let (mut shell, mut item_) = (Shell { place: Place::Last, ..self.apart() }, Item { background: false, ..item.clone() });
-        if let (Pipeline { negate: false, timed: false, stages }, []) = (&mut item_.first, item_.rest.as_slice())
+        if let (Pipeline { negate: false, timed: None, stages }, []) = (&mut item_.first, item_.rest.as_slice())
             && let [one] = stages.as_mut_slice()
         {
             *one = alone(one).unwrap_or(one.clone());
@@ -819,23 +969,24 @@ impl Shell {
     }
 
     fn pipeline(&mut self, pipeline: &Pipeline, io: &mut Streams) -> i32 {
-        let started = Instant::now();
-        let status = self.before(pipeline.timed, |shell| shell.guard(pipeline.negate, |shell| match pipeline.stages.as_slice() {
+        let started = pipeline.timed.map(|_| Clock::now());
+        let status = self.before(pipeline.timed.is_some(), |shell| shell.guard(pipeline.negate, |shell| match pipeline.stages.as_slice() {
             [one] => shell.command(one, io),
             stages => shell.stages(stages, io),
         }));
         if pipeline.stages.len() == 1 {
             self.statuses = vec![status];
         }
-        self.status = status;
-        if pipeline.timed {
-            self.complain(io, &format!("{:.3} s", started.elapsed().as_secs_f64()));
+        self.status = if pipeline.negate { (status == 0) as i32 } else { status };
+        if let (Some(started), Some(posix)) = (started, pipeline.timed) {
+            self.tell_time(&started, posix, io);
         }
+        let unopened = std::mem::take(&mut self.unopened);
         if pipeline.negate {
-            return (status == 0) as i32;
+            return self.status;
         }
         // What failed inside these was looked at there already.
-        let looked_at = |body: &Body| !matches!(body, Body::Simple(_) | Body::Subshell(_) | Body::Condition(_) | Body::Sum(_));
+        let looked_at = |body: &Body| !unopened && !matches!(body, Body::Simple(_) | Body::Subshell(_) | Body::Condition(_) | Body::Sum(_));
         let is_ending = io.job.ended_by().is_some() || io.job.has_cut_off(status);
         if status == 0 || self.guarded || self.leave.is_some() || is_ending || matches!(pipeline.stages.as_slice(), [one] if looked_at(&one.body)) {
             return status;
@@ -849,18 +1000,20 @@ impl Shell {
         status
     }
 
-    /// Every stage is a subshell on a thread of its own.
-    fn stages(&mut self, stages: &[Command], io: &mut Streams) -> i32 {
+    /// Every stage is a subshell on a thread of its own, but for the last one after `shopt -s lastpipe`.
+    fn stages(&mut self, stages: &[Command], outer: &mut Streams) -> i32 {
         if self.depth == DEEPEST {
-            return self.too_deep(io);
+            return self.too_deep(outer);
         }
-        self.is_more_than_a_program(io);
+        self.is_more_than_a_program(outer);
         // The stages have none of their own.
         for stage in if self.options.functrace { &[] } else { stages } {
-            self.run_debug_trap(stage, io);
+            self.tell_command(stage);
+            self.run_debug_trap(stage, outer);
         }
-        let io = self.last_streams(io);
+        let io = self.last_streams(outer);
         let (last, others) = stages.split_last().unwrap();
+        self.tell_command(last);
         let run = |mut shell: Shell, stage: &Command, streams: Streams| {
             let mut streams = shell.inside(streams);
             shell.status = shell.command(alone(stage).as_ref().unwrap_or(stage), &mut streams);
@@ -890,7 +1043,14 @@ impl Shell {
                 }
             }
             // Its input goes with it, before the others are waited for: a stage that still writes must see that nobody reads.
-            let status = run(self.subshell(), last, Streams { input, ..io });
+            let mut streams = Streams { input, ..io };
+            let status = if self.options.lastpipe && !self.is_typed_into() {
+                let status = self.before(true, |shell| shell.command(last, &mut streams));
+                outer.follow(streams, &[0]);
+                status
+            } else {
+                run(self.subshell(), last, streams)
+            };
             running.into_iter().map(|thread| thread.join().unwrap_or(1)).chain([status]).collect()
         });
         self.statuses = statuses;
@@ -898,10 +1058,17 @@ impl Shell {
         if self.options.pipefail { failures.next().unwrap_or(0) } else { *self.statuses.last().unwrap() }
     }
 
+    fn tell_command(&mut self, command: &Command) {
+        if self.trapped.is_none() && !command.source.is_empty() {
+            self.command = command.source.clone();
+        }
+    }
+
     fn command(&mut self, command: &Command, io: &mut Streams) -> i32 {
         if !stack::has_room() {
             return self.too_deep(io);
         }
+        self.tell_command(command);
         self.run_debug_trap(command, io);
         let files = self.files.len();
         let result = match &command.body {
@@ -919,6 +1086,7 @@ impl Shell {
                 }
                 Err(error) => {
                     self.complain(io, &error);
+                    self.unopened = true;
                     Ok(1)
                 }
             },
@@ -959,23 +1127,35 @@ impl Shell {
             Body::Loop { until, test, body } => {
                 self.repeat(body, io, |shell, io| Ok((shell.guard(true, |shell| shell.run(&test.0, io)) == 0) != *until))?
             }
-            Body::For { name, words, body } => {
+            // A reference goes from one variable to the next.
+            Body::For { name, words, body, head } => {
                 let mut values = self.words(words, io)?.into_iter();
-                self.repeat(body, io, |shell, _| values.next().map(|value| shell.assign(name, None, value)).transpose().map(|next| next.is_some()))?
+                self.repeat(body, io, |shell, io| {
+                    let Some(value) = values.next() else { return Ok(false) };
+                    if shell.options.xtrace {
+                        shell.trace(head, io);
+                    }
+                    shell.assign(name, None, value).map(|()| true)
+                })?
             }
             Body::Count { start, test, step, body } => {
-                self.sum(start, io)?;
+                self.command_sum(start, io)?;
                 let mut first = true;
                 self.repeat(body, io, |shell, io| {
                     if !std::mem::take(&mut first) {
-                        shell.sum(step, io)?;
+                        shell.command_sum(step, io)?;
                     }
-                    Ok(shell.sum(test, io)? != 0)
+                    Ok(shell.command_sum(test, io)? != 0)
                 })?
             }
-            Body::Case { word, arms } => self.case(word, arms, io)?,
-            Body::Condition(condition) => !self.condition(condition, io)? as i32,
-            Body::Sum(expression) => match self.sum(expression, io) {
+            Body::Case { word, arms, head } => {
+                if self.options.xtrace {
+                    self.trace(head, io);
+                }
+                self.case(word, arms, io)?
+            }
+            Body::Condition(condition) => self.condition(condition, io)?,
+            Body::Sum(expression) => match self.command_sum(expression, io) {
                 Ok(value) => (value == 0) as i32,
                 Err(error) => {
                     self.complain(io, &error);
@@ -983,10 +1163,19 @@ impl Shell {
                 }
             },
             Body::Function { name, function } => {
-                self.functions.insert(name.clone(), function.clone());
+                self.define(name, function.clone());
                 0
             }
         })
+    }
+
+    /// The sum of a `(( ))`.
+    fn command_sum(&mut self, expression: &Word, io: &Streams) -> Result<i64, String> {
+        let text = self.text(expression, io)?;
+        if self.options.xtrace && !text.is_empty() {
+            self.trace(&format!("(( {} ))", text.trim()), io);
+        }
+        sum::evaluate(&text, self)
     }
 
     fn repeat(&mut self, body: &List, io: &mut Streams, more: impl FnMut(&mut Shell, &mut Streams) -> Result<bool, String>) -> Result<i32, String> {
@@ -1027,7 +1216,7 @@ impl Shell {
         let (mut status, mut run) = (0, false);
         for arm in arms {
             for pattern in &arm.patterns {
-                run = run || glob::matches(&self.pattern(pattern, io)?, &text);
+                run = run || glob::matches_as(&self.pattern(pattern, io)?, &text, self.options.nocasematch);
             }
             if run {
                 status = self.run(&arm.body.0, io);
@@ -1040,28 +1229,39 @@ impl Shell {
         Ok(status)
     }
 
-    fn simple(&mut self, simple: &Simple, redirects: &[Redirect], outer: &mut Streams) -> Result<i32, String> {
-        let io = &mut *outer;
+    fn simple(&mut self, simple: &Simple, redirects: &[Redirect], io: &mut Streams) -> Result<i32, String> {
         self.substituted = 0;
-        let words = self.words(&simple.words, io)?;
+        let mut words = self.words(&simple.words, io)?;
         if words.is_empty() {
             for assignment in &simple.assignments {
                 self.give(assignment, io)?;
             }
-            if let Err(error) = self.redirect(redirects, io) {
-                self.complain(io, &error);
-                return Ok(1);
+            self.last_word.clear();
+            match self.redirect(redirects, io) {
+                Ok((streams, changed)) => io.follow(streams, &changed),
+                Err(error) => {
+                    self.complain(io, &error);
+                    return Ok(1);
+                }
             }
             return Ok(self.substituted);
         }
+        let result = self.run_words(&words, simple, redirects, io);
+        self.last_word = words.pop().unwrap_or_default();
+        result
+    }
+
+    fn run_words(&mut self, words: &[String], simple: &Simple, redirects: &[Redirect], outer: &mut Streams) -> Result<i32, String> {
+        let io = &mut *outer;
         let mut arrays = Vec::new();
         for (name, values) in &simple.arrays {
-            arrays.push((name, self.elements(values, io)?));
+            let named = self.is_named(name) || words.iter().any(|word| word.starts_with('-') && word.contains('A'));
+            arrays.push((name, self.elements(values, named, io)?));
         }
         // To where the shell writes, not the command: `$(command 2>&1)` is without it.
-        let trace = |shell: &Shell, io: &Streams| {
+        let trace = |shell: &mut Shell, io: &Streams| {
             if shell.options.xtrace {
-                shell.complain(io, &format!("+ {}", words.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" ")));
+                shell.trace(&words.iter().map(|word| quoted_if_needed(word)).collect::<Vec<_>>().join(" "), io);
             }
         };
         let mut redirected = None;
@@ -1085,47 +1285,59 @@ impl Shell {
         // `NAME=value command`: for this command only.
         let mut hidden = Hidden::new();
         for assignment in &simple.assignments {
-            hidden.push((assignment.name.clone(), self.variables.get(&assignment.name).cloned()));
+            let name = self.meant(&assignment.name)?.0.into_owned();
+            hidden.push((name.clone(), self.variables.get(&name).cloned()));
             if let Err(error) = self.give(assignment, io) {
                 self.put_back(hidden);
                 return Err(error);
             }
-            self.variables.entry(assignment.name.clone()).and_modify(|variable| variable.exported = true);
+            self.variables.entry(name).and_modify(|variable| variable.exported = true);
         }
         trace(self, io);
         if self.is_last() && let Some((streams, _)) = redirected.take() {
             *io = streams;
         }
         let io = redirected.as_mut().map_or(io, |(streams, _)| streams);
-        let status = if self.stops(io) { io.job.ended_status().unwrap_or(self.status) } else { self.invoke(&words, io) };
+        let status = if self.stops(io) { io.job.ended_status().unwrap_or(self.status) } else { self.invoke(words, io) };
         if let Some((streams, changed)) = redirected {
             outer.follow(streams, &changed);
         }
         self.put_back(hidden);
         for (name, values) in arrays {
-            self.set_elements(name, false, values)?;
+            let (name, _) = self.meant(name)?;
+            if self.options.xtrace {
+                self.trace(&format!("{name}={}", written(&values)), outer);
+            }
+            self.set_elements(&name, false, values)?;
         }
         Ok(status)
     }
 
     fn give(&mut self, assignment: &Assignment, io: &Streams) -> Result<(), String> {
         let Assignment { name, index, append, value } = assignment;
-        let key = index.as_ref().map(|index| self.key_of(name, index, io)).transpose()?;
+        let (name, element) = self.meant(name)?;
+        let equals = if *append { "+=" } else { "=" };
+        let key = index.as_ref().map(|index| self.key_of(&name, index, io)).transpose()?.or(element);
         match value {
             Value::Array(words) => {
-                let elements = self.elements(words, io)?;
-                self.check(name)?;
-                self.set_elements(name, *append, elements)
+                let elements = self.elements(words, self.is_named(&name), io)?;
+                if self.options.xtrace {
+                    self.trace(&format!("{name}{equals}{}", written(&elements)), io);
+                }
+                self.check(&name)?;
+                self.set_elements(&name, *append, elements)
             }
             Value::Text(word) => {
                 let mut value = self.text(word, io)?;
-                if *append {
-                    value = self.appended(name, key.as_ref(), value);
-                }
                 if self.options.xtrace {
-                    self.complain(io, &format!("+ {name}={}", quote(&value)));
+                    let index = key.as_ref().map_or(String::new(), |key| format!("[{key}]"));
+                    let value = if value.is_empty() { String::new() } else { quoted_if_needed(&value) };
+                    self.trace(&format!("{name}{index}{equals}{value}"), io);
                 }
-                self.assign(name, key, value)
+                if *append {
+                    value = self.appended(&name, key.as_ref(), value);
+                }
+                self.assign(&name, key, value)
             }
         }
     }
@@ -1136,12 +1348,13 @@ impl Shell {
         self.key(name, &text)
     }
 
-    /// The words of `NAME=(...)`.
-    fn elements(&mut self, elements: &[Element], io: &Streams) -> Result<Elements, String> {
+    /// The words of `NAME=(...)`. Those of one whose elements have names are one word each.
+    fn elements(&mut self, elements: &[Element], named: bool, io: &Streams) -> Result<Elements, String> {
         let mut out = Elements::new();
         for Element { index, word } in elements {
             match index {
                 Some(index) => out.push((Some(self.text(index, io)?), self.text(word, io)?)),
+                None if named => out.push((None, self.text(word, io)?)),
                 None => out.extend(self.words(std::slice::from_ref(word), io)?.into_iter().map(|value| (None, value))),
             }
         }
@@ -1176,7 +1389,7 @@ impl Shell {
     /// Runs a command by its name and arguments.
     pub fn invoke(&mut self, words: &[String], io: &mut Streams) -> i32 {
         match self.functions.get(&words[0]).cloned() {
-            Some(function) => self.call(&function.body, words, io),
+            Some(defined) => self.call(&defined, words, io),
             None => self.invoke_own(words, io),
         }
     }
@@ -1190,18 +1403,29 @@ impl Shell {
     pub fn invoke_own(&mut self, words: &[String], io: &mut Streams) -> i32 {
         match builtins::find(stands_in(&words[0])) {
             Some(builtin) => builtins::run(self, builtin, words, io),
-            None => self.fresh().external(words, io),
+            None => {
+                let mut shell = self.fresh();
+                shell.called = self.called.take();
+                shell.external(words, io)
+            }
         }
     }
 
-    fn call(&mut self, body: &Command, words: &[String], io: &mut Streams) -> i32 {
+    fn define(&mut self, name: &str, function: Arc<Function>) {
+        let source = self.frames.last().map_or_else(|| self.arguments[0].as_str().into(), |frame| frame.source.clone());
+        let exported = self.functions.get(name).is_some_and(|before| before.exported);
+        self.functions.insert(name.into(), Defined { function, source, exported });
+    }
+
+    fn call(&mut self, defined: &Defined, words: &[String], io: &mut Streams) -> i32 {
         let arguments = [&self.arguments[..1], &words[1..]].concat();
         let arguments = std::mem::replace(&mut self.arguments, arguments);
         let (line, loops) = (self.line, std::mem::take(&mut self.loops));
-        self.calls.push(Call { name: words[0].clone(), hidden: Hidden::new(), options: None });
+        self.calls.push(Call { hidden: Hidden::new(), options: None });
+        self.frames.push(Frame { name: words[0].clone(), source: defined.source.clone(), line });
         let Traps { error, returned, debug, .. } = self.traps.inherited(&self.options);
         let traps = [(&mut self.traps.error, error), (&mut self.traps.returned, returned), (&mut self.traps.debug, debug)].map(|(trap, now)| std::mem::replace(trap, now));
-        let status = self.command(body, io);
+        let status = self.command(&defined.function.body, io);
         self.status = status;
         // Traps run where the locals still are.
         if self.is_ended(io) && !self.is_typed_into() || matches!(self.leave, Some(Leave::Exit(_))) {
@@ -1214,6 +1438,7 @@ impl Shell {
         for (trap, before) in [(&mut self.traps.error, error), (&mut self.traps.returned, returned), (&mut self.traps.debug, debug)] {
             *trap = trap.take().or(before);
         }
+        self.frames.pop();
         if let Some(call) = self.calls.pop() {
             self.put_back(call.hidden);
             self.options = call.options.unwrap_or(std::mem::take(&mut self.options));
@@ -1246,7 +1471,7 @@ impl Shell {
     /// Also gives the descriptors that are others now.
     fn redirect(&mut self, redirects: &[Redirect], io: &Streams) -> Result<(Streams, Vec<u8>), String> {
         let (mut streams, mut changed) = (io.clone(), Vec::new());
-        for Redirect { fd, to } in redirects {
+        for Redirect { fd, name, to } in redirects {
             let end = match to {
                 Target::Read(word) => {
                     let name = self.name_of_a_file(word, io)?;
@@ -1269,8 +1494,23 @@ impl Shell {
                 }
                 Target::Close => None,
             };
-            streams.set(*fd, end)?;
-            changed.push(*fd);
+            let Some(name) = name else {
+                streams.set(*fd, end)?;
+                changed.push(*fd);
+                continue;
+            };
+            let fd = match &end {
+                Some(_) => (10..=u8::MAX).find(|fd| !streams.more.contains_key(fd)),
+                None => {
+                    let (name, key) = self.meant(name)?;
+                    self.element(&name, key.as_ref()).and_then(|fd| fd.parse().ok())
+                }
+            };
+            let fd = fd.ok_or_else(|| format!("{name} has no descriptor"))?;
+            if end.is_some() {
+                self.assign_to(name, fd.to_string())?;
+            }
+            streams.set(fd, end)?;
         }
         Ok((streams, changed))
     }
@@ -1375,7 +1615,7 @@ impl Shell {
             return Err(self.fatal(TOO_DEEP.into()));
         }
         let (reader, writer) = pipe().map_err(|error| why(&error))?;
-        let (mut shell, list) = (Shell { place: Place::Aside, ..self.apart() }, list.clone());
+        let (mut shell, list) = (Shell { depth: self.depth + 1, ..self.aside() }, list.clone());
         let mut streams = shell.inside(Streams { out: Output::File(Arc::new(writer)), ..io.clone() });
         let busy = io.job.busy(1);
         let run = move || {
@@ -1392,7 +1632,16 @@ impl Shell {
 /// signals that finds its traps.
 fn alone(command: &Command) -> Option<Command> {
     let Body::Subshell(list) = &command.body else { return None };
-    Some(Command { body: Body::Group(list.clone()), redirects: command.redirects.clone() })
+    Some(Command { body: Body::Group(list.clone()), ..command.clone() })
+}
+
+/// `( )` with what an array is given.
+fn written(elements: &Elements) -> String {
+    let word = |(index, value): &(Option<String>, String)| {
+        let index = index.as_ref().map_or(String::new(), |index| format!("[{}]=", quoted_if_needed(index)));
+        index + &quoted_if_needed(value)
+    };
+    format!("({})", elements.iter().map(word).collect::<Vec<_>>().join(" "))
 }
 
 /// The command that a program's path stands for: `/usr/bin/env` is `env`. The phone keeps no such files.
@@ -1434,6 +1683,7 @@ mod tests {
         check("variables", &[
             ("a='x  y'; echo $a \"$a\" '$a' ${a}z ${b:-no thing} \\$a", 0, "x y x  y $a x yz no thing $a\n"),
             ("e=; echo \"$e\" $e | wc -c", 0, "1\n"),
+            ("i=3 c=(1 2); echo $[i+1] \"$[ (1+2)*$i ]\" a$[c[1]]b '$[1]'", 0, "4 9 a2b $[1]\n"),
             ("printf '[%s]' a\"\" '' $e \"$e\" b", 0, "[a][][][b]"),
             ("a=1 env | grep ^a=; echo $a", 0, "a=1\nx y\n"),
             ("export a=2; env | grep ^a=", 0, "a=2\n"),
@@ -1489,7 +1739,7 @@ mod tests {
     #[test]
     fn control() {
         check("control", &[
-            ("true && echo a || echo b; false && echo c || echo d; ! true || echo e", 0, "a\nd\ne\n"),
+            ("true && echo a || echo b; false && echo c || echo d; ! true || echo e $?; ! false && echo f $?", 0, "a\nd\ne 1\nf 0\n"),
             ("if false; then echo 1; elif true; then echo 2; else echo 3; fi", 0, "2\n"),
             ("for i in 1 2 3 4; do [ $i = 2 ] && continue; [ $i = 4 ] && break; echo $i; done; echo end", 0, "1\n3\nend\n"),
             ("for i in a b; do for j in 1 2; do echo $i$j; break 2; done; done; echo $i", 0, "a1\na\n"),
@@ -1497,8 +1747,40 @@ mod tests {
             ("until true; do echo never; done; echo $?", 0, "0\n"),
             ("(cd /; x=in; pwd); echo ${x:-out}; { x=in; }; echo $x", 0, "/\nout\nin\n"),
             ("(exit 3); echo $?; (exit 4) || echo no", 0, "3\nno\n"),
+            ("{ time -p case a in a) false;; esac; } 2>&1 | cut -d ' ' -f 1; TIMEFORMAT=%%; time -- [[ a = b ]]; echo $?; time; (TIMEFORMAT=; time true)", 0, "real\nuser\nsys\n1\n%\n%\n"),
             ("f() { f; }; f", 1, "too many commands within commands\n"),
             ("exit 5; echo not reached", 5, ""),
+        ]);
+    }
+
+    #[test]
+    fn the_last_word_of_the_last_command() {
+        check("last", &[
+            ("mkdir -p x/y && cd $_ && basename $PWD; f() { echo $1 $_; }; : y; f 'p q'; echo \"[$_]\"; nosuch u 2> /dev/null; echo $_", 0, "y\np q y\n[p q]\nu\n"),
+            ("echo a; x=1; echo \"[$_]\"; true a; [[ b ]]; (echo c); echo $_; for _ in d e; do echo $_; done; read -r x _ <<< 'f g'; echo $x$_", 0, "a\n[]\nc\na\nd\ne\nf_\n"),
+            ("echo '[ $_ = $0 ] && echo run || echo read' > s; _=no sh s; . ./s; sh -uc 'echo $_'; /usr/bin/env | grep ^_=", 0, "run\nread\nsh\n_=/usr/bin/env\n"),
+        ]);
+    }
+
+    /// A mistake in a test is no answer but no; a mistake in a word ends the line.
+    #[test]
+    fn mistakes_in_tests() {
+        check("mistakes", &[
+            ("n=$'0\\n0'; if [[ $n -gt 0 ]]; then echo yes; else echo no; fi; [[ ! 1 -eq 1/0 ]] && echo not", 0, "no\nnot\n0\n0: unexpected 0\n1/0: division by zero\n"),
+            ("r='('; { [[ x =~ $r ]]; echo $?; [[ ! x =~ $r || a ]]; echo $?; [[ a && x =~ $r ]]; echo $?; } 2> /dev/null", 0, "2\n0\n2\n"),
+            ("[[ $((1/0)) = 0 ]]; echo no", 1, "1/0: division by zero\n"),
+            ("set -u; [[ nope -eq 0 ]]; echo no", 1, "nope: unbound variable\n"),
+            ("set -u; echo ${nope@A}; echo no", 1, "nope: unbound variable\n"),
+        ]);
+    }
+
+    /// Nobody has looked yet at what fails before a loop or a group begins.
+    #[test]
+    fn redirects_of_groups() {
+        check("groups", &[
+            ("trap 'echo err' ERR; { { echo a; } > no/x; }; for i in 1; do :; done > no/x; { echo a; } > no/x || echo or; trap - ERR", 0,
+                &["err\nerr\nor\n", &"no/x: No such file or directory\n".repeat(3)].concat()),
+            ("(set -e; while read x; do :; done < none; echo no); echo $?", 0, "1\nnone: No such file or directory\n"),
         ]);
     }
 
@@ -1576,6 +1858,30 @@ mod tests {
         ]);
     }
 
+    /// Which file and line a command is in, for messages.
+    #[test]
+    fn where_functions_are_called() {
+        check("frames", &[
+            ("mkdir lib; echo 'here() { basename $(dirname ${BASH_SOURCE[0]}) ${1-}; }\nlog() {\n  echo ${BASH_SOURCE[1]}:${BASH_LINENO[0]} ${FUNCNAME[*]}\n}\nlog; return 3' > lib/l; . lib/l; echo $? ${BASH_SOURCE-none}; here", 0,
+                "lib/l:5 log source\n3 none\nlib\n"),
+            ("echo '. ./lib/l\nmain() {\n  log $(here)\n  caller; caller 0; caller 1 || echo top\n}\nmain; echo ${BASH_SOURCE[@]} ${FUNCNAME-none}; caller' > s; sh s", 0,
+                "./lib/l:5 log source main\ns:3 log main main\n6 s\n6 main s\ntop\ns none\n0 NULL\n"),
+            ("echo 'set -Eeuo pipefail\ntrap \"echo \\\"\\$BASH_COMMAND, line \\$LINENO\\\"\" ERR\nf() {\n  true; echo $BASH_SUBSHELL $(echo $BASH_SUBSHELL)\n  true | [[ a = $1 ]] # not\n}\nf b' > s; sh s", 1,
+                "0 1\n[[ a = $1 ]], line 5\n"),
+        ]);
+    }
+
+    #[test]
+    fn functions_for_programs() {
+        check("functions", &[
+            ("f() { echo f $1 $FUNCNAME; }; g() ( cat <<X; )\nx $1\nX\nexport -f f g; sh -c 'f 1; g 2; sh -c \"g 3\"'; env | grep -c '^BASH_FUNC_[fg]%%=() {'; env -i sh -c f; export -nf f; declare -F; sh -c f", 127,
+                "f 1 f\nx 2\nx 3\n2\ndeclare -f f\ndeclare -fx g\nf: not found\nf: not found\n"),
+            // What is no function does not run.
+            ("unset -f f g; env 'BASH_FUNC_h-i%%=() { echo hi; }' 'BASH_FUNC_j%%=() { :; }; echo no' 'BASH_FUNC_k%%=echo no' sh -c 'h-i; declare -F'; export -f nosuch", 1,
+                "hi\ndeclare -fx h-i\nexport: nosuch: no such function\n"),
+        ]);
+    }
+
     /// Bytes that are not UTF-8 come out as they went in, and count as characters.
     #[test]
     fn bytes_of_any_encoding() {
@@ -1625,9 +1931,11 @@ mod tests {
             ("echo a; echo b\necho c; fi\necho d", 2, "a\nb\nunexpected fi\n"),
             ("echo a\nselect x in y; do z; done\necho b", 2, "a\nselect is not supported\n"),
             ("echo a\necho 'b", 2, "a\nthe line is not complete\n"),
+            ("printf 'echo a\\\\\\n' > s; sh s; sh < s; sh -c 'echo b \\'; printf 'echo c\\\\' | sh; echo d \\", 0, "a\na\nb \\\nc\\\nd \\\n"),
             ("if true; then\n  echo a; exit 3\nfi\n)) 'x `${", 3, "a\n"),
             ("alias hi='echo no'\nhi; shopt -s expand_aliases\nunalias hi", 0, "hi: not found\n"),
             ("alias hi='echo hello'\nhi you; alias hi='echo again'; hi you\nhi; f() { echo f; }\nf; unalias hi\nhi", 127, "hello you\nhello you\nagain\nf\nhi: not found\n"),
+            ("alias s='command ' l='echo listed' x='X=1 ' e='/usr/bin/env ' n=s\ns l; s s l l; x e | grep ^X=; s \\l; n l", 0, "listed\nlisted l\nX=1\nlisted\nl: not found\n"),
             ("alias two='echo 1\necho 2'; echo 0\ntwo; echo 3\necho 4", 0, "0\n1\n2\n3\n4\n"),
             ("eval 'echo a\nfi\necho b'; echo $?; false; eval ''; echo $?; false; eval '# nothing'; echo $?; false; eval 'echo $?\n\n'", 0, "a\n2\n0\n0\n1\nunexpected fi\n"),
             ("printf 'echo a\\nreturn 4\\n)))' > s; . ./s; echo $?; printf 'x=1\\n)))\\nx=2' > s; . ./s; echo $? $x; sh s; echo $?", 0, "a\n4\n2 1\n2\nunexpected )\nunexpected )\n"),
@@ -1655,11 +1963,12 @@ mod tests {
             ("declare -A m=([a]=1 [\"b c\"]='x y'); m[a]+=2; echo ${m[a]} \"${m[b c]}\" ${#m[@]} \"${!m[@]}\" ${m[z]-none}", 0, "12 x y 2 a b c none\n"),
             ("k='b c'; unset 'm[a]'; [[ -v m[$k] && ! -v m[a] ]] && echo ${!m[*]}; m+=([d]=); declare -p m", 0, "b c\ndeclare -A m=([b\\ c]=x\\ y [d]='')\n"),
             ("declare -A n; for w in a b a; do ((n[$w]++, n[\"$w\"]++)); done; echo ${n[a]} ${n[b]}; o=(1); declare -A o", 1, "4 2\ndeclare: o has numbers already, not names\n"),
-            ("m=(x)", 1, "m needs [NAME]=VALUE\n"),
+            ("m=([a]=1 x)", 1, "m: x has no [NAME]= before it\n"),
             ("f() { local -A in=([k]=v); echo ${in[k]}; }; f; echo ${in-gone}", 0, "v\ngone\n"),
             ("a=([3]=c [1]=a d); echo ${!a[@]} ${a[-1]} ${a[a[1]=3]}; a[-9]=x", 1, "1 2 3 c c\na: no such index\n"),
             ("readonly r=(p q); echo ${r[1]}; r[0]=x", 1, "q\nr is readonly\n"),
-            ("i=0; while ((i < 20000)); do b[i]=$i; ((i++)); done; echo ${#b[@]}", 0, "20000\n"),
+            ("e[9223372036854775807]=1; e+=(x); echo ${#e[@]} ${e[-1]-none}; set -- ${e[@]}; echo $#", 0, "2 none\n2\n"),
+            ("for ((i = 0; i < 20000; i++)); do b[${#b[@]}]=$i; done; echo ${#b[@]} ${#b[*]} ${#none[@]}; set a b; echo ${#@}", 0, "20000 20000 0\n2\n"),
         ]);
     }
 
@@ -1778,9 +2087,13 @@ mod tests {
     #[test]
     fn traces() {
         check("traces", &[
-            ("set -x; v=$(echo a 2>&1); echo $v b > f 2>&1; set +x; cat f", 0, "a b\n+ echo a\n+ v=a\n+ echo a b\n+ set +x\n"),
+            ("set -x; v=$(echo a 2>&1); echo $v b > f 2>&1; set +x; cat f", 0, "a b\n++ echo a\n+ v=a\n+ echo a b\n+ set +x\n"),
             ("set -x; f() { echo in; }; f 2> /dev/null; x=1 echo c 2> /dev/null; echo > no/where; set +x", 0,
              "in\nc\n+ f\n+ x=1\n+ echo c\n+ echo\nno/where: No such file or directory\n+ set +x\n"),
+            ("v='a b'; set -x; for i in $v ''; do :; done; case $v in x) ;; esac; [[ ! $v == 'a*' && -z '' ]]; ((v = 1 + 1)); for ((; v < 3; v++)); do break; done; { set +x; } 2> /dev/null", 0,
+                "+ for i in $v ''\n+ :\n+ for i in $v ''\n+ :\n+ for i in $v ''\n+ :\n+ case $v in\n+ [[ ! a b == a\\* ]]\n+ [[ -z '' ]]\n+ (( v = 1 + 1 ))\n+ (( v < 3 ))\n+ break\n"),
+            ("exec 5> f; (BASH_XTRACEFD=5 PS4='>$(echo l) $v: ' v='1 2'; set -x; eval 'eval :' a; a=(x $v); a[0]+=\"it's\"; w= y=a,b); cat f", 0,
+                ">l 1 2: eval 'eval :' a\n>>l 1 2: eval : a\n>>>l 1 2: : a\n>l 1 2: a=(x 1 2)\n>l 1 2: a[0]+='it'\\''s'\n>l 1 2: w=\n>l 1 2: y=a,b\n"),
             ("x=1; x=2 echo a > f$x; ls f?; x=$(echo err >&2) echo b 2> /dev/null", 0, "f1\nb\nerr\n"),
         ]);
     }
@@ -1793,13 +2106,59 @@ mod tests {
         ]);
     }
 
+    /// `declare -n`
+    #[test]
+    fn names_for_other_variables() {
+        check("references", &[
+            ("f() { local -n r=$1; r=(a b); r+=(c); r[1]=B; echo ${#r[@]} ${r[1]} ${!r} ${!r[@]}; unset 'r[0]'; }; f out; declare -p out", 0, "3 B out 0 1 2\ndeclare -a out=([1]=B [2]=c)\n"),
+            ("f() { local -n h=$1; h[k]+=5; ((h[n]++)); [[ -v h[k] && ! -v h[x] ]] && echo ${h[k]} ${h[n]}; }; declare -A m=([k]=1); f m; echo ${m[k]}", 0, "15 1\n15\n"),
+            ("declare -n r=v; r=1; ((r += 2)); r+=0; echo $r $v; read r <<< x; printf -v r y$r; export r; r=z env | grep -E '^[rv]='; echo $v; unset r; echo ${v-gone}; declare -p r; unset -n r; echo ${r-gone}", 0,
+                "30 30\nv=z\nyx\ngone\ndeclare -n r=v\ngone\n"),
+            ("a=(1 2 3); declare -n r='a[1]'; r+=x; echo ${a[@]} ${!r}; unset r; echo ${!a[@]}; b=1; for r in a b; do echo $r; done; declare +n r; echo $r; unset r", 0, "1 2x 3 a[1]\n0 2\n1\n1\nb\n"),
+            ("v=out; f() { local -n v=$1; v=in; }; f v; echo $v; f() { local -n r=$1; r=5; echo no; }; f 1x", 1, "in\nlocal: r cannot be a name for \"1x\"\nr cannot be a name for \"5\"\n"),
+            ("a=(1 2); unset 'a[@]'; echo ${#a[@]}; a+=(x); declare -p a; declare -A m=([@]=1 [k]=2); unset 'm[@]'; echo ${!m[@]}; s=1; unset 's[*]'; echo $s", 0,
+                "0\ndeclare -a a=([0]=x)\nk\n1\nunset: s: no such array\n"),
+            ("declare -n a=b b=a; echo $a no\n[[ -R a ]] && echo is; unset -n a b; declare -n a=a", 1, "is\na: references that go round in a circle\ndeclare: a cannot be a name for \"a\"\n"),
+        ]);
+    }
+
+    #[test]
+    fn descriptors_with_names() {
+        check("naming", &[
+            ("exec {out}> f {in}< /dev/null; echo hi >&$out; echo $((out >= 10 && in != out)); (echo sub >&$out); exec {out}>&-; cat f; echo no >&$out", 1, "1\nhi\nsub\n10: no such descriptor\n"),
+            ("while read -u $n x; do echo $x; done {n}<<E\na\nb\nE\nf() { echo x{y} {y}>&2 >&$y; }; f 2>&1; echo {1}> f; cat f; exec {none}>&-", 1, "a\nb\nx{y}\n{1}\nnone has no descriptor\n"),
+        ]);
+    }
+
+    #[test]
+    fn options_of_shopt() {
+        check("shopt", &[
+            ("shopt -u extglob dotglob promptvars; echo $?; shopt -q extglob; echo $?; shopt -p nullglob extglob; shopt -s extglob histappend; shopt nosuch", 1,
+                "0\n1\nshopt -u nullglob\nshopt -u extglob\nshopt: extglob is not supported\nshopt: no option nosuch\n"),
+            ("shopt -so pipefail; shopt -po pipefail xtrace; shopt -qo pipefail; echo $?; shopt -uo pipefail; shopt -o | grep pipe; echo $SHELLOPTS", 0,
+                "set -o pipefail\nset +o xtrace\n0\npipefail            \toff\nbraceexpand:hashall:interactive-comments\n"),
+            ("(shopt -s nocasematch; [[ ABÉ == a?é ]] && [[ xAy =~ a(Y) ]] && case B in [a-c]) x=aAb; echo ${BASH_REMATCH[1]} ${x//A/-} ${x#A};; esac; [ A = a ]); [[ A == a ]]", 1, "y --b aAb\n"),
+            ("(shopt -s nocaseglob; touch x.TXT y.txt; echo *.txt; echo $BASHOPTS | grep -o nocaseg)", 0, "x.TXT y.txt\nnocaseg\n"),
+            ("shopt -s failglob; f() { a=(n*o); echo no; }; f; echo no\necho $?; [[ -e n*o ]]; case x in n*o) ;; *) echo x; esac; for i in n*o; do echo no; done\necho $?; shopt -u failglob", 0,
+                "1\nx\n1\nno match: n*o\nno match: n*o\n"),
+            ("(shopt -s lastpipe; echo a b | read x y; seq 3 | while read n; do s=$((s + n)); done; echo $x-$y $s; f() { echo | return 4; }; f; echo $?; false | true; echo ${PIPESTATUS[@]}; seq 99999 | exit 5)", 5,
+                "a-b 6\n4\n1 0\n"),
+        ]);
+    }
+
     /// What fx runs to learn what a login shell has set up, and to give that to later ones.
     #[test]
     fn looking_at_the_shell_itself() {
         check("itself", &[
-            ("f() { echo hi; } # text\nunset -f nothing; declare -f f; declare -F; declare -F f; compgen -A function; declare -f g", 1, "f() { echo hi; } # text\ndeclare -f f\nf\nf\n"),
+            ("f() { echo hi; } # text\nunset -f nothing; declare -f f; declare -F; declare -F f; compgen -A function; declare -f g", 1, "f() { echo hi; }\ndeclare -f f\nf\nf\n"),
+            ("f() { cat <<X; }; g() { cat <<A; cat <<-'B'; }; cat <<Z\nx $1\nX\na\nA\n\tb $1\n\tB\nz\nZ\nd=$(declare -f); unset -f f g; eval \"$d\"; f 1; g; declare -f f", 0,
+                "z\nx 1\na\nb $1\nf() { cat <<X; }\nx $1\nX\n"),
             ("unalias -a; alias a='b c'; alias -p; compgen -a; \\builtin eval -- 'echo $1' $((1+1))", 0, "alias a='b c'\na\n2\n"),
             ("shopt -p nullglob globasciiranges; shopt -s nullglob; shopt -p nullglob; trap - DEBUG; set +x +v", 0, "shopt -u nullglob\nshopt -s globasciiranges\nshopt -s nullglob\n"),
+            ("export E1=1; F1=2; compgen -e E1; compgen -e F1 || compgen -v F1; a1=(x); compgen -A arrayvar; compgen -A shopt nocase; compgen -v EPOCH; echo ${!EPOCH@}", 0,
+                "E1\nF1\na1\nnocaseglob\nnocasematch\nEPOCHREALTIME\nEPOCHSECONDS\nEPOCHREALTIME EPOCHSECONDS\n"),
+            ("((EPOCHSECONDS > 1700000000)) && [[ $EPOCHREALTIME == *.?????? ]] && [ $HOSTNAME = $(uname -n) ] && [ $GROUPS = $(id -g) ] && ((SRANDOM != SRANDOM)) && echo $OPTIND \"$PS4\" $HOSTTYPE", 0, "1 +  aarch64\n"),
+            ("sh -c 'echo $SHLVL; sh -c \"echo \\$SHLVL\"; env' | grep -E '^(.$|SHLVL)'; SHLVL=x PS4=y OPTIND=7 sh -c 'echo $SHLVL $PS4 $OPTIND; OPTERR=0; getopts a x -b; echo $x'", 0, "1\n2\nSHLVL=1\n1 y 1\n?\n"),
             ("env -i A=1 env -0 | tr '\\0' ,; /usr/local/bin/pwd > /dev/null && echo is; ((BASH_VERSINFO[0] > 3)) && echo new", 0, "A=1,is\nnew\n"),
             ("read -t 0.05 x < <(sleep 0.3); echo $?; read -t 5 x <<< in; echo $? $x", 0, "142\n0 in\n"),
         ]);

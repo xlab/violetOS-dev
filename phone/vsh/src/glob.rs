@@ -17,6 +17,11 @@ pub fn plain(text: &str) -> Pattern {
     text.chars().map(|c| (c, false)).collect()
 }
 
+/// As text, with a `\` before what is quoted and would mean something else.
+pub fn written(pattern: &[(char, bool)]) -> String {
+    pattern.iter().flat_map(|&(c, quoted)| (quoted && "*?[]\\".contains(c)).then_some('\\').into_iter().chain([c])).collect()
+}
+
 /// `[[:space:]]` in a pattern, `[:space:]` for `tr`.
 #[allow(clippy::type_complexity)]
 pub const CLASSES: [(&str, fn(&char) -> bool); 12] = [
@@ -33,6 +38,22 @@ pub const CLASSES: [(&str, fn(&char) -> bool); 12] = [
     ("[:graph:]", |c| !c.is_control() && !c.is_whitespace()),
     ("[:xdigit:]", |c| c.is_ascii_hexdigit()),
 ];
+
+/// Whether the pattern is that of the whole text. `any_case`: an A may be an a.
+pub fn matches_as(pattern: &[(char, bool)], text: &[char], any_case: bool) -> bool {
+    if !any_case {
+        return matches(pattern, text);
+    }
+    let (mut pattern, mut text) = (pattern.to_vec(), text.to_vec());
+    make_small(&mut pattern, &mut text);
+    matches(&pattern, &text)
+}
+
+pub fn make_small(pattern: &mut [(char, bool)], text: &mut [char]) {
+    let small = |c: &mut char| *c = c.to_lowercase().next().unwrap_or(*c);
+    pattern.iter_mut().map(|(c, _)| c).for_each(small);
+    text.iter_mut().for_each(small);
+}
 
 pub fn matches(pattern: &[(char, bool)], text: &[char]) -> bool {
     prefix(pattern, text, true) == Some(text.len())
@@ -147,7 +168,7 @@ pub fn expand(pattern: &[(char, bool)], base: &str, options: &Options) -> Vec<St
             } else {
                 for name in names(&directory) {
                     let hidden = name.starts_with('.') && part[0].0 != '.' && !options.dotglob;
-                    if !hidden && matches(part, &characters(&name)) && (last || directory.join(to_os(&name)).is_dir()) {
+                    if !hidden && matches_as(part, &characters(&name), options.nocaseglob) && (last || directory.join(to_os(&name)).is_dir()) {
                         next.push(format!("{prefix}{name}"));
                     }
                 }

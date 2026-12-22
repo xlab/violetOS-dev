@@ -2,14 +2,13 @@
 //! input, for programs that start one. /bin/sh and /bin/bash are scripts whose
 //! interpreter is this program (scripts/pack.mjs), so their name comes first.
 
-use crate::builtins::ALWAYS;
 use crate::bytes;
 use crate::history::History;
 use crate::job::{Job, Process, know};
 use crate::link::Outbox;
 use crate::phone;
 use crate::shell::variables::BASH_VERSION;
-use crate::shell::{Options, Shell, why};
+use crate::shell::{Frame, Options, Shell, why};
 use crate::signals;
 use crate::streams::{Input, Output, Streams};
 use crate::tty::Tty;
@@ -112,10 +111,8 @@ impl Request {
                         rest = after;
                         if letter == 'o' {
                             options.name(named, on)?;
-                        } else if let Some(option) = options.extra(named) {
-                            *option = on;
-                        } else if !ALWAYS.contains(&named.as_str()) {
-                            return Err(format!("no option {named}"));
+                        } else {
+                            options.turn(named, on)?;
                         }
                     }
                     letter => options.letter(letter, on)?,
@@ -142,7 +139,10 @@ impl Request {
     /// Runs it in a shell that then ends.
     pub fn run(self, shell: &mut Shell, io: &mut Streams) -> i32 {
         (shell.arguments, shell.options) = (self.arguments, self.options);
+        shell.count_level();
         shell.given = matches!(self.from, Source::Command(_));
+        // Not another name, or a script would think that somebody reads it with `source`.
+        shell.last_word = shell.arguments[0].clone();
         match self.from {
             Source::Command(text) => shell.include(&text, io),
             Source::Input => shell.run_input(io),
@@ -152,7 +152,10 @@ impl Request {
                 return io.out.write(text.as_bytes(), Some(&io.job)).is_err() as i32;
             }
             Source::File(name) => match std::fs::read(shell.path(&name)).and_then(|text| bytes::script(&text)) {
-                Ok(text) => shell.include(&text, io),
+                Ok(text) => {
+                    shell.frames.push(Frame { name: "main".into(), source: name.into(), line: 0 });
+                    shell.include(&text, io)
+                }
                 Err(error) => {
                     shell.complain(io, &format!("{name}: {}", why(&error)));
                     return if shell.path(&name).exists() { 126 } else { 127 };

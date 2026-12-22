@@ -67,6 +67,7 @@ fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
     shell.export("PYTHONPYCACHEPREFIX", format!("{home}/.cache/python"));
     shell.aliases.extend([("ll".into(), "ls -l".into()), ("la".into(), "ls -la".into())]);
     shell.options.expand_aliases = true;
+    shell.count_level();
     let status = match command {
         Some(line) => run_one(&mut shell, line),
         None => converse(&mut shell),
@@ -105,7 +106,7 @@ fn run_one(shell: &mut Shell, line: &str) -> i32 {
 }
 
 fn converse(shell: &mut Shell) -> i32 {
-    shell.interactive = true;
+    (shell.interactive, shell.nested) = (true, 1);
     let tty = shell.tty.clone();
     let print = |text: &str| tty.write(text.as_bytes(), None);
     let _ = print("The shell of this phone. \x1b[1mhelp\x1b[0m lists its commands.\n");

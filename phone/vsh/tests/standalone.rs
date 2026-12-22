@@ -127,8 +127,8 @@ fn exec_puts_a_program_in_its_place() {
 fn a_umask_of_ones_own() {
     let folder = std::env::temp_dir().join(format!("vsh-standalone-{}-umask", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
-    let line = "cd \"$1\"; umask 022; (umask 077; > a); > b; sh -c 'umask 077; > c'; x=$(umask 077); > d; umask 077; > e; ls -l | grep -o '^-[rwx-]*'";
-    assert_eq!(run(&["-c", line, "sh", folder.to_str().unwrap()], "").1, "-rw-------\n-rw-r--r--\n-rw-------\n-rw-r--r--\n-rw-------\n");
+    let line = "cd \"$1\"; umask 022; (umask 077; > a); > b; sh -c 'umask 077; > c'; x=$(umask 077); > d; umask 077; > e; ls -l | grep -o '^-[rwx-]*'; umask u=rwx,g=rx,o=; umask; umask g=u,o+r-x; umask";
+    assert_eq!(run(&["-c", line, "sh", folder.to_str().unwrap()], "").1, "-rw-------\n-rw-r--r--\n-rw-------\n-rw-r--r--\n-rw-------\n0027\n0003\n");
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -191,4 +191,11 @@ fn traps_for_signals_from_outside() {
     }
     let line = "trap '' HUP TERM; /bin/sh -c 'kill -HUP $$; kill -TERM $$; echo on'; kill -TERM $$; echo $?; trap - HUP; kill -HUP $$; echo no";
     assert_eq!(run(&["-c", line], ""), (-1, "on\n0\n".into(), String::new()));
+}
+
+/// As from another shell, or from itself: `export -f f; xargs bash -c 'f'`.
+#[test]
+fn functions_from_the_environment() {
+    let output = shell(&["-c", "f; g; /usr/bin/env | grep ^BASH_FUNC"]).env("BASH_FUNC_f%%", "() {  echo in $1\n}").env("BASH_FUNC_g%%", "() { :; }; echo no").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "in\nBASH_FUNC_f%%=() {  echo in $1\n");
 }

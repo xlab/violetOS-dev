@@ -1,15 +1,16 @@
 //! From words as written to the strings a command gets.
 
+use crate::builtins;
 use crate::bytes;
 use crate::glob::{self, Pattern};
-use crate::parse::escape::{always_quoted, unescape};
+use crate::parse::escape::{always_quoted, unescape_text};
 use crate::parse::{Body, Change, Command, Index, List, Parameter, Part, Pipeline, TOO_DEEP, Target, Word, is_name, unquoted};
 use crate::program::NOT_FOUND;
 use crate::shell::{Leave, Shell, describe, why};
 use crate::stack;
 use crate::streams::{Output, Reader, Streams};
 use crate::shell::sum;
-use crate::shell::variables::{Key, SPACES};
+use crate::shell::variables::{Key, SPACES, Variable, in_brackets};
 use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
@@ -36,8 +37,12 @@ impl Shell {
                 let names = if is_pattern { glob::expand(&field, &self.cwd, &self.options) } else { Vec::new() };
                 if !names.is_empty() {
                     out.extend(names);
-                } else if !is_pattern || !self.options.nullglob {
-                    out.push(field.into_iter().map(|(c, _)| c).collect());
+                } else if !is_pattern || !self.options.nullglob || self.options.failglob {
+                    let word = field.into_iter().map(|(c, _)| c).collect();
+                    if is_pattern && self.options.failglob {
+                        return Err(format!("no match: {word}"));
+                    }
+                    out.push(word);
                 }
             }
         }
@@ -54,7 +59,15 @@ impl Shell {
     /// The same, where `*` and its like keep their meaning unless they are quoted.
     pub fn pattern(&mut self, word: &Word, io: &Streams) -> Result<Pattern, String> {
         let mut out = Pattern::new();
-        self.pieces(word, io, &mut |text, quoted| out.extend(text.chars().map(|c| (c, quoted))))?;
+        self.pieces(word, io, &mut |text, quoted| {
+            for c in text.chars() {
+                match out.last_mut() {
+                    // One from a variable quotes there.
+                    Some(last) if !quoted && *last == ('\\', false) => *last = (c, true),
+                    _ => out.push((c, quoted)),
+                }
+            }
+        })?;
         Ok(out)
     }
 
@@ -126,14 +139,15 @@ impl Shell {
 
     /// `${!name...}`: the same of what this one names: a variable, an argument, `array[index]`.
     fn target<'a>(&mut self, parameter: &'a Parameter, io: &Streams) -> Result<Cow<'a, Parameter>, String> {
-        if !parameter.through {
+        // One that refers to another variable is its name.
+        if !parameter.through || (parameter.index.is_none() && self.reference(&parameter.name).is_some()) {
             return Ok(Cow::Borrowed(parameter));
         }
         let asked = Parameter { through: false, change: None, ..parameter.clone() };
         let Found::Values(values) = self.parameter(&asked, io)? else { unreachable!() };
         let text = self.join(&asked, &values);
-        let mut target = match text.strip_suffix(']').and_then(|text| text.split_once('[')) {
-            Some((name, index)) if is_name(name) => Parameter {
+        let mut target = match in_brackets(&text) {
+            Some((name, index)) => Parameter {
                 index: Some(match index {
                     "@" => Index::Each,
                     "*" => Index::Joined,
@@ -141,7 +155,7 @@ impl Shell {
                 }),
                 ..Parameter::named(name.into())
             },
-            _ => Parameter::named(text.clone()),
+            None => Parameter::named(text.clone()),
         };
         let name = &target.name;
         let is_argument = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
@@ -156,16 +170,21 @@ impl Shell {
         if !stack::has_room() {
             return Err(self.fatal(TOO_DEEP.into()));
         }
-        let Parameter { name, index, change, .. } = parameter;
+        let Parameter { name, index, change, through, .. } = parameter;
         if let Some(Change::Unknown(what)) = change {
             return Err(format!("{what} is not supported"));
         }
-        let many = matches!(index, Some(Index::Each | Index::Joined));
-        let key = if let Some(Index::At(word)) = index { Some(self.key_of(name, word, io)?) } else { None };
+        let (name, element) = if *through { (Cow::Borrowed(name.as_str()), None) } else { self.meant(name)? };
+        let name = name.as_ref();
+        let many = element.is_none() && matches!(index, Some(Index::Each | Index::Joined));
+        let key = if let Some(Index::At(word)) = index { Some(self.key_of(name, word, io)?) } else { element };
         let mut values: Vec<String> = match (many, change) {
             (true, Some(Change::Keys)) => self.array(name).iter().flat_map(|array| array.keys()).map(Key::to_string).collect(),
-            (true, Some(Change::Names)) => self.variables.keys().filter(|known| known.starts_with(name.as_str())).cloned().collect(),
+            // Not one by one: `for ((i = 0; i < ${#a[@]}; i++))` asks each time.
+            (true, Some(Change::Length)) => vec![self.array(name).map_or(0, |array| array.len()).to_string()],
+            (true, Some(Change::Names)) => self.names().into_iter().filter(|known| known.starts_with(name)).map(String::from).collect(),
             (true, _) => self.array(name).iter().flat_map(|array| array.values()).cloned().collect(),
+            _ if *through => vec![self.referred(name)?.into_owned()],
             _ => self.element(name, key.as_ref()).into_iter().collect(),
         };
         if let Some(Change::Default { operator, or_empty, word }) = change {
@@ -188,16 +207,21 @@ impl Shell {
         if values.is_empty() && !many && self.options.nounset {
             return Err(self.unbound(name));
         }
+        if let Some(Change::As(how @ ('A' | 'a'))) = change {
+            return Ok(Found::Values(self.told(name, many, values, *how == 'a')));
+        }
         match change {
             None | Some(Change::Default { .. } | Change::Keys | Change::Names | Change::Unknown(_)) => {}
-            Some(Change::Length) => values = vec![if many { values.len() } else { values.concat().chars().count() }.to_string()],
+            Some(Change::Length) if many => {}
+            Some(Change::Length) => values = vec![values.concat().chars().count().to_string()],
             Some(Change::Trim { from_end, most, pattern }) => {
                 let pattern = self.pattern(pattern, io)?;
                 values.iter_mut().for_each(|value| *value = trim(value, &pattern, *from_end, *most));
             }
             Some(Change::Replace { every, edge, pattern, with }) => {
-                let (pattern, with) = (self.pattern(pattern, io)?, self.text(with, io)?);
-                values.iter_mut().for_each(|value| *value = replace(value, &pattern, &with, *every, *edge));
+                let (pattern, with) = (self.pattern(pattern, io)?, self.pattern(with, io)?);
+                let any_case = self.options.nocasematch;
+                values.iter_mut().for_each(|value| *value = replace(value, &pattern, &with, *every, *edge, any_case));
             }
             Some(Change::Slice { from, length }) => {
                 let from = self.sum(from, io)?;
@@ -222,11 +246,26 @@ impl Shell {
                 'U' => change_case(value, true, true, |_| true),
                 'u' => change_case(value, true, false, |_| true),
                 'L' => change_case(value, false, true, |_| true),
-                'E' => *value = bytes::decode(&unescape(value).0),
+                'E' => *value = unescape_text(value),
                 _ => *value = always_quoted(value),
             }),
         }
         Ok(Found::Values(values))
+    }
+
+    /// `${name@A}`, a command that makes the variable, and `${name@a}`, its letters of `declare`, for each element.
+    fn told(&self, name: &str, many: bool, values: Vec<String>, letters: bool) -> Vec<String> {
+        let variable = self.variables.get(name);
+        let is = variable.map(Variable::letters).unwrap_or_default();
+        let quoted = || values.iter().map(|value| always_quoted(value)).collect::<Vec<_>>().join(" ");
+        match variable {
+            _ if letters => vec![is; if many { values.len() } else { 1 }],
+            _ if many && matches!(name, "@" | "*") => vec![format!("set -- {}", quoted())],
+            Some(variable) if variable.array.is_some() && (many || values.is_empty()) => vec![builtins::declaration(self, name)],
+            Some(_) if !is.is_empty() => vec![format!("declare -{is} {name}={}", quoted())],
+            Some(_) => vec![format!("{name}={}", quoted())],
+            None => Vec::new(),
+        }
     }
 
     pub fn unbound(&mut self, name: &str) -> String {
@@ -269,7 +308,7 @@ impl Shell {
     }
 }
 
-fn change_case(value: &mut String, upper: bool, every: bool, is_meant: impl Fn(char) -> bool) {
+pub fn change_case(value: &mut String, upper: bool, every: bool, is_meant: impl Fn(char) -> bool) {
     let mut changed = String::with_capacity(value.len());
     for (i, c) in value.chars().enumerate() {
         match c {
@@ -287,7 +326,7 @@ fn change_case(value: &mut String, upper: bool, every: bool, is_meant: impl Fn(c
 fn only_reads(list: &List) -> Option<&Word> {
     let [item] = list.0.as_slice() else { return None };
     let Pipeline { stages, .. } = &item.first;
-    let [Command { body: Body::Simple(simple), redirects }] = stages.as_slice() else { return None };
+    let [Command { body: Body::Simple(simple), redirects, .. }] = stages.as_slice() else { return None };
     match redirects.as_slice() {
         [redirect] if item.rest.is_empty() && simple.words.is_empty() && simple.assignments.is_empty() => match &redirect.to {
             Target::Read(word) => Some(word),
@@ -361,18 +400,26 @@ fn trim(value: &str, pattern: &Pattern, from_end: bool, most: bool) -> String {
     text[..start.unwrap_or(text.len())].iter().collect()
 }
 
-fn replace(value: &str, pattern: &Pattern, with: &str, every: bool, edge: Option<char>) -> String {
-    let text: Vec<char> = value.chars().collect();
+/// In what replaces a match, `&` is that match.
+fn replace(value: &str, pattern: &Pattern, with: &Pattern, every: bool, edge: Option<char>, any_case: bool) -> String {
+    let characters: Vec<char> = value.chars().collect();
+    let (mut pattern, mut text) = (Cow::Borrowed(pattern), Cow::Borrowed(&characters));
+    if any_case {
+        glob::make_small(pattern.to_mut(), text.to_mut());
+    }
+    let replaced = |found: Range<usize>| -> String {
+        with.iter().flat_map(|with| if *with == ('&', false) { &characters[found.clone()] } else { std::slice::from_ref(&with.0) }).collect()
+    };
     let mut out = String::new();
     let mut at = 0;
     while at < text.len() {
         let found = if edge == Some('%') {
-            glob::matches(pattern, &text[at..]).then_some(text.len() - at)
+            glob::matches(&pattern, &text[at..]).then_some(text.len() - at)
         } else {
-            glob::prefix(pattern, &text[at..], true)
+            glob::prefix(&pattern, &text[at..], true)
         };
         if let Some(length) = found.filter(|&length| length > 0) {
-            out += with;
+            out += &replaced(at..at + length);
             at += length;
             if !every {
                 break;
@@ -380,15 +427,15 @@ fn replace(value: &str, pattern: &Pattern, with: &str, every: bool, edge: Option
         } else if edge == Some('#') {
             break;
         } else {
-            out.push(text[at]);
+            out.push(characters[at]);
             at += 1;
         }
     }
     // An empty pattern stands for the edge itself: `${x/#/before}`.
     match edge {
-        Some('#') if pattern.is_empty() => format!("{with}{value}"),
-        Some('%') if pattern.is_empty() => format!("{value}{with}"),
-        _ => out + &text[at..].iter().collect::<String>(),
+        Some('#') if pattern.is_empty() => replaced(0..0) + value,
+        Some('%') if pattern.is_empty() => value.to_string() + &replaced(0..0),
+        _ => out + &characters[at..].iter().collect::<String>(),
     }
 }
 

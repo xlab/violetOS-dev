@@ -15,16 +15,17 @@ mod violet;
 mod xargs;
 
 pub use regex::{Regex, literal};
-pub use script::ALWAYS;
+pub use script::declaration;
 pub use session::signal_name;
 pub use test::{BINARY_TESTS, is_unary_test, test_word, test_words};
 
-use crate::bytes::encode;
+use crate::bytes::{encode, to_os};
 use crate::job::cancelled;
-use crate::shell::{Shell, why};
+use crate::shell::{Shell, stands_in, why};
 use crate::streams::{Input, Reader, Streams, Writer};
 use std::fmt;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 
 pub struct Builtin {
     pub name: &'static str,
@@ -51,13 +52,21 @@ pub fn names() -> impl Iterator<Item = &'static str> {
 
 /// Whether bash runs it inside itself too, and not as a program.
 fn is_of_the_shell(name: &str) -> bool {
-    let programs = ["env", "sh", "which", "sleep", "date", "uname", "hostname", "uptime", "id", "clear", "reset"];
+    let programs = ["env", "sh", "which", "sleep", "date", "uname", "hostname", "uptime", "id", "tty", "clear", "reset"];
     session::BUILTINS.iter().chain(script::BUILTINS).any(|builtin| builtin.name == name) && !programs.contains(&name)
 }
 
 /// Whether no system has it as a program.
 fn is_only_of_the_shell(name: &str) -> bool {
     is_of_the_shell(name) && !["[", "echo", "false", "kill", "printf", "pwd", "test", "true"].contains(&name)
+}
+
+/// The file that runs when a name is taken for a program's. Of one that the shell stands in for, the phone may have no
+/// file, but by this path the shell runs it too.
+fn program(shell: &Shell, name: &str) -> Option<PathBuf> {
+    let base = stands_in(name);
+    let stands_in = || find(base).is_some() && !is_only_of_the_shell(base);
+    shell.executable(name).or_else(|| stands_in().then(|| Path::new("/bin").join(to_os(name))))
 }
 
 /// One run of a built-in.

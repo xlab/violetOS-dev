@@ -96,7 +96,8 @@ pub struct Item {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pipeline {
     pub negate: bool,
-    pub timed: bool,
+    /// `time`; true after `time -p`.
+    pub timed: Option<bool>,
     pub stages: Vec<Command>,
 }
 
@@ -104,6 +105,8 @@ pub struct Pipeline {
 pub struct Command {
     pub body: Body,
     pub redirects: Vec<Redirect>,
+    /// For `$BASH_COMMAND`, so not of what holds more commands that count.
+    pub source: Arc<str>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,10 +114,11 @@ pub enum Body {
     Simple(Simple),
     If { arms: Vec<(List, List)>, otherwise: Option<List> },
     Loop { until: bool, test: List, body: List },
-    For { name: String, words: Vec<Word>, body: List },
+    /// With the text up to the first `;`, which `set -x` shows.
+    For { name: String, words: Vec<Word>, body: List, head: String },
     /// `for ((start; test; step))`
     Count { start: Word, test: Word, step: Word, body: List },
-    Case { word: Word, arms: Vec<Arm> },
+    Case { word: Word, arms: Vec<Arm>, head: String },
     Group(List),
     Subshell(List),
     Condition(Condition),
@@ -127,6 +131,26 @@ pub struct Function {
     pub body: Command,
     /// As it was written.
     pub text: String,
+    /// Where in that text the body begins.
+    pub start: usize,
+}
+
+impl Function {
+    /// How programs are given it, in a variable: without its name, and with `{ }` in any case.
+    pub fn exported(&self) -> String {
+        let body = self.text[self.start..].trim_start();
+        if body.starts_with('{') { format!("() {body}") } else { format!("() {{ {body}\n}}") }
+    }
+
+    /// And back. A variable that holds anything else is none, so that nothing in it runs.
+    pub fn imported(name: &str, text: &str) -> Option<Arc<Function>> {
+        let list = parse(&format!("{name} {text}"), &Aliases::new()).ok().filter(|_| text.starts_with("() {"))?;
+        let [Item { first: Pipeline { stages, .. }, rest, .. }] = list.0.as_slice() else { return None };
+        match stages.as_slice() {
+            [Command { body: Body::Function { name: found, function }, .. }] if found == name && rest.is_empty() => Some(function.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -192,6 +216,8 @@ pub enum Condition {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Redirect {
     pub fd: u8,
+    /// `{name}>file`: the variable gets a free descriptor, which stays open after the command, or has the one to close.
+    pub name: Option<String>,
     pub to: Target,
 }
 
@@ -332,7 +358,7 @@ fn unexpected(token: &Token) -> Error {
         Token::Wrong(error) => return error.clone(),
         Token::Newline => "unexpected end of line".into(),
         Token::Operator(text) => format!("unexpected {text}"),
-        Token::Redirect(..) => "unexpected redirect".into(),
+        Token::Redirect(_) | Token::Document { .. } => "unexpected redirect".into(),
         Token::Word(word) => format!("unexpected {}", word.plain().unwrap_or("word")),
         Token::Array { name, .. } => format!("unexpected {name}=( )"),
         Token::Condition(_) => "unexpected [[".into(),
@@ -533,12 +559,17 @@ impl<'a> Parser<'a, '_> {
             self.skip_newlines();
             rest.push((and, self.pipeline()?));
         }
-        let end = self.tokens[self.at].1.max(start).min(self.text.len());
-        let source = self.text[start.min(end)..end].iter().collect::<String>().trim().to_string();
+        let source = self.written(start);
         let background = self.eat("&");
         let more = background || self.eat(";") || *self.peek() == Token::Newline;
         items.push(Item { first, rest, background, ends_line: *self.peek() == Token::Newline, line, source });
         Ok(more)
+    }
+
+    /// The text from a place up to the next token.
+    fn written(&self, start: usize) -> String {
+        let end = self.tokens[self.at].1.clamp(start, self.text.len());
+        self.text[start..end].iter().collect::<String>().trim().to_string()
     }
 
     /// A list that must not be empty.
@@ -555,21 +586,27 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn pipeline(&mut self) -> Result<Pipeline, Error> {
-        let mut pipeline = Pipeline { negate: false, timed: false, stages: Vec::new() };
+        let mut pipeline = Pipeline { negate: false, timed: None, stages: Vec::new() };
         loop {
             if self.keyword("!") {
                 pipeline.negate = !pipeline.negate;
             } else if self.keyword("time") {
-                pipeline.timed = true;
+                pipeline.timed = Some(self.keyword("-p"));
+                self.keyword("--");
             } else {
                 break;
             }
+        }
+        // `time` alone is a command too.
+        if pipeline.timed.is_some() && matches!(self.peek(), Token::Newline | Token::End | Token::Operator(";" | ")")) {
+            pipeline.stages.push(Command { body: Body::Simple(Simple::default()), redirects: Vec::new(), source: "".into() });
+            return Ok(pipeline);
         }
         loop {
             let mut stage = self.command()?;
             let with_errors = self.eat("|&");
             if with_errors {
-                stage.redirects.push(Redirect { fd: 2, to: Target::Same(1) });
+                stage.redirects.push(Redirect { fd: 2, name: None, to: Target::Same(1) });
             }
             pipeline.stages.push(stage);
             if !with_errors && !self.eat("|") {
@@ -582,17 +619,19 @@ impl<'a> Parser<'a, '_> {
     fn command(&mut self) -> Result<Command, Error> {
         self.depth += 1;
         self.holds(0)?;
-        let command = self.any_command();
+        let start = self.tokens[self.at].1;
+        let (body, redirects) = self.any_command()?;
         self.depth -= 1;
-        command
+        let counts = matches!(body, Body::Simple(_) | Body::Condition(_) | Body::Sum(_) | Body::Subshell(_));
+        Ok(Command { body, redirects, source: if counts { self.written(start).into() } else { "".into() } })
     }
 
-    fn any_command(&mut self) -> Result<Command, Error> {
+    fn any_command(&mut self) -> Result<(Body, Vec<Redirect>), Error> {
         if let Some(function) = self.function()? {
-            return Ok(Command { body: function, redirects: Vec::new() });
+            return Ok((function, Vec::new()));
         }
         self.expanded.clear();
-        self.replace_alias()?;
+        self.replace_aliases()?;
         let outermost = self.closing.is_none();
         if outermost {
             self.closing = match self.peek() {
@@ -641,16 +680,16 @@ impl<'a> Parser<'a, '_> {
             self.closing = None;
         }
         let mut redirects = Vec::new();
-        while let Token::Redirect(fd, to) = self.peek().clone() {
+        while let Token::Redirect(redirect) | Token::Document { redirect, .. } = self.peek().clone() {
             self.at += 1;
-            redirects.push(Redirect { fd, to });
+            redirects.push(redirect);
         }
-        Ok(Command { body, redirects })
+        Ok((body, redirects))
     }
 
     /// `name() { ...; }` or `function name { ...; }`
     fn function(&mut self) -> Result<Option<Body>, Error> {
-        let start = self.tokens[self.at].1;
+        let (first, start) = (self.at, self.tokens[self.at].1);
         let keyword = self.keyword("function");
         let Token::Word(word) = self.peek() else {
             return if keyword { Err(unexpected(self.peek())) } else { Ok(None) };
@@ -663,12 +702,23 @@ impl<'a> Parser<'a, '_> {
         let name = name.ok_or_else(|| Error::Syntax("a function needs a plain name".into()))?;
         self.at += if parentheses { 3 } else { 1 };
         self.skip_newlines();
+        let head = self.written(start).len();
         let body = self.command()?;
         if matches!(body.body, Body::Simple(_) | Body::Function { .. }) {
             return Err(Error::Syntax(format!("{name}() needs {{ }} around its commands")));
         }
-        let text = self.text[start..self.tokens[self.at].1.clamp(start, self.text.len())].iter().collect::<String>().trim().to_string();
-        Ok(Some(Body::Function { name, function: Arc::new(Function { body, text }) }))
+        let end = self.tokens[self.at].1;
+        let mut text = self.written(start);
+        // `f() { cat <<E; }`: the here-document begins only after the function.
+        for (token, _) in &self.tokens[first..self.at] {
+            if let Token::Document { source, start, .. } = token
+                && *start > end
+            {
+                text += "\n";
+                text += source;
+            }
+        }
+        Ok(Some(Body::Function { name, function: Arc::new(Function { body, text, start: head }) }))
     }
 
     fn unquoted(&mut self, text: &str) -> Result<Word, Error> {
@@ -685,6 +735,7 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn for_loop(&mut self) -> Result<Body, Error> {
+        let start = self.tokens[self.at - 1].1;
         let name = match self.next() {
             Token::Word(word) if word.plain().is_some_and(is_name) => word.plain().unwrap().to_string(),
             Token::Sum(text) => {
@@ -702,12 +753,13 @@ impl<'a> Parser<'a, '_> {
             _ => return Err(Error::Syntax("for needs a name".into())),
         };
         self.skip_newlines();
-        let mut words = Vec::new();
+        let (mut words, mut head) = (Vec::new(), format!("for {name} in \"$@\""));
         if self.keyword("in") {
             while let Token::Word(word) = self.peek().clone() {
                 self.at += 1;
                 words.extend(braces::expand(argument(word))?);
             }
+            head = self.written(start);
             if !self.eat(";") && *self.peek() != Token::Newline {
                 return Err(unexpected(self.peek()));
             }
@@ -715,7 +767,7 @@ impl<'a> Parser<'a, '_> {
             self.eat(";");
             words.push(Word(vec![Part::Variable { parameter: Box::new(Parameter::named("@".into())), quoted: true }]));
         }
-        Ok(Body::For { name, words, body: self.for_body()? })
+        Ok(Body::For { name, words, body: self.for_body()?, head })
     }
 
     fn for_body(&mut self) -> Result<List, Error> {
@@ -725,15 +777,17 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn case(&mut self) -> Result<Body, Error> {
+        let start = self.tokens[self.at - 1].1;
         let Token::Word(word) = self.peek().clone() else { return Err(unexpected(self.peek())) };
         self.at += 1;
         self.skip_newlines();
+        let head = self.written(start) + " in";
         self.expect("in")?;
         let mut arms = Vec::new();
         loop {
             self.skip_newlines();
             if self.keyword("esac") {
-                return Ok(Body::Case { word, arms });
+                return Ok(Body::Case { word, arms, head });
             }
             self.eat("(");
             let mut patterns = Vec::new();
@@ -753,18 +807,18 @@ impl<'a> Parser<'a, '_> {
             arms.push(Arm { patterns, body, next: next.map_or(Next::Leave, |(_, next)| next) });
             if next.is_none() {
                 self.expect("esac")?;
-                return Ok(Body::Case { word, arms });
+                return Ok(Body::Case { word, arms, head });
             }
         }
     }
 
-    fn simple(&mut self) -> Result<Command, Error> {
+    fn simple(&mut self) -> Result<(Body, Vec<Redirect>), Error> {
         let (mut simple, mut redirects) = (Simple::default(), Vec::new());
         loop {
             let first = simple.words.is_empty();
             let declares = simple.words.first().and_then(Word::plain).is_some_and(|name| DECLARING.contains(&name));
             match self.peek().clone() {
-                Token::Redirect(fd, to) => redirects.push(Redirect { fd, to }),
+                Token::Redirect(redirect) | Token::Document { redirect, .. } => redirects.push(redirect),
                 Token::Array { name, append, values } if first => {
                     simple.assignments.push(Assignment { name, index: None, append, value: Value::Array(values) });
                 }
@@ -787,18 +841,32 @@ impl<'a> Parser<'a, '_> {
             }
             self.at += 1;
             if simple.words.is_empty() {
-                self.replace_alias()?;
+                self.replace_aliases()?;
             }
         }
         if simple == Simple::default() && redirects.is_empty() {
             return Err(unexpected(self.peek()));
         }
-        Ok(Command { body: Body::Simple(simple), redirects })
+        Ok((Body::Simple(simple), redirects))
     }
 
-    /// The next word begins a command: its alias takes its place, as text.
-    fn replace_alias(&mut self) -> Result<(), Error> {
-        while let (Token::Word(word), start) = &self.tokens[self.at] {
+    /// The next word begins a command.
+    fn replace_aliases(&mut self) -> Result<(), Error> {
+        let mut at = Some(self.at);
+        while let Some(word) = at {
+            at = self.replace_alias(word)?;
+            if at.is_some() {
+                self.expanded.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// The word's alias takes its place, as text. After one that ends with a blank the next word, which is given back,
+    /// may be one too: `alias sudo='sudo '`.
+    fn replace_alias(&mut self, at: usize) -> Result<Option<usize>, Error> {
+        let mut next = None;
+        while let (Token::Word(word), start) = &self.tokens[at] {
             let Some(name) = word.plain().filter(|name| !self.expanded.iter().any(|done| done == name)) else { break };
             let Some(alias) = self.aliases.get(name) else { break };
             self.expanded.push(name.to_string());
@@ -809,9 +877,13 @@ impl<'a> Parser<'a, '_> {
             self.holds(lexer.nested)?;
             tokens.pop();
             tokens.iter_mut().for_each(|token| token.1 = start);
-            self.tokens.splice(self.at..=self.at, tokens);
+            next = next.map(|next| next + tokens.len() - 1);
+            if !tokens.is_empty() && matches!(alias.last(), Some(' ' | '\t')) {
+                next = Some(at + tokens.len());
+            }
+            self.tokens.splice(at..=at, tokens);
         }
-        Ok(())
+        Ok(next)
     }
 }
 
@@ -965,7 +1037,7 @@ mod tests {
     #[test]
     fn compound_commands_nest() {
         let List(items) = list("for f in a b; do\n if x; then y; elif z; then w; else { v; }; fi\ndone > out; (a; b) | c");
-        assert!(matches!(&items[0].first.stages[0], Command { body: Body::For { words, .. }, redirects } if words.len() == 2 && redirects.len() == 1));
+        assert!(matches!(&items[0].first.stages[0], Command { body: Body::For { words, .. }, redirects, .. } if words.len() == 2 && redirects.len() == 1));
         assert!(matches!(&items[1].first.stages[0].body, Body::Subshell(List(inner)) if inner.len() == 2));
         assert!(matches!(first("while a; do b; done").body, Body::Loop { until: false, .. }));
         assert_eq!(words(&first("echo if then case esac [[ fi")), ["echo", "if", "then", "case", "esac", "[[", "fi"]);
@@ -1026,7 +1098,6 @@ mod tests {
     #[test]
     fn what_is_not_supported_is_named() {
         for (text, what) in [
-            ("a {b}>c", "a descriptor in {b}"),
             ("a <>b", "<>"),
             ("a > >(b)", ">( )"),
             ("a >(b)", ">( )"),

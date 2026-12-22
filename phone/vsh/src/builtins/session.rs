@@ -1,19 +1,18 @@
 //! The shell itself: folders, variables, jobs, time.
 
 use super::printf::{echo, printf};
-use super::script::declaration;
+use super::script::{declaration, functions};
 use super::{Builtin, Call, help, number, pause, unknown, usage};
 use crate::bytes::{self, decode, encode, from_os};
 use crate::phone;
 use crate::pane::ending;
 use crate::parse::escape::in_quotes;
 use crate::job::{Job, Process, cancelled, known};
+use crate::shell::{Background, Frame, Leave, Shell, why};
 use crate::signals;
-use crate::shell::{Background, Leave, Shell, why};
 use crate::standalone::{Request, Source};
 use crate::streams::Input;
 use crate::tty::RESET_MODES;
-use crate::shell::variables::Variable;
 use std::ffi::CString;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -29,9 +28,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "echo", usage: "[-n] [-e] [TEXT]..", run: echo },
     Builtin { name: "printf", usage: "[-v NAME] FORMAT [VALUE]..  %s %b %q %c %d %x %o %f %e %g %%", run: printf },
     Builtin { name: "env", usage: "[-i] [-u NAME] [-0] [NAME=VALUE].. [COMMAND]", run: env },
-    Builtin { name: "export", usage: "[-n] [-p] [NAME[=VALUE]]..  give a variable to programs", run: export },
-    Builtin { name: "unset", usage: "[-f] NAME..", run: unset },
-    Builtin { name: "umask", usage: "[-S] [MODE]  what new files do not allow", run: umask },
+    Builtin { name: "export", usage: "[-n] [-p] [-f] [NAME[=VALUE]]..  give a variable to programs, or with -f a function", run: export },
+    Builtin { name: "unset", usage: "[-f|-n] NAME..", run: unset },
+    Builtin { name: "umask", usage: "[-Sp] [MODE]  what new files do not allow, as 022 or u=rwx,go=rx", run: umask },
     Builtin { name: "alias", usage: "[-p] [NAME='COMMAND']..", run: alias },
     Builtin { name: "unalias", usage: "[-a] NAME..", run: unalias },
     Builtin { name: "history", usage: "[-c | N]  lines typed before; -c forgets them", run: history },
@@ -48,6 +47,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "hostname", usage: "[-s]", run: hostname },
     Builtin { name: "uptime", usage: "[-p]", run: uptime },
     Builtin { name: "id", usage: "[-u | -g]", run: id },
+    Builtin { name: "tty", usage: "[-s]  whether somebody types what it would read", run: tty },
     Builtin { name: "jobs", usage: "[-p] [-r | -s] [%JOB]..  commands started with &; $! is the last", run: jobs },
     Builtin { name: "wait", usage: "[-n] [-p NAME] [%JOB | PID]..  until they end; -n: until one does", run: wait },
     Builtin { name: "disown", usage: "[-h] [-a | -r | %JOB | PID]..  jobs that do not end with the pane", run: disown },
@@ -194,7 +194,10 @@ fn env(call: &mut Call) -> io::Result<i32> {
         args = rest;
         match arg.as_str() {
             "-0" | "--null" => end = '\0',
-            "-" | "-i" | "--ignore-environment" => shell.variables.values_mut().for_each(|variable| variable.exported = false),
+            "-" | "-i" | "--ignore-environment" => {
+                shell.variables.values_mut().for_each(|variable| variable.exported = false);
+                shell.functions.clear();
+            }
             "-u" => {
                 let (name, rest) = rest.split_first().ok_or_else(|| usage("-u needs a name"))?;
                 shell.variables.remove(name);
@@ -215,17 +218,22 @@ fn env(call: &mut Call) -> io::Result<i32> {
 }
 
 fn show_exported(shell: &Shell, end: char, out: &mut impl Write) -> io::Result<i32> {
-    for (name, Variable { value, .. }) in shell.variables.iter().filter(|(_, variable)| variable.exported) {
+    for (name, value) in shell.environment() {
         write!(out, "{name}={value}{end}")?;
     }
     Ok(0)
 }
 
 fn export(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("np", "")?;
+    let options = call.options("npf", "")?;
+    if options.has('f') {
+        return functions(call, &options.rest, if options.has('n') { "" } else { "x" }, if options.has('n') { "x" } else { "" });
+    }
     for arg in &options.rest {
         let (name, value) = arg.split_once('=').map_or((arg.as_str(), None), |(name, value)| (name, Some(value.to_string())));
         let (name, append) = name.strip_suffix('+').map_or((name, false), |name| (name, true));
+        let name = call.shell.meant(name).map_err(|what| usage(&what))?.0;
+        let name = name.as_ref();
         if value.is_none() && !call.shell.variables.contains_key(name) {
             // Once it has a value, programs get it.
             call.shell.check(name).map_err(|what| usage(&what))?;
@@ -249,17 +257,14 @@ fn export(call: &mut Call) -> io::Result<i32> {
 }
 
 fn unset(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("vf", "")?;
+    let options = call.options("vfn", "")?;
     for name in &options.rest {
-        if options.has('f') || (!options.has('v') && !call.shell.variables.contains_key(name) && call.shell.functions.contains_key(name)) {
+        if options.has('f') || (!options.has('v') && !options.has('n') && !call.shell.variables.contains_key(name) && call.shell.functions.contains_key(name)) {
             call.shell.functions.remove(name);
             continue;
         }
-        let element = name.strip_suffix(']').and_then(|name| name.split_once('['));
-        let result = match element {
-            Some((name, index)) => call.shell.key(name, index).and_then(|key| call.shell.unset(name, Some(key))),
-            None => call.shell.unset(name, None),
-        };
+        // -n: not what it refers to.
+        let result = if options.has('n') { call.shell.unset(name, None) } else { call.shell.unset_meant(name) };
         if let Err(what) = result {
             call.complain(&what);
         }
@@ -269,22 +274,69 @@ fn unset(call: &mut Call) -> io::Result<i32> {
 
 /// Of the whole process: the phone keeps no other.
 fn umask(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("S", "")?;
+    let options = call.options("Sp", "")?;
+    let before = unsafe { libc::umask(0o22) };
+    unsafe { libc::umask(before) };
+    let mut mask = before as u32;
     if let Some(mode) = options.rest.first() {
-        let mode = u32::from_str_radix(mode, 8).ok().filter(|mode| *mode <= 0o777).ok_or_else(|| usage(&format!("{mode} is not a mode such as 022")))?;
-        let before = unsafe { libc::umask(mode as libc::mode_t) };
+        let number = mode.starts_with(|c: char| c.is_ascii_digit());
+        let wanted = if number { u32::from_str_radix(mode, 8).ok().filter(|mode| *mode <= 0o777) } else { symbolic_mask(mode, mask) };
+        mask = wanted.ok_or_else(|| usage(&format!("{mode} is not a mode such as 022 or u=rwx,go=rx")))?;
+        unsafe { libc::umask(mask as libc::mode_t) };
         call.shell.traps.umask.get_or_insert(before);
-        return Ok(0);
+        if !options.has('S') {
+            return Ok(0);
+        }
     }
-    let mode = unsafe { libc::umask(0o22) };
-    unsafe { libc::umask(mode) };
+    let start = if options.has('p') { "umask " } else { "" };
     if options.has('S') {
-        let allowed = |shift: u32| "rwx".chars().zip([4, 2, 1]).filter(|(_, bit)| mode as u32 >> shift & bit == 0).map(|(letter, _)| letter).collect::<String>();
-        writeln!(call.out, "u={},g={},o={}", allowed(6), allowed(3), allowed(0))?;
+        let allowed = |shift: u32| "rwx".chars().zip([4, 2, 1]).filter(|(_, bit)| mask >> shift & bit == 0).map(|(letter, _)| letter).collect::<String>();
+        writeln!(call.out, "{}u={},g={},o={}", start.replace(' ', " -S "), allowed(6), allowed(3), allowed(0))?;
     } else {
-        writeln!(call.out, "{mode:04o}")?;
+        writeln!(call.out, "{start}{mask:04o}")?;
     }
     Ok(0)
+}
+
+/// `u=rwx,g-w` says what is allowed, the mask what is not.
+fn symbolic_mask(text: &str, mask: u32) -> Option<u32> {
+    let mut allowed = !mask & 0o777;
+    for clause in text.split(',') {
+        let mut rest = clause.trim_start_matches(['u', 'g', 'o', 'a']);
+        let who = &clause[..clause.len() - rest.len()];
+        let of_these = |all: &str| who.is_empty() || who.contains(|c| all.contains(c));
+        let whose = [("ua", 0o700), ("ga", 0o070), ("oa", 0o007)].into_iter().filter(|(all, _)| of_these(all)).fold(0, |sum, (_, bits)| sum | bits);
+        if rest.is_empty() {
+            return None;
+        }
+        while let Some(after) = rest.strip_prefix(['+', '-', '=']) {
+            let (letters, next) = after.split_at(after.find(['+', '-', '=']).unwrap_or(after.len()));
+            let mut bits = 0;
+            for letter in letters.chars() {
+                bits |= match letter {
+                    'r' => 0o444,
+                    'w' => 0o222,
+                    'x' => 0o111,
+                    'X' if allowed & 0o111 != 0 => 0o111,
+                    'X' | 's' | 't' => 0,
+                    'u' => (allowed >> 6) * 0o111,
+                    'g' => (allowed >> 3 & 7) * 0o111,
+                    'o' => (allowed & 7) * 0o111,
+                    _ => return None,
+                };
+            }
+            allowed = match rest.as_bytes()[0] {
+                b'+' => allowed | bits & whose,
+                b'-' => allowed & !(bits & whose),
+                _ => allowed & !whose | bits & whose,
+            };
+            rest = next;
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+    }
+    Some(!allowed & 0o777)
 }
 
 fn alias(call: &mut Call) -> io::Result<i32> {
@@ -341,7 +393,8 @@ fn history(call: &mut Call) -> io::Result<i32> {
 }
 
 fn sh(call: &mut Call) -> io::Result<i32> {
-    let request = match Request::read(&[&[call.name.to_string()], call.args].concat()) {
+    let name = call.shell.called.take().unwrap_or(call.name.into());
+    let request = match Request::read(&[&[name], call.args].concat()) {
         Ok(request) => request,
         Err(what) => {
             call.complain(&what);
@@ -363,10 +416,10 @@ fn source(call: &mut Call) -> io::Result<i32> {
         let arguments = [&call.shell.arguments[..1], arguments].concat();
         std::mem::replace(&mut call.shell.arguments, arguments)
     });
-    call.shell.sources.push(file.clone());
+    call.shell.frames.push(Frame { name: "source".into(), source: file.as_str().into(), line: call.shell.line });
     let status = call.shell.include(&text, call.io);
-    call.shell.sources.pop();
     call.shell.run_return_trap(status, call.io);
+    call.shell.frames.pop();
     if let Some(before) = before {
         call.shell.arguments = before;
     }
@@ -381,11 +434,8 @@ fn which(call: &mut Call) -> io::Result<i32> {
             writeln!(call.out, "{name}: alias for {alias}")?;
         } else if super::find(name).is_some() && call.tty_size().is_some() {
             writeln!(call.out, "{name}: in the shell")?;
-        } else if let Some(path) = call.shell.executable(name) {
+        } else if let Some(path) = super::program(call.shell, name) {
             writeln!(call.out, "{}", from_os(path))?;
-        } else if super::find(name).is_some() && !super::is_only_of_the_shell(name) {
-            // Who asks wants to run it, and by this name the shell does (`stands_in`).
-            writeln!(call.out, "/bin/{name}")?;
         } else {
             status = 1;
         }
@@ -484,6 +534,16 @@ fn uptime(call: &mut Call) -> io::Result<i32> {
     }
     writeln!(call.out, "up {}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)?;
     Ok(0)
+}
+
+fn tty(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("s", "")?;
+    let is_pane = matches!(call.io.input, Input::Tty(_));
+    if !options.has('s') {
+        // A pane is no file. This name is the one that programs have for wherever they are.
+        writeln!(call.out, "{}", if is_pane { "/dev/tty" } else { "not a tty" })?;
+    }
+    Ok(!is_pane as i32)
 }
 
 fn id(call: &mut Call) -> io::Result<i32> {
@@ -628,7 +688,7 @@ fn disown(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
-const SIGNALS: [(&str, i32); 29] = [
+pub const SIGNALS: [(&str, i32); 29] = [
     ("HUP", libc::SIGHUP),
     ("INT", libc::SIGINT),
     ("QUIT", libc::SIGQUIT),

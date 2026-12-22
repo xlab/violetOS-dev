@@ -35,6 +35,7 @@ enum Found {
 impl Shell {
     pub fn external(&mut self, words: &[String], io: &Streams) -> i32 {
         let name = &words[0];
+        let called = self.called.take();
         match self.find(name) {
             Ok(Found::Script(path, options)) => {
                 // As written if that is where it is, so that `dirname "$0"` finds its folder.
@@ -55,7 +56,7 @@ impl Shell {
                     // Its input is a pipe, so it would not greet or prompt by itself.
                     arguments = vec!["-i".into(), "-u".into()];
                 }
-                self.start(name, &path, &arguments, console, io).unwrap_or_else(|error| {
+                self.start(name, called.as_deref(), &path, &arguments, console, io).unwrap_or_else(|error| {
                     let what = match error.raw_os_error() {
                         Some(libc::EAGAIN) => "the phone has no free app slot".into(),
                         _ => why(&error),
@@ -125,8 +126,8 @@ impl Shell {
         Ok(Found::Program(program, words.chain([from_os(path)]).collect()))
     }
 
-    fn start(&self, name: &str, path: &Path, arguments: &[String], console: bool, io: &Streams) -> std::io::Result<i32> {
-        let mut command = self.command_of(path, arguments);
+    fn start(&self, name: &str, called: Option<&str>, path: &Path, arguments: &[String], console: bool, io: &Streams) -> std::io::Result<i32> {
+        let mut command = self.command_of(path, called, arguments);
         let mut typing = None;
         match &io.input {
             Input::Empty => command.stdin(Stdio::null()),
@@ -194,12 +195,15 @@ impl Shell {
 }
 
 impl Shell {
-    fn command_of(&self, path: &Path, arguments: &[String]) -> Command {
+    fn command_of(&self, path: &Path, called: Option<&str>, arguments: &[String]) -> Command {
         let mut command = Command::new(path);
         command.args(arguments.iter().map(|word| to_os(word))).env_clear();
-        command.envs(self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (to_os(name), to_os(&variable.value))));
+        if let Some(called) = called {
+            command.arg0(to_os(called));
+        }
+        command.envs(self.environment().map(|(name, value)| (to_os(&name), to_os(&value))));
         let (cols, rows) = self.tty.size();
-        command.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string());
+        command.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string()).env("_", path);
         command
     }
 
@@ -217,7 +221,7 @@ impl Shell {
         if let (Ok(input), Ok(out), Ok(err)) = copies
             && std::env::set_current_dir(&self.cwd).is_ok()
         {
-            let mut command = self.command_of(&path, &[&before[..], &words[1..]].concat());
+            let mut command = self.command_of(&path, self.called.as_deref(), &[&before[..], &words[1..]].concat());
             let _ = command.stdin(input).stdout(out).stderr(err).exec();
             let _ = std::env::set_current_dir("/");
         }

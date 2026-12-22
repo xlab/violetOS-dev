@@ -83,8 +83,8 @@ fn options_of_the_programs() {
             "cdefb\nc\n1\n2\nabcd\n1\n2\n9\n"),
         ("echo a > in; uniq in out; cat out; printf 'b1\\na2\\n' | sort -k1.2; basename foo-a -a; basename a b c; cd / /; less f f", 1,
             "a\nb1\na2\nfoo\nbasename: needs -a for several paths\ncd: goes to one folder\nless: shows one file\n"),
-        ("chmod 755 f; mkdir d; ls -F; realpath -q no/file; echo $?; realpath d/new | grep -o d/new; type -a cat | wc -l | tr -d ' '", 0, "d/\nf*\ng\nin\nold\nout\n1\nd/new\n2\n"),
-        ("env -u HOME -u TERM env | grep -cE '^(HOME|TERM)='; shopt -p | grep -c nullglob; shopt -s", 1, "0\n1\nshopt: -s and -u need a NAME\n"),
+        ("chmod 755 f; mkdir d; ls -F; realpath -q no/file; echo $?; realpath d/new | grep -o d/new; type -a cat | wc -l | tr -d ' '", 0, "d/\nf*\ng\nin\nold\nout\n1\nd/new\n1\n"),
+        ("env -u HOME -u TERM env | grep -cE '^(HOME|TERM)='; shopt -p | grep -c nullglob; shopt -s | grep -c lastpipe", 1, "0\n1\n0\n"),
     ]);
 }
 
@@ -219,6 +219,9 @@ fn reading_a_part() {
         ("printf 'hello world\\nmore' | { read -N 12 a b; echo \"[$a][$b]\"; read -N 9; echo $? $REPLY; }", 0, "[hello world\n][]\n1 more\n"),
         ("printf 'x\\ny\\n' > f; { read -t 0 && read a; read b; echo $a $b; } < f; sleep 0.5 | { read -t 0; echo $?; }", 0, "x y\n1\n"),
         ("printf -vx '%s-' 1 2; printf -v y -- %s z; echo $x$y", 0, "1-2-z\n"),
+        // No variable holds a zero, which no program could be given.
+        ("printf 'a\\0b\\nc\\\\\\0d\\n' > z; { read x; read y; } < z; mapfile -t l < z; printf 'ab\\0c' | { read -N 3 n; /bin/echo $x $y ${l[0]} ${#n}; }", 0, "ab cd ab 3\n"),
+        ("printf 'a\\0b c\\0' | while read -rd '' x; do echo $x; done; printf -v x 'a\\0b'; e='a\\0b'; echo ${#x} ${e@E} $'a\\0b'c", 0, "a\nb c\n1 a ac\n"),
     ]);
 }
 
@@ -226,7 +229,9 @@ fn reading_a_part() {
 #[test]
 fn as_bash_has_it() {
     check("bash", &[
-        ("echo '#!/bin/sh' > x; chmod +x x; which ./x; command -v ./x ./nosuch cat; type ./x; $(which echo) a", 0, "./x\n./x\ncat\n./x is ./x\na\n"),
+        ("echo '#!/bin/sh' > x; chmod +x x; which ./x; command -v ./x ./nosuch cat; type ./x; $(which echo) a", 0, "./x\n./x\n/bin/cat\n./x is ./x\na\n"),
+        ("[ -x \"$(command -v sort)\" ] && type -t sort echo cd env && type -P cat; command -V cat; (PATH=; command -v sort echo; which sort nosuch)", 1,
+            "file\nbuiltin\nbuiltin\nfile\n/bin/cat\ncat is /bin/cat\n/bin/sort\necho\n/bin/sort\n"),
         ("mkdir -p a b; cd a; pushd ../b; dirs -v; pushd +1; popd; pushd; popd -0; dirs; popd; dirs -c", 0,
             "~/b ~/a\n 0  ~/b\n 1  ~/a\n~/a ~/b\n~/b\n~/b\npushd: no other folder\npopd: no other folder\npopd: no other folder\n"),
         ("hash; hash cat eval; hash -r; hash nosuch", 1, "hash: nosuch: not found\n"),
@@ -239,8 +244,21 @@ fn as_bash_has_it() {
         ("[ ! -a / ] && [ ! -o errexit ] && [ '' -o x ] && ! [ '' -a x ] && shopt -s nullglob && [ a = a ] && echo [ no*thing ]; shopt -u nullglob", 0, "[ ]\n"),
         ("x=\"it's\" y='a b' z=$'a\\nb'; echo ${x@Q} \"${y@Q}\" ${z@Q} ${x@U} ${x@u}; e='a\\tb'; echo \"${e@E}\"; n=x; echo ${!n@Q}", 0, "'it'\\''s' 'a b' $'a\\nb' IT'S It's\na\tb\n'it'\\''s'\n"),
         ("x=hello z=straße; echo ${x^^[!l]} ${x^[h]} ${x^[e]} ${x,,?} \"${x^^[hl]}\" ${z^^}", 0, "HEllO Hello hello hello HeLLo STRAßE\n"),
+        ("x=abcb r='[&]'; echo \"${x/b/<&>} ${x//b/\\&\"&\"}\" ${x//b/$r\"$r\"} ${x/#a/&\\\\&} ${x/%/&.}; p='\\*' x='a*b'; echo ${x/$p/-}; [[ xx == $p ]] || [[ '*' == $p ]] && echo y", 0,
+            "a<b>cb a&&c&& a[b][&]c[b][&] a\\abcb abcb.\na-b\ny\n"),
+        ("printf '%d|' 3.7 12x -0x1fz 019; echo $?; printf \"%'d %x|%g\" 1234567 0xffffffffffffffff 1.5x 2> /dev/null; printf 'a%y'", 1,
+            "3|12|-31|1|1\n1234567 ffffffffffffffff|1.5aprintf: 3.7 is not a whole number\nprintf: 12x is not a whole number\nprintf: -0x1fz is not a whole number\nprintf: 019 is not a whole number\nprintf: no format %y\n"),
+        ("TZ=UTC printf '%(%F)T|%12(%T)T|%()T\n' 86400 3600 0; for t in -1 -2 ''; do t=$(printf '%(%s)T' $t); ((EPOCHSECONDS - t < 9)) && echo $?; done", 0, "1970-01-02|    01:00:00|00:00:00\n0\n0\n0\n"),
+        ("seq 5 > m; { mapfile -t -s 1 -n 2 a; cat; } < m; mapfile -t -O 1 -n 1 a < m; echo ${a[@]} ${#a[@]}", 0, "4\n5\n2 1 2\n"),
+        ("x='a b'; declare -ir i3=3; a=(1 'b c'); echo \"${x@A} ${i3@A} ${i3@a} ${a[@]@A} ${a[@]@a}\" [${nosuch@A}${nosuch@a}]; set -- p q; echo ${@@A}", 0,
+            "x='a b' declare -ir i3='3' ir declare -a a=([0]=1 [1]=b\\ c) a a []\nset -- 'p' 'q'\n"),
+        ("declare -l l=ABÉ; l+=X; declare -u u; read u <<< x; declare -au a=(b c); a+=(d); echo $l $u ${a[@]}; declare -p l; declare +l l; l=A; declare -u l; echo $l; f() { local -u v=in; echo $v; }; f", 0,
+            "abéx X B C D\ndeclare -l l=abéx\nA\nIN\n"),
+        ("k='p q'; declare -A w=(a 1 $k 2 c); echo ${w[a]} ${w[p q]} ${#w[@]}; w=(x *); echo ${!w[@]} \"${w[x]}\"; w=([a]=1 b)", 1, "1 2 3\nx *\nw: b has no [NAME]= before it\n"),
+        ("(exec -a other sh -c 'echo $0'); (exec -a other /usr/bin/env echo $?); exec -a", 1, "other\n0\nexec: -a needs a value\n"),
         ("printf '%b|' '\\101' '\\1010'; echo -e '\\101 \\0101'; printf '%ld %5.1lf %zu\\n' 1 4.5 6", 0, "A|A0|\\101 A\n1   4.5 6\n"),
         ("set -e; set -o | grep -E '^(errexit|xtrace)'; set +o | grep errexit; eval \"$(set +o)\"; echo $-; set -u; eval \"$(set +o)\"; echo $-", 0, "errexit        \ton\nxtrace         \toff\nset -o errexit\nhB\nhuB\n"),
+        ("tty; tty -s; echo $?; echo | tty", 1, "not a tty\n1\nnot a tty\n"),
         ("[ $BASHPID = $$ ]; echo $?; ([ $BASHPID = $$ ]; echo $?)", 0, "0\n1\n"),
         ("mkdir -p sub; cd sub; echo 'basename $PWD' > ../where; chmod +x ../where; ../where; sh ../where; sh -c 'basename $PWD'; env | grep -c ^PWD=.*/sub$", 0, "sub\nsub\nsub\n1\n"),
         ("if false; then ${x!}; ${x@Z}; fi; echo ${x@Z}\necho on; echo \"${x!\"}\"}\"", 1, "on\n${x@Z} is not supported\n${x!\"}\"} is not supported\n"),
