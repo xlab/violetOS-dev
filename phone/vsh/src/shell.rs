@@ -760,11 +760,36 @@ impl Shell {
                 Target::Text(word) => Some(End::Input(Input::File(Arc::new(self.document(word, io)?)))),
                 Target::Output(list) => Some(End::Input(Input::File(Arc::new(self.output(list, io)?)))),
                 Target::Same(from) => Some(streams.get(*from)?),
+                Target::Named { word, both } => {
+                    let name = self.text(word, io)?;
+                    self.named(&name, *both, &mut streams)?
+                }
                 Target::Close => None,
             };
             streams.set(*fd, end)?;
         }
         Ok(streams)
+    }
+
+    /// What `>&NAME` stands for: a descriptor's number, with a `-` after it one that is closed then, or `-` alone.
+    fn named(&self, name: &str, both: bool, streams: &mut Streams) -> Result<Option<End>, String> {
+        let number = name.strip_suffix('-').unwrap_or(name);
+        if number.is_empty() && !name.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(from) = number.parse() {
+            let end = streams.get(from)?;
+            if number != name {
+                streams.set(from, None)?;
+            }
+            return Ok(Some(end));
+        }
+        if !both || number.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("\"{name}\" is no descriptor"));
+        }
+        let end = End::Output(self.writes(name, false, streams).map_err(|error| format!("{name}: {}", why(&error)))?);
+        streams.set(2, Some(end.clone()))?;
+        Ok(Some(end))
     }
 
     /// A file to read from, by its name.
@@ -963,6 +988,11 @@ mod tests {
             ("exec 9>&2 2> /dev/null; echo no >&2; exec 2>&9 9>&-; echo yes >&2", 0, "yes\n"),
             ("cat /dev/fd/0 - <<< a; cat 7<<< b /dev/fd/7; echo $(< /dev/fd/7) 7<<< c", 0, "a\nb\n\n/dev/fd/7: cannot be read\n"),
             ("echo a >&300", 2, "300: descriptors end at 255\n"),
+            ("exec 5> h; n=5; echo a >&$n; f() { echo b >&\"$1\"; }; f 5; exec 5>&-; cat h; ls", 0, "a\nb\nf\ng\nh\n"),
+            ("n=1; echo a 2>&$n; exec 7< h; n=7; cat <&$n 7<&-; n=-; exec 7<&$n; cat <&7", 1, "a\na\nb\n7: no such descriptor\n"),
+            ("n=i; { echo a; echo b >&2; } >&$n; cat i; echo c >&j; cat j; exec 4>&1 5>&4-; echo d >&5; echo e >&4", 1, "a\nb\nc\nd\n4: no such descriptor\n"),
+            ("n=i; echo a 2>&$n; echo a >&\"$NO\"; echo a <&i; echo $?; n=300; echo a >&$n", 1,
+                "1\n\"i\" is no descriptor\n\"\" is no descriptor\n\"i\" is no descriptor\n\"300\" is no descriptor\n"),
         ]);
     }
 

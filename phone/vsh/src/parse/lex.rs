@@ -255,8 +255,7 @@ impl<'a> Lexer<'a> {
             ">&" | "<&" => match word.plain() {
                 Some("-") => Target::Close,
                 Some(number) if number.chars().all(|c| c.is_ascii_digit()) => Target::Same(number.parse().map_err(|_| no_descriptor(number))?),
-                _ if digits.is_empty() && !input => return Ok(Some(vec![Token::Redirect(1, Target::Write(word)), Token::Redirect(2, Target::Same(1))])),
-                _ => return Err(Error::Syntax(format!("{digits}{operator} needs a descriptor's number, or -"))),
+                _ => Target::Named { word, both: digits.is_empty() && !input },
             },
             _ => {
                 let quoted = word.0.iter().any(|part| matches!(part, Part::Text { quoted: true, .. }));

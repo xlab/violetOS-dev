@@ -189,6 +189,9 @@ pub enum Target {
     Append(Word),
     /// `2>&1`
     Same(u8),
+    /// `>&$name`: what the word stands for says which of these it is. `both`: no number is before it, so a name is a
+    /// file for 1 and 2.
+    Named { word: Word, both: bool },
     /// `2>&-`
     Close,
     /// `<<END` and `<<<`: the text itself.
