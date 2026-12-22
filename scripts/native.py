@@ -127,7 +127,14 @@ def start_relay(ram: Path, hosts):
     # It would send the phone's traffic through a Violet Agent running on this Mac.
     module.local_companion = lambda: None
     os.environ["VIOLET_NET_HOSTS"] = json.dumps(hosts)
-    relay = module.Relay(ram)
+
+    class Relay(module.Relay):
+        def put(self, slot, i, value):
+            # One store. Its own struct.pack_into clears the word first, and a head that the phone reads as 0 looks like
+            # a full ring: it takes in 16 KiB that nobody sent.
+            memoryview(self.mem).cast("I")[(module.HEADERS + slot * module.HEADER) // 4 + i] = value & 0xffff_ffff
+
+    relay = Relay(ram)
     relay.start()
     return relay
 
@@ -151,6 +158,7 @@ class Machine:
             time.sleep(0.01)
         with ram.open("r+b") as stream:
             self.ram = mmap.mmap(stream.fileno(), 0)
+        self.words = memoryview(self.ram).cast("I")
         self.relay = None
         if self.shell:
             self.relay = start_relay(ram, {"shell.violet": f"127.0.0.1:{self.shell.port}"})
@@ -183,7 +191,8 @@ class Machine:
         return struct.unpack_from("<I", self.ram, addr - RAM)[0]
 
     def store(self, addr, value):
-        struct.pack_into("<I", self.ram, addr - RAM, value & 0xffff_ffff)
+        # One store: struct.pack_into clears the word first, and the phone may read it then.
+        self.words[(addr - RAM) // 4] = value & 0xffff_ffff
 
     def read(self, addr, size):
         return self.ram[addr - RAM:addr - RAM + size]
