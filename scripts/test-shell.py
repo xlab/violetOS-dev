@@ -63,6 +63,9 @@ def built_ins(machine):
     equal(run(machine, "ls /apps | grep -E '^(chess|maps|home)$' | sort -r | tr '\\n' ' '"), (0, "maps home chess "))
     equal(run(machine, "false; echo $?; exit 7"), (7, "1\n"))
     equal(run(machine, "nosuch"), (127, "nosuch: not found\n"))
+    # VioletOS takes an empty path for the folder of the process, which is / after a program.
+    equal(run(machine, "python3 -c 1; cd /tmp; [ -e '' ] || echo none; mkdir '' 2>/dev/null || echo nor made; ls ''"),
+          (1, "none\nnor made\nls: : No such file or directory\n"))
 
 
 @step

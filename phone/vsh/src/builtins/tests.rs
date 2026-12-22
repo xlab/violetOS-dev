@@ -54,6 +54,20 @@ fn files() {
 }
 
 #[test]
+fn what_stays() {
+    let mut shell = shell(&folder("what-stays"));
+    for name in [".", "..", "./", "a/..", "a/./", "/", "//", "/.", "/tmp/..", "/tmp/../"] {
+        assert!(super::files::protect(&shell, name).is_err(), "{name}");
+    }
+    for name in ["a", "a/", "./a", "../a", "/tmp", ".a", "...", ""] {
+        assert!(super::files::protect(&shell, name).is_ok(), "{name}");
+    }
+    assert!(!shell.path("").exists() && shell.path("").is_absolute());
+    shell.cwd = "/".into();
+    assert!(super::files::protect(&shell, "tmp/..").is_err());
+}
+
+#[test]
 fn names() {
     check("names", &[
         // An empty name is no file: a variable without a value must not mean the folder one is in.
@@ -61,8 +75,9 @@ fn names() {
             "k\np\nrm: : No such file or directory\nmv: : No such file or directory\ncp: : No such file or directory\n"),
         ("[ -e '' ] || [ -d '' ] || echo none; mkdir -p ''; touch ''; echo x > ''", 1,
             "none\nmkdir: : No such file or directory\ntouch: : No such file or directory\n: No such file or directory\n"),
-        ("cd p; rm -rf . .. ./ ../p/. / \"$NO/\"; mv . ../q; rmdir ..; cat keep", 0, &["k\n",
-            &["rm: .", "rm: ..", "rm: ./", "rm: ../p/.", "rm: /", "rm: /", "mv: .", "rmdir: .."].map(|name| format!("{name}: is not to be moved or removed\n")).concat()].concat()),
+        ("mkdir -p p/in; cd p/in; rm -r . .. ./; mv . ../../q; rmdir ../in/.; cd ../..; cat p/keep; ls -d p/in", 0, &["k\np/in\n",
+            &["rm: .", "rm: ..", "rm: ./", "mv: .", "rmdir: ../in/."].map(|name| format!("{name}: is not to be moved or removed\n")).concat()].concat()),
+        ("rmdir p/in; cd p", 0, ""),
         ("cd ''; pwd | grep -o 'p$'; cd ..", 0, "p\n"),
         // A folder that is not there does not become a file that each one replaces.
         ("echo 1 > a; echo 2 > b; for f in a b; do mv $f new/; cp $f new/; done; cat a b; ls", 0,
