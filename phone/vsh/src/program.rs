@@ -3,7 +3,7 @@
 
 use crate::job::Job;
 use crate::shell::{Shell, stands_in, why};
-use crate::streams::{Input, Output, Streams, pipe};
+use crate::streams::{Input, Output, Streams, arrives, pipe};
 use crate::tty::Tty;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const NOT_FOUND: i32 = 127;
 const NOT_RUNNABLE: i32 = 126;
@@ -227,23 +227,17 @@ impl Pump {
     }
 
     /// The program ended: waits for the rest of its output. A process it left
-    /// behind may hold the pipe open for ever, so an empty pipe is enough.
+    /// behind may hold the pipe open for ever, so an empty pipe is enough. One
+    /// that nobody holds is not quiet: the end of it is still to be read.
     fn drain(self) {
         let mut quiet = 0;
         while quiet < 3 {
             if self.done.recv_timeout(Duration::from_millis(10)) != Err(RecvTimeoutError::Timeout) {
                 return;
             }
-            quiet = if self.idle.load(SeqCst) && waiting(&self.pipe) == 0 { quiet + 1 } else { 0 };
+            quiet = if self.idle.load(SeqCst) && !arrives(&self.pipe, Instant::now()) { quiet + 1 } else { 0 };
         }
     }
-}
-
-/// Bytes in a pipe.
-fn waiting(pipe: &File) -> i32 {
-    let mut count = 0;
-    unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut count) };
-    count
 }
 
 /// The phone does not end a program's wait in the system for a signal that the
@@ -334,7 +328,7 @@ impl StdinPipe {
     fn mind(&self, name: &str, tty: &Tty, job: &Job) {
         let stop = || self.has_ended();
         while let Some(since) = job.next_interrupt(stop) {
-            if self.console && job.is_unanswered(since, NUDGE_AFTER, stop) && waiting(&self.reader) == 0 {
+            if self.console && job.is_unanswered(since, NUDGE_AFTER, stop) && !arrives(&self.reader, Instant::now()) {
                 self.nudged.store(true, SeqCst);
                 let _ = self.write(b"\n");
             }

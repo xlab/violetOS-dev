@@ -130,7 +130,7 @@ impl Reader {
 }
 
 /// Whether there is something to read, or an end, before `until`.
-fn arrives(file: &File, until: Instant) -> bool {
+pub fn arrives(file: &File, until: Instant) -> bool {
     let time = until.saturating_duration_since(Instant::now()).as_millis() as i32;
     let mut wanted = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     unsafe { libc::poll(&mut wanted, 1, time) > 0 }

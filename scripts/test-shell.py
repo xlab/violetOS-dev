@@ -55,7 +55,7 @@ def command(pane, line, seconds=60):
 
 @step
 def built_ins(machine):
-    equal(run(machine, "echo hello; echo $((" + "1"), (2, "$(( )) is not supported; python3 -c does sums\n"))
+    equal(run(machine, "echo hello; echo $((6 * 7"), (2, "the line is not complete\n"))
     equal(run(machine, "echo hello  'from  the' phone"), (0, "hello from  the phone\n"))
     contains(run(machine, "uname -a")[1], "Linux violet", "aarch64")
     contains(run(machine, "ls /apps")[1], "chess\n", "home\n", "vsh\n")
@@ -93,7 +93,7 @@ def files(machine):
           (1, "one\none\na\nc\nls: t: No such file or directory\n"))
     equal(run(machine, "echo x > /tmp/vsh-t && mv /tmp/vsh-t ~/t && cat ~/t; rm ~/t; touch /etc/x"),
           (1, "x\ntouch: /etc/x: Read-only file system\n"))
-    equal(run(machine, "sha256sum /apps/chess | wc -c; find /apps -name 'ch*'"), (0, "78\n/apps/chess\n"))
+    equal(run(machine, "sha256sum /apps/chess | wc -c; find /apps -name 'ches*'"), (0, "78\n/apps/chess\n"))
 
 
 @step
@@ -105,6 +105,27 @@ def programs(machine):
     equal(run(machine, "printf '#!/usr/bin/env python3\\nimport sys\\nprint(sys.argv[1:])\\n' > ~/s; ~/s a 'b c'; rm ~/s"), (0, "['a', 'b c']\n"))
     status, output = run(machine, "cp /apps/calculator ~/calculator; ~/calculator; rm ~/calculator")
     contains(output, "no programs from /data")
+
+
+@step
+def scripts(machine):
+    """The shell as programs find it, and the language they expect."""
+    equal(run(machine, "/bin/bash --noprofile --norc -c 'echo $0 $1; exit 3' name one"), (3, "name one\n"))
+    equal(run(machine, "python3 -c 'import os; os.system(\"set -u; declare -A m=([a]=1); echo ${m[a]} $((6 * 7))\")'"), (0, "1 42\n"))
+    equal(run(machine, "set -euo pipefail; f() { local x=${1^^}; echo $x; }; f a | cat; false | true; echo no"), (1, "A\n"))
+    equal(run(machine, "exec 3>&1; for i in {1..3}; do [[ $i == 2 ]] || echo $i >&3; done; cat <(echo a) - <<< b"), (0, "1\n3\na\nb\n"))
+    equal(run(machine, "f() { f; }; f"), (1, "too many commands within commands\n"))
+
+
+@step
+def tools(machine):
+    """The programs of phone/tools, those that are in the image."""
+    if run(machine, "which toybox")[0] == 0:
+        equal(run(machine, "echo a:b | awk -F: '{print $2}' | sed s/b/c/; seq 2 | xargs -I{} echo n{}"), (0, "c\nn1\nn2\n"))
+        # Another program finds them, and an option that the shell's own command does not know goes there.
+        equal(run(machine, "python3 -c 'import os; os.system(\"ls /apps/vsh/toybox\")'; date -u -d @0 +%Y"), (0, "/apps/vsh/toybox\n1970\n"))
+    if run(machine, "which fx")[0] == 0:
+        contains(run(machine, "fx --version")[1], "0.")
 
 
 @step
@@ -134,9 +155,9 @@ def interrupting(machine):
     for line, status in (
         ("sleep 60", 130),
         ("python3 -c 'print(\"on\", flush=True)\nwhile 1: pass'", 130),
-        # The phone does not wake these: a signal they handle waits for the call to end.
-        ("python3 -c 'print(\"on\", flush=True); input()'", 137),
-        ("python3 -c 'import time; print(\"on\", flush=True); time.sleep(60)'", 137),
+        # A phone where a signal does not end the call that a program waits in needs a second ^C for these.
+        ("python3 -c 'print(\"on\", flush=True); input()'", None),
+        ("python3 -c 'import time; print(\"on\", flush=True); time.sleep(60)'", None),
     ):
         pane.type(f"\x1b[200~{line}\x1b[201~\r")
         pane.expect("\x1b]133;C;")
@@ -146,9 +167,13 @@ def interrupting(machine):
         started = time.monotonic()
         pane.type("\x03")
         pane.expect("^C")
-        if status == 137:
-            pane.expect("python3 still runs; ^C again ends it\r\n")
-            pane.type("\x03")
+        if status is None:
+            told = b"python3 still runs; ^C again ends it\r\n"
+            pane.wait(lambda pane: told in pane.output or b"\x1b]133;D;" in pane.output, 30)
+            status = 130
+            if told in pane.output:
+                pane.type("\x03")
+                status = 137
         pane.expect(f"\x1b]133;D;{status}\x07", 30)
         machine.note(f"^C on {line!r}: {time.monotonic() - started:.2f} s")
     pane.type("yes\r")
