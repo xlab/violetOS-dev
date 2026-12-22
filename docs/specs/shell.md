@@ -6,6 +6,17 @@ tries them there. The rest was read in source or measured in the image file, not
 protocol are little-endian. PA = guest physical address; RAM offset = PA - 0x40000000. NET2 and VSHM details that are not about the
 shell are in `host-services.md` and `phone-controller.md`.
 
+**As built**, where it differs from the text below:
+
+- The app is a folder: the shell is `/apps/vsh/main`, and `/apps/vsh` also holds the programs of `phone/tools`, which so have its
+  permissions. `/bin/sh` and `/bin/bash` are scripts that start the shell as a program, without a terminal.
+- busybox (section 5) is not used. toybox is, one `#!/apps/vsh/toybox` file for each command: it takes the command's name from the
+  path of the script.
+- The VioletOS branch `open-runtime-linux-programs` changes tables 3.1 and 3.2. It adds statx, preadv, pwritev, getsid, process
+  groups, sessions, orphans, renaming of folders, `/proc/self/exe` as a program, and `/proc/PID` for a process's own tree; a signal ends
+  the call that a 64-bit thread waits in; an app that was only started in advance makes room for any new process. The commit pinned
+  here does not have it yet ([tools.md](../tools.md)).
+
 ## 0. The design in one page
 
 1. One static AArch64 Rust program, **`/apps/vsh`**, added to `initfs.cpio` together with an `@vsh` manifest entry. It is then

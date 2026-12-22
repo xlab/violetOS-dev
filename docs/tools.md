@@ -14,7 +14,8 @@ missing. `phone/tools` holds the recipes of the programs that go into the image 
 Make a folder `phone/tools/NAME` with
 
 - `tool.json`: the version, the git repository, the commit, and the licence files to pass on,
-- `build.sh`: builds the sources in the current folder and copies the programs to `$OUT`,
+- `build.sh`: builds the sources in the current folder and puts the programs in `$OUT`; they end up in `/apps/vsh`. A
+  `#!` script may be there too,
 - `*.patch`, if the phone needs any,
 
 then `make tools pack test-shell`. The builder image has Zig 0.17.0 (`zig`) and 0.17.1 (`/opt/zig-0.17.1`), Rust with the
@@ -30,14 +31,19 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
 
 ## What a program finds
 
-- **Shell**: `/bin/sh` and `/bin/bash` are the phone's own shell. It takes bash's options and most of its language.
-- **Commands**: `PATH` is `/bin:/apps/vsh`. The shell runs a command it does not have through `toybox`.
+- **Shell**: `/bin/sh` and `/bin/bash` are the phone's own shell, `phone/vsh`. It takes bash's options and most of its
+  language: functions, arrays with numbers or names, `[[ ]]`, `$(( ))`, `${...}`, here documents, `<(...)`, descriptors
+  above 2, traps, `set -euo pipefail`. It does not know `>(...)`, `<>`, `select`, `coproc` and extended patterns, and says so.
+- **Commands**: `PATH` is `/bin:/apps/vsh`. Each command of toybox has a file there, which any program can start. The
+  shell has `ls`, `grep`, `find`, `xargs` and others built in, as that saves a process; with an option that they do not
+  know, the file of the same name runs.
 - **Network**: programs in `/apps/vsh` have it, with TLS if they bring their own. Programs elsewhere, Python among
   them, do not: VioletOS gives permissions to an app's folder. Names resolve to stand-ins in 198.18.0.0/15; the real
   address is chosen beyond the phone ([network.md](network.md)).
 - **Files**: `/data/vsh` is home and stays. `/tmp` does not. Programs run from `/apps`, `/bin` and `/tmp`, not from `/data`.
-- **Processes**: twelve for the whole phone. A shell command of `fx` takes three: its supervisor, the shell and the
-  program. Apps that were only started in advance make room.
+- **Processes**: twelve for the whole phone, and VioletOS fills eleven with apps it starts in advance. These make room for
+  a program that the shell starts. In the pinned VioletOS they do not for a program started by that one, which then gets
+  `EAGAIN`; a branch changes this (below).
 - **No terminal device.** Programs see pipes, so full-screen programs do not start.
 
 ## fx
@@ -55,7 +61,8 @@ What it took to run, beyond building it:
 | Stops its threads with signals | A signal ends the call a thread waits in: *VioletOS* |
 | Starts itself again as the supervisor of a command | `/proc/self/exe`: *VioletOS* |
 | Finds and ends what a command started | Process groups, sessions, orphans, `/proc/PID` of its own tree: *VioletOS* |
-| Runs commands with the login shell, which must be bash, zsh or sh | `/etc/passwd`, `/bin/bash`, and a shell that speaks bash: *this repository* |
+| Needs three processes for a command: the supervisor, the shell, the program | Apps started in advance make room for any new process: *VioletOS* |
+| Runs commands with the login shell, which must be bash, zsh or sh, and first asks it for its functions, aliases and options | `/etc/passwd`, `/bin/bash`, and a shell that speaks bash: *this repository* |
 | Refuses pages at addresses that are not public | One line less in its list, 198.18.0.0/15: `phone/tools/fx/stand-in-addresses.patch` |
 
 The changes to VioletOS are on its branch `open-runtime-linux-programs`, not yet in the commit this repository pins. With
