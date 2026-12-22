@@ -4,7 +4,7 @@
 use crate::builtins::{BINARY_TESTS, is_unary_test};
 use crate::parse::braces;
 use crate::parse::escape::unescape_text;
-use crate::parse::{Aliases, Change, Condition, Element, Error, Index, List, Missing, Parameter, Part, Target, Word, deeper, is_name, parse_nested, parse_tokens, push, start_at_home};
+use crate::parse::{Aliases, Change, Condition, Element, Error, Index, List, Missing, Parameter, Part, Redirect, Target, Word, deeper, is_name, parse_nested, parse_tokens, push, start_at_home};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
@@ -15,7 +15,9 @@ pub enum Token {
     /// What `((...))` holds.
     Sum(String),
     Operator(&'static str),
-    Redirect(u8, Target),
+    Redirect(Redirect),
+    /// The same with a here-document: its text and end mark as written, and where they begin.
+    Document { redirect: Redirect, source: String, start: usize },
     Newline,
     End,
     /// Here the text stops making sense.
@@ -283,7 +285,7 @@ impl<'a> Lexer<'a> {
         }
         self.skip_blanks();
         if operator == "<" && self.eat("<(") {
-            return Ok(Some(vec![Token::Redirect(fd, Target::Output(self.commands()?))]));
+            return Ok(Some(vec![Token::Redirect(Redirect { fd, to: Target::Output(self.commands()?) })]));
         }
         if self.starts(">(") || (operator == ">" && self.starts("(")) {
             return unsupported(">( )");
@@ -313,38 +315,39 @@ impl<'a> Lexer<'a> {
                 Target::Text(Word::default())
             }
         };
-        let mut out = vec![Token::Redirect(fd, target)];
+        let mut out = vec![Token::Redirect(Redirect { fd, to: target })];
         if both {
-            out.push(Token::Redirect(2, Target::Same(1)));
+            out.push(Token::Redirect(Redirect { fd: 2, to: Target::Same(1) }));
         }
         Ok(Some(out))
     }
 
     fn fill_documents(&mut self, tokens: &mut Tokens) -> Result<(), Error> {
         for (token, mark, quoted, strip) in std::mem::take(&mut self.documents) {
-            let mut body = String::new();
-            loop {
+            let (mut body, start) = (String::new(), self.at);
+            let end = loop {
                 if self.at >= self.text.len() && self.whole {
-                    self.unended = Some(mark);
-                    break;
+                    self.unended = Some(mark.clone());
+                    break self.at;
                 }
                 if self.at >= self.text.len() {
                     self.missing = Some(Missing::Line(mark, strip));
                     return Err(Error::Incomplete);
                 }
-                let end = self.line_end();
-                let line: String = self.text[self.at..end].iter().collect();
+                let (begin, end) = (self.at, self.line_end());
+                let line: String = self.text[begin..end].iter().collect();
                 self.at = (end + 1).min(self.text.len());
                 let line = if strip { line.trim_start_matches('\t') } else { &line };
                 if line == mark {
-                    break;
+                    break begin;
                 }
                 body.push_str(line);
                 body.push('\n');
-            }
+            };
             let word = if quoted { Word(vec![Part::Text { text: body, quoted: true }]) } else { self.unquoted(&body)? };
-            if let Token::Redirect(_, target) = &mut tokens[token].0 {
-                *target = Target::Text(word);
+            if let Token::Redirect(Redirect { fd, .. }) = tokens[token].0 {
+                let source = self.text[start..end].iter().collect::<String>() + &mark;
+                tokens[token].0 = Token::Document { redirect: Redirect { fd, to: Target::Text(word) }, source, start };
             }
         }
         Ok(())
@@ -370,13 +373,16 @@ impl<'a> Lexer<'a> {
     /// `c`, which was just read, and what belongs to it.
     fn piece(&mut self, word: &mut Word, c: char) -> Result<(), Error> {
         match c {
-            '\\' => {
-                let next = self.peek(0).ok_or(Error::Incomplete)?;
-                self.at += 1;
-                if next != '\n' {
-                    push(word, next, true);
+            '\\' => match self.peek(0) {
+                Some(next) => {
+                    self.at += 1;
+                    if next != '\n' {
+                        push(word, next, true);
+                    }
                 }
-            }
+                None if self.whole => push(word, c, true),
+                None => return Err(Error::Incomplete),
+            },
             '\'' => {
                 let length = self.text[self.at..].iter().position(|&c| c == '\'').ok_or(Error::Incomplete)?;
                 let text = self.text[self.at..self.at + length].iter().collect();
@@ -426,6 +432,12 @@ impl<'a> Lexer<'a> {
     /// After a `$`.
     fn dollar(&mut self, word: &mut Word, quoted: bool) -> Result<(), Error> {
         if self.starts("((") && let Some(text) = self.sum()? {
+            word.0.push(Part::Sum { expression: self.nest(|lexer| lexer.unquoted(&text))?, quoted });
+        } else if self.eat("[") {
+            // The same as it was written before `$((...))`.
+            let start = self.at;
+            self.skip_to('[', ']')?;
+            let text: String = self.text[start..self.at - 1].iter().collect();
             word.0.push(Part::Sum { expression: self.nest(|lexer| lexer.unquoted(&text))?, quoted });
         } else if self.eat("(") {
             word.0.push(Part::Command { list: self.commands()?, quoted });
@@ -567,7 +579,7 @@ impl<'a> Lexer<'a> {
     fn sum(&mut self) -> Result<Option<String>, Error> {
         let start = self.at;
         self.at += 2;
-        self.skip_to_parenthesis()?;
+        self.skip_to('(', ')')?;
         let text = self.text[start + 2..self.at - 1].iter().collect();
         if self.eat(")") {
             return Ok(Some(text));
@@ -576,15 +588,15 @@ impl<'a> Lexer<'a> {
         Ok(None)
     }
 
-    /// Past the `)` that closes the `(` before the position.
-    fn skip_to_parenthesis(&mut self) -> Result<(), Error> {
+    /// Past the `)` that closes the `(` before the position, or another two that belong together.
+    fn skip_to(&mut self, open: char, close: char) -> Result<(), Error> {
         let mut depth = 1;
         while let Some(c) = self.peek(0) {
             self.at += 1;
             match c {
-                '(' => depth += 1,
-                ')' if depth == 1 => return Ok(()),
-                ')' => depth -= 1,
+                c if c == open => depth += 1,
+                c if c == close && depth == 1 => return Ok(()),
+                c if c == close => depth -= 1,
                 '\\' | '\'' | '"' => self.piece(&mut Word::default(), c)?,
                 _ => {}
             }

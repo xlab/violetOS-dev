@@ -597,7 +597,9 @@ impl Shell {
             if !may_be_complete {
                 continue;
             }
-            match parse_begun(line, text.strip_suffix('\n').unwrap_or(&text), read.is_empty(), self.known_aliases()) {
+            // After a `\` the end of the line is no end, whether more follows or not.
+            let whole = text.strip_suffix('\n').filter(|text| !text.ends_with('\\')).unwrap_or(&text);
+            match parse_begun(line, whole, read.is_empty(), self.known_aliases()) {
                 Ok(list) if !self.options.noexec => drop(self.before(true, |shell| shell.run_lines(&list, io))),
                 Ok(_) => {}
                 Err((Error::Incomplete, waits_for)) if !read.is_empty() => {
@@ -1345,6 +1347,7 @@ mod tests {
         check("variables", &[
             ("a='x  y'; echo $a \"$a\" '$a' ${a}z ${b:-no thing} \\$a", 0, "x y x  y $a x yz no thing $a\n"),
             ("e=; echo \"$e\" $e | wc -c", 0, "1\n"),
+            ("i=3 c=(1 2); echo $[i+1] \"$[ (1+2)*$i ]\" a$[c[1]]b '$[1]'", 0, "4 9 a2b $[1]\n"),
             ("printf '[%s]' a\"\" '' $e \"$e\" b", 0, "[a][][][b]"),
             ("a=1 env | grep ^a=; echo $a", 0, "a=1\nx y\n"),
             ("export a=2; env | grep ^a=", 0, "a=2\n"),
@@ -1565,9 +1568,11 @@ mod tests {
             ("echo a; echo b\necho c; fi\necho d", 2, "a\nb\nunexpected fi\n"),
             ("echo a\nselect x in y; do z; done\necho b", 2, "a\nselect is not supported\n"),
             ("echo a\necho 'b", 2, "a\nthe line is not complete\n"),
+            ("printf 'echo a\\\\\\n' > s; sh s; sh < s; sh -c 'echo b \\'; printf 'echo c\\\\' | sh; echo d \\", 0, "a\na\nb \\\nc\\\nd \\\n"),
             ("if true; then\n  echo a; exit 3\nfi\n)) 'x `${", 3, "a\n"),
             ("alias hi='echo no'\nhi; shopt -s expand_aliases\nunalias hi", 0, "hi: not found\n"),
             ("alias hi='echo hello'\nhi you; alias hi='echo again'; hi you\nhi; f() { echo f; }\nf; unalias hi\nhi", 127, "hello you\nhello you\nagain\nf\nhi: not found\n"),
+            ("alias s='command ' l='echo listed' x='X=1 ' e='/usr/bin/env ' n=s\ns l; s s l l; x e | grep ^X=; s \\l; n l", 0, "listed\nlisted l\nX=1\nlisted\nl: not found\n"),
             ("alias two='echo 1\necho 2'; echo 0\ntwo; echo 3\necho 4", 0, "0\n1\n2\n3\n4\n"),
             ("eval 'echo a\nfi\necho b'; echo $?; false; eval ''; echo $?; false; eval '# nothing'; echo $?; false; eval 'echo $?\n\n'", 0, "a\n2\n0\n0\n1\nunexpected fi\n"),
             ("printf 'echo a\\nreturn 4\\n)))' > s; . ./s; echo $?; printf 'x=1\\n)))\\nx=2' > s; . ./s; echo $? $x; sh s; echo $?", 0, "a\n4\n2 1\n2\nunexpected )\nunexpected )\n"),
@@ -1718,6 +1723,8 @@ mod tests {
     fn looking_at_the_shell_itself() {
         check("itself", &[
             ("f() { echo hi; } # text\nunset -f nothing; declare -f f; declare -F; declare -F f; compgen -A function; declare -f g", 1, "f() { echo hi; } # text\ndeclare -f f\nf\nf\n"),
+            ("f() { cat <<X; }; g() { cat <<A; cat <<-'B'; }; cat <<Z\nx $1\nX\na\nA\n\tb $1\n\tB\nz\nZ\nd=$(declare -f); unset -f f g; eval \"$d\"; f 1; g; declare -f f", 0,
+                "z\nx 1\na\nb $1\nf() { cat <<X; }\nx $1\nX\n"),
             ("unalias -a; alias a='b c'; alias -p; compgen -a; \\builtin eval -- 'echo $1' $((1+1))", 0, "alias a='b c'\na\n2\n"),
             ("shopt -p nullglob globasciiranges; shopt -s nullglob; shopt -p nullglob; trap - DEBUG; set +x +v", 0, "shopt -u nullglob\nshopt -s globasciiranges\nshopt -s nullglob\n"),
             ("env -i A=1 env -0 | tr '\\0' ,; /usr/local/bin/pwd > /dev/null && echo is; ((BASH_VERSINFO[0] > 3)) && echo new", 0, "A=1,is\nnew\n"),

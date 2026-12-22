@@ -332,7 +332,7 @@ fn unexpected(token: &Token) -> Error {
         Token::Wrong(error) => return error.clone(),
         Token::Newline => "unexpected end of line".into(),
         Token::Operator(text) => format!("unexpected {text}"),
-        Token::Redirect(..) => "unexpected redirect".into(),
+        Token::Redirect(_) | Token::Document { .. } => "unexpected redirect".into(),
         Token::Word(word) => format!("unexpected {}", word.plain().unwrap_or("word")),
         Token::Array { name, .. } => format!("unexpected {name}=( )"),
         Token::Condition(_) => "unexpected [[".into(),
@@ -592,7 +592,7 @@ impl<'a> Parser<'a, '_> {
             return Ok(Command { body: function, redirects: Vec::new() });
         }
         self.expanded.clear();
-        self.replace_alias()?;
+        self.replace_aliases()?;
         let outermost = self.closing.is_none();
         if outermost {
             self.closing = match self.peek() {
@@ -641,16 +641,16 @@ impl<'a> Parser<'a, '_> {
             self.closing = None;
         }
         let mut redirects = Vec::new();
-        while let Token::Redirect(fd, to) = self.peek().clone() {
+        while let Token::Redirect(redirect) | Token::Document { redirect, .. } = self.peek().clone() {
             self.at += 1;
-            redirects.push(Redirect { fd, to });
+            redirects.push(redirect);
         }
         Ok(Command { body, redirects })
     }
 
     /// `name() { ...; }` or `function name { ...; }`
     fn function(&mut self) -> Result<Option<Body>, Error> {
-        let start = self.tokens[self.at].1;
+        let (first, start) = (self.at, self.tokens[self.at].1);
         let keyword = self.keyword("function");
         let Token::Word(word) = self.peek() else {
             return if keyword { Err(unexpected(self.peek())) } else { Ok(None) };
@@ -667,7 +667,17 @@ impl<'a> Parser<'a, '_> {
         if matches!(body.body, Body::Simple(_) | Body::Function { .. }) {
             return Err(Error::Syntax(format!("{name}() needs {{ }} around its commands")));
         }
-        let text = self.text[start..self.tokens[self.at].1.clamp(start, self.text.len())].iter().collect::<String>().trim().to_string();
+        let end = self.tokens[self.at].1.clamp(start, self.text.len());
+        let mut text = self.text[start..end].iter().collect::<String>().trim().to_string();
+        // `f() { cat <<E; }`: the here-document begins only after the function.
+        for (token, _) in &self.tokens[first..self.at] {
+            if let Token::Document { source, start, .. } = token
+                && *start > end
+            {
+                text += "\n";
+                text += source;
+            }
+        }
         Ok(Some(Body::Function { name, function: Arc::new(Function { body, text }) }))
     }
 
@@ -764,7 +774,7 @@ impl<'a> Parser<'a, '_> {
             let first = simple.words.is_empty();
             let declares = simple.words.first().and_then(Word::plain).is_some_and(|name| DECLARING.contains(&name));
             match self.peek().clone() {
-                Token::Redirect(fd, to) => redirects.push(Redirect { fd, to }),
+                Token::Redirect(redirect) | Token::Document { redirect, .. } => redirects.push(redirect),
                 Token::Array { name, append, values } if first => {
                     simple.assignments.push(Assignment { name, index: None, append, value: Value::Array(values) });
                 }
@@ -787,7 +797,7 @@ impl<'a> Parser<'a, '_> {
             }
             self.at += 1;
             if simple.words.is_empty() {
-                self.replace_alias()?;
+                self.replace_aliases()?;
             }
         }
         if simple == Simple::default() && redirects.is_empty() {
@@ -796,9 +806,23 @@ impl<'a> Parser<'a, '_> {
         Ok(Command { body: Body::Simple(simple), redirects })
     }
 
-    /// The next word begins a command: its alias takes its place, as text.
-    fn replace_alias(&mut self) -> Result<(), Error> {
-        while let (Token::Word(word), start) = &self.tokens[self.at] {
+    /// The next word begins a command.
+    fn replace_aliases(&mut self) -> Result<(), Error> {
+        let mut at = Some(self.at);
+        while let Some(word) = at {
+            at = self.replace_alias(word)?;
+            if at.is_some() {
+                self.expanded.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// The word's alias takes its place, as text. After one that ends with a blank the next word, which is given back,
+    /// may be one too: `alias sudo='sudo '`.
+    fn replace_alias(&mut self, at: usize) -> Result<Option<usize>, Error> {
+        let mut next = None;
+        while let (Token::Word(word), start) = &self.tokens[at] {
             let Some(name) = word.plain().filter(|name| !self.expanded.iter().any(|done| done == name)) else { break };
             let Some(alias) = self.aliases.get(name) else { break };
             self.expanded.push(name.to_string());
@@ -809,9 +833,13 @@ impl<'a> Parser<'a, '_> {
             self.holds(lexer.nested)?;
             tokens.pop();
             tokens.iter_mut().for_each(|token| token.1 = start);
-            self.tokens.splice(self.at..=self.at, tokens);
+            next = next.map(|next| next + tokens.len() - 1);
+            if !tokens.is_empty() && matches!(alias.last(), Some(' ' | '\t')) {
+                next = Some(at + tokens.len());
+            }
+            self.tokens.splice(at..=at, tokens);
         }
-        Ok(())
+        Ok(next)
     }
 }
 
