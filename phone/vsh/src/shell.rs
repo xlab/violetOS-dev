@@ -23,7 +23,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 use timing::Clock;
 use variables::{Elements, Key, SPACES, Variable};
 
@@ -405,6 +405,8 @@ pub struct Shell {
     pub promised: BTreeSet<String>,
     /// When `$SECONDS` was 0.
     pub started: Instant,
+    /// When this shell started: `printf '%(%T)T' -2`
+    pub born: SystemTime,
     /// What `<(...)` wrote for the commands that run now.
     files: Vec<PathBuf>,
     family: Family,
@@ -448,6 +450,7 @@ impl Shell {
             folders: Vec::new(),
             promised: BTreeSet::new(),
             started: Instant::now(),
+            born: SystemTime::now(),
             files: Vec::new(),
             family: Family::default(),
             processes: vec![std::process::id() as i32],

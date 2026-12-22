@@ -1,10 +1,12 @@
 //! `printf` and `echo`.
 
+use super::session::time_text;
 use super::{Call, usage};
 use crate::bytes::{byte, decode, encode};
 use crate::parse::escape::{quote, unescape, unescape_echo, unescape_value};
 use std::ffi::CString;
 use std::io::{self, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn echo(call: &mut Call) -> io::Result<i32> {
     let is_flags = |arg: &&String| arg.strip_prefix('-').is_some_and(|letters| !letters.is_empty() && letters.chars().all(|c| "neE".contains(c)));
@@ -32,12 +34,12 @@ pub fn printf(call: &mut Call) -> io::Result<i32> {
     let mut out = Vec::new();
     loop {
         let before = values.len();
-        let ended = format_once(call, format, &mut values, &mut out)?;
+        let ended = format_once(call, format, &mut values, &mut out);
         if name.is_none() {
             call.out.write_all(&std::mem::take(&mut out))?;
         }
         // The format again for the values it has not used.
-        if ended || values.is_empty() || values.len() == before {
+        if ended? || values.is_empty() || values.len() == before {
             break;
         }
     }
@@ -64,10 +66,10 @@ fn format_once(call: &mut Call, format: &str, values: &mut &[String], out: &mut 
             *values = more;
             Some(value.as_str())
         };
-        let length = rest.find(|c| !"-+ #0123456789.*".contains(c)).ok_or_else(|| usage("% at the end"))?;
+        let length = rest.find(|c| !"-+ #'0123456789.*".contains(c)).ok_or_else(|| usage("% at the end"))?;
         let mut spec = rest[..length].to_string();
         while let Some(at) = spec.find('*') {
-            spec.replace_range(at..=at, &integer(call, next().unwrap_or("0")).to_string());
+            spec.replace_range(at..=at, &integer(call, next().unwrap_or("0"), i32::MAX.into()).to_string());
         }
         // The length of a number in C, as in `%ld`, says nothing here.
         rest = rest[length..].trim_start_matches(['h', 'l', 'L', 'j', 'z', 't']);
@@ -75,7 +77,10 @@ fn format_once(call: &mut Call, format: &str, values: &mut &[String], out: &mut 
         rest = &rest[kind.len_utf8()..];
         match kind {
             '%' => out.push(b'%'),
-            'd' | 'i' | 'u' | 'x' | 'X' | 'o' => out.extend(formatted(&format!("%{spec}ll{kind}"), Number::Integer(integer(call, next().unwrap_or("0"))))),
+            'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
+                let most = if matches!(kind, 'd' | 'i') { i64::MAX.into() } else { u64::MAX.into() };
+                out.extend(formatted(&format!("%{spec}ll{kind}"), Number::Integer(integer(call, next().unwrap_or("0"), most))));
+            }
             'f' | 'F' | 'e' | 'E' | 'g' | 'G' => out.extend(formatted(&format!("%{spec}{kind}"), Number::Float(float(call, next().unwrap_or("0"))))),
             's' | 'b' | 'q' | 'c' => {
                 let value = next().unwrap_or("");
@@ -89,6 +94,18 @@ fn format_once(call: &mut Call, format: &str, values: &mut &[String], out: &mut 
                 if ended {
                     return Ok(true);
                 }
+            }
+            '(' if let Some((wanted, after)) = rest.split_once(")T") => {
+                rest = after;
+                let since_1970 = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                let seconds = match next().unwrap_or("-1") {
+                    "-1" => since_1970(SystemTime::now()),
+                    "-2" => since_1970(call.shell.born),
+                    seconds => integer(call, seconds, i64::MAX.into()),
+                };
+                let zone = call.shell.get("TZ").unwrap_or("UTC0");
+                let time = time_text(seconds, if wanted.is_empty() { "%X" } else { wanted }, zone);
+                pad(&spec, &encode(&time), out)?;
             }
             other => return Err(usage(&format!("no format %{other}"))),
         }
@@ -108,7 +125,7 @@ fn pad(spec: &str, text: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         _ => text,
     };
     let count = std::str::from_utf8(text).map_or(text.len(), |text| text.chars().count());
-    let fill = width.trim_start_matches(['-', '0', '+', ' ', '#']).parse().unwrap_or(0usize).saturating_sub(count);
+    let fill = width.trim_start_matches(['-', '0', '+', ' ', '#', '\'']).parse().unwrap_or(0usize).saturating_sub(count);
     let blanks = " ".repeat(fill);
     if width.starts_with('-') {
         out.extend_from_slice(text);
@@ -120,34 +137,41 @@ fn pad(spec: &str, text: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
-/// A number, `0x1f`, `017`, or `'A` for a character's. Another text is a mistake, and 0.
-fn integer(call: &mut Call, text: &str) -> i64 {
+/// A number, `0x1f`, `017`, or `'A` for a character's. Of a text that only begins with one that is taken, and it is a
+/// mistake.
+fn integer(call: &mut Call, text: &str, most: i128) -> i64 {
     if let Some(quoted) = text.strip_prefix(['\'', '"']) {
-        return quoted.chars().next().map_or(0, |c| byte(c).map_or(c as i64, i64::from));
+        return character(quoted);
     }
-    let digits = text.trim().trim_start_matches(['-', '+']);
-    let value = if let Some(digits) = digits.strip_prefix("0x").or(digits.strip_prefix("0X")) {
-        i64::from_str_radix(digits, 16).ok()
-    } else if digits.len() > 1 && digits.starts_with('0') {
-        i64::from_str_radix(digits, 8).ok()
-    } else if digits.is_empty() && text.is_empty() {
-        Some(0)
-    } else {
-        digits.parse().ok()
-    };
-    if value.is_none() {
+    let start = text.trim_start();
+    let digits = start.strip_prefix(['-', '+']).unwrap_or(start);
+    let hex = digits.strip_prefix("0x").or(digits.strip_prefix("0X")).filter(|digits| digits.starts_with(|c: char| c.is_ascii_hexdigit()));
+    let (digits, base) = hex.map_or((digits, if digits.starts_with('0') { 8 } else { 10 }), |digits| (digits, 16));
+    let (number, rest) = digits.split_at(digits.find(|c: char| !c.is_digit(base)).unwrap_or(digits.len()));
+    let value = number.chars().filter_map(|c| c.to_digit(base)).fold(0i128, |value, digit| value.saturating_mul(base.into()).saturating_add(digit.into()));
+    let value = if start.starts_with('-') { -value } else { value };
+    let near = value.clamp(i64::MIN.into(), most);
+    if !text.is_empty() && (number.is_empty() || !rest.is_empty() || near != value) {
         call.complain(&format!("{text} is not a whole number"));
     }
-    let value = value.unwrap_or(0);
-    if text.trim().starts_with('-') { -value } else { value }
+    near as i64
+}
+
+fn character(text: &str) -> i64 {
+    text.chars().next().map_or(0, |c| byte(c).map_or(c as i64, i64::from))
 }
 
 fn float(call: &mut Call, text: &str) -> f64 {
-    let value = if text.is_empty() { Ok(0.0) } else { text.trim().parse() };
-    if value.is_err() {
+    if let Some(quoted) = text.strip_prefix(['\'', '"']) {
+        return character(quoted) as f64;
+    }
+    let start = CString::new(encode(text)).unwrap_or_default();
+    let mut end = std::ptr::null_mut();
+    let value = unsafe { libc::strtod(start.as_ptr(), &mut end) };
+    if !text.is_empty() && (end.cast_const() == start.as_ptr() || unsafe { *end } != 0) {
         call.complain(&format!("{text} is not a number"));
     }
-    value.unwrap_or(0.0)
+    value
 }
 
 enum Number {
