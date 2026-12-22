@@ -24,7 +24,7 @@ impl Shell {
         let mut out = Vec::new();
         for word in words {
             let mut fields = Fields { all: Vec::new(), last: Last::Closed, separators: self.get("IFS").unwrap_or(SPACES).into() };
-            self.fields(word, &mut fields, io)?;
+            self.fields(word, false, &mut fields, io)?;
             for field in fields.all {
                 let is_pattern = !self.options.noglob && glob::is_pattern(&field);
                 let names = if is_pattern { glob::expand(&field, &self.cwd, &self.options) } else { Vec::new() };
@@ -74,14 +74,16 @@ impl Shell {
         Ok(())
     }
 
-    fn fields(&mut self, word: &Word, fields: &mut Fields, io: &Streams) -> Result<(), String> {
+    /// `inside`: the word stands in a `${name:-word}` without quotes, so that what is written there is split too.
+    fn fields(&mut self, word: &Word, inside: bool, fields: &mut Fields, io: &Streams) -> Result<(), String> {
         for part in &word.0 {
             match part {
+                Part::Text { text, quoted: false } if inside => fields.split(text),
                 Part::Text { text, quoted } if *quoted || !text.is_empty() => fields.add(text, *quoted),
                 Part::Text { .. } => {}
                 Part::Variable { parameter, quoted } => match self.parameter(parameter, io)? {
                     Found::Word(word) if *quoted && word.0.is_empty() => fields.add("", true),
-                    Found::Word(word) => self.fields(word, fields, io)?,
+                    Found::Word(word) => self.fields(word, true, fields, io)?,
                     Found::Values(values) if *quoted && parameter.index != Some(Index::Each) => fields.add(&self.join(parameter, &values), true),
                     Found::Values(values) => {
                         for (i, value) in values.iter().enumerate() {

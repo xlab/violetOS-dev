@@ -872,6 +872,17 @@ mod tests {
         ]);
     }
 
+    /// The word of `${name:-word}` is split like a value, but for what is quoted in it.
+    #[test]
+    fn words_for_a_missing_value() {
+        check("missing", &[
+            ("for f in ${NO:-a.c b.c}; do echo $f; done; p=/usr; printf '[%s]' ${p:+--prefix \"$p\"} ${NO-c d}", 0, "a.c\nb.c\n[--prefix][/usr][c][d]"),
+            ("printf '[%s]' x${NO:-a \"b  c\" 'd  '\\ e }y ${NO:-${NO:-1 2}} \"${NO:-a  b}\" ${NO:-\"\"} ${NO:-}", 0, "[xa][b  c][d   e][y][1][2][a  b][]"),
+            ("touch 1.z 2.z; echo ${NO:-*.z '*.z'}; v=${NO:-a  b}; echo \"$v\"; export w=${NO:-a  b}; echo \"$w\"", 0, "1.z 2.z *.z\na  b\na  b\n"),
+            ("IFS=:; printf '[%s]' ${NO:-a:b c}; unset IFS", 0, "[a][b c]"),
+        ]);
+    }
+
     #[test]
     fn control() {
         check("control", &[
