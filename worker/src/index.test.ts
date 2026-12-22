@@ -107,6 +107,7 @@ describe('the Durable Object', () => {
       setInactivityTimeout: async () => {},
       getTcpPort: () => ({
         async fetch(to: string | Request) {
+          if (new URL(typeof to === 'string' ? to : to.url).protocol !== 'http:') throw new Error('Connecting to a container using HTTPS is not currently supported');
           if (!container.running || !container.answers) throw new Error('connection refused');
           if (to === 'http://tunnel/status') return Response.json(container.status);
           did.push('connect');

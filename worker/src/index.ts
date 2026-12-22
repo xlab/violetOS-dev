@@ -19,11 +19,15 @@ export class Tunnel extends DurableObject<Env> {
   /** Settled while the container answers, as far as this object knows. */
   #ready: Promise<void> | null = null;
 
-  async fetch(request: Request): Promise<Response> {
+  async fetch(outer: Request): Promise<Response> {
     const container = this.#container;
+    const url = new URL(outer.url);
+    // Cloudflare refuses https to a container; the way there is private anyway.
+    url.protocol = 'http:';
+    const request = new Request(url, outer);
     for (let attempt = 1; ; attempt++) {
       if (!container.running) this.#ready = null;
-      this.#ready ??= this.#start(new URL(request.url).hostname);
+      this.#ready ??= this.#start(url.hostname);
       try {
         await this.#ready;
         // The socket is passed on as it is. Taking it with accept() would read it as fast as it comes, whether the

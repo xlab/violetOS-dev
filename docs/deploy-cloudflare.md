@@ -63,6 +63,7 @@ node scripts/publish-pack.mjs --upload  # to R2; takes the two variables above
 VITE_PACKS_BASE_URL=https://cdn.example.com/packs VITE_TUNNEL_URL=wss://net.example.com/tcp make build
 make deploy-site
 scripts/check-site.sh https://example.com https://cdn.example.com/packs
+scripts/check-net.sh https://net.example.com https://example.com
 ```
 
 Only an image built from source is published, never the one out of the Mac app.

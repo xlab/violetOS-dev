@@ -31,12 +31,8 @@ jobs:
       - name: Deploy the Worker and its container
         working-directory: worker
         run: pnpm install --frozen-lockfile && pnpm run deploy
-      - name: Ask it
-        # The first deployment makes the name. Cloudflare's resolver knows it at once; the runner's may remember for half an
-        # hour that it did not exist.
-        run: >-
-          curl -sS --fail --retry 12 --retry-delay 10 --retry-all-errors
-          --doh-url https://cloudflare-dns.com/dns-query https://net.violetos.dev/health
+      - name: Open a connection through it
+        run: scripts/check-net.sh https://net.violetos.dev https://violetos.dev
 
   site:
     name: violetos.dev
