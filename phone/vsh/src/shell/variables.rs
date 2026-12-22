@@ -201,7 +201,7 @@ impl Shell {
     /// An index below zero counts from the end.
     pub fn place(&self, name: &str, index: i64) -> Key {
         let end = if index < 0 { self.array(name).map_or(0, |array| end(&array)) as i64 } else { 0 };
-        usize::try_from(end + index).map_or(Key::Nowhere, Key::Number)
+        usize::try_from(end.saturating_add(index)).map_or(Key::Nowhere, Key::Number)
     }
 
     /// `NAME=(...)`, or `+=`, even if it is readonly: `readonly a=(x)` made it that before.
@@ -226,7 +226,7 @@ impl Shell {
                 None => Key::Number(next),
             };
             if let Key::Number(number) = key {
-                next = number + 1;
+                next = number.saturating_add(1);
             }
             self.put(name, Some(key), value)?;
         }
@@ -393,7 +393,7 @@ fn first(named: bool) -> Key {
 
 /// The number after the last.
 fn end(array: &Array) -> usize {
-    if let Some((Key::Number(last), _)) = array.last_key_value() { last + 1 } else { 0 }
+    if let Some((Key::Number(last), _)) = array.last_key_value() { last.saturating_add(1) } else { 0 }
 }
 
 fn numbered(values: Vec<String>) -> Option<Arc<Array>> {

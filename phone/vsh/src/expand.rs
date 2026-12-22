@@ -187,9 +187,6 @@ impl Shell {
             _ if *through => vec![self.referred(name)?.into_owned()],
             _ => self.element(name, key.as_ref()).into_iter().collect(),
         };
-        if let Some(Change::As(how @ ('A' | 'a'))) = change {
-            return Ok(Found::Values(self.told(name, many, values, *how == 'a')));
-        }
         if let Some(Change::Default { operator, or_empty, word }) = change {
             let missing = values.is_empty() || (*or_empty && values.iter().all(String::is_empty));
             match (operator, missing) {
@@ -209,6 +206,9 @@ impl Shell {
         }
         if values.is_empty() && !many && self.options.nounset {
             return Err(self.unbound(name));
+        }
+        if let Some(Change::As(how @ ('A' | 'a'))) = change {
+            return Ok(Found::Values(self.told(name, many, values, *how == 'a')));
         }
         match change {
             None | Some(Change::Default { .. } | Change::Keys | Change::Names | Change::Unknown(_)) => {}

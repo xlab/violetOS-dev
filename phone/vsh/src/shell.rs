@@ -1664,6 +1664,7 @@ mod tests {
             ("r='('; { [[ x =~ $r ]]; echo $?; [[ ! x =~ $r || a ]]; echo $?; [[ a && x =~ $r ]]; echo $?; } 2> /dev/null", 0, "2\n0\n2\n"),
             ("[[ $((1/0)) = 0 ]]; echo no", 1, "1/0: division by zero\n"),
             ("set -u; [[ nope -eq 0 ]]; echo no", 1, "nope: unbound variable\n"),
+            ("set -u; echo ${nope@A}; echo no", 1, "nope: unbound variable\n"),
         ]);
     }
 
@@ -1859,6 +1860,7 @@ mod tests {
             ("f() { local -A in=([k]=v); echo ${in[k]}; }; f; echo ${in-gone}", 0, "v\ngone\n"),
             ("a=([3]=c [1]=a d); echo ${!a[@]} ${a[-1]} ${a[a[1]=3]}; a[-9]=x", 1, "1 2 3 c c\na: no such index\n"),
             ("readonly r=(p q); echo ${r[1]}; r[0]=x", 1, "q\nr is readonly\n"),
+            ("e[9223372036854775807]=1; e+=(x); echo ${#e[@]} ${e[-1]-none}; set -- ${e[@]}; echo $#", 0, "2 none\n2\n"),
             ("for ((i = 0; i < 20000; i++)); do b[${#b[@]}]=$i; done; echo ${#b[@]} ${#b[*]} ${#none[@]}; set a b; echo ${#@}", 0, "20000 20000 0\n2\n"),
         ]);
     }
