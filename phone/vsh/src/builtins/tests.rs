@@ -258,6 +258,7 @@ fn as_bash_has_it() {
         ("(exec -a other sh -c 'echo $0'); (exec -a other /usr/bin/env echo $?); exec -a", 1, "other\n0\nexec: -a needs a value\n"),
         ("printf '%b|' '\\101' '\\1010'; echo -e '\\101 \\0101'; printf '%ld %5.1lf %zu\\n' 1 4.5 6", 0, "A|A0|\\101 A\n1   4.5 6\n"),
         ("set -e; set -o | grep -E '^(errexit|xtrace)'; set +o | grep errexit; eval \"$(set +o)\"; echo $-; set -u; eval \"$(set +o)\"; echo $-", 0, "errexit        \ton\nxtrace         \toff\nset -o errexit\nhB\nhuB\n"),
+        ("tty; tty -s; echo $?; echo | tty", 1, "not a tty\n1\nnot a tty\n"),
         ("[ $BASHPID = $$ ]; echo $?; ([ $BASHPID = $$ ]; echo $?)", 0, "0\n1\n"),
         ("mkdir -p sub; cd sub; echo 'basename $PWD' > ../where; chmod +x ../where; ../where; sh ../where; sh -c 'basename $PWD'; env | grep -c ^PWD=.*/sub$", 0, "sub\nsub\nsub\n1\n"),
         ("if false; then ${x!}; ${x@Z}; fi; echo ${x@Z}\necho on; echo \"${x!\"}\"}\"", 1, "on\n${x@Z} is not supported\n${x!\"}\"} is not supported\n"),

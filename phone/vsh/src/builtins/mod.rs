@@ -52,7 +52,7 @@ pub fn names() -> impl Iterator<Item = &'static str> {
 
 /// Whether bash runs it inside itself too, and not as a program.
 fn is_of_the_shell(name: &str) -> bool {
-    let programs = ["env", "sh", "which", "sleep", "date", "uname", "hostname", "uptime", "id", "clear", "reset"];
+    let programs = ["env", "sh", "which", "sleep", "date", "uname", "hostname", "uptime", "id", "tty", "clear", "reset"];
     session::BUILTINS.iter().chain(script::BUILTINS).any(|builtin| builtin.name == name) && !programs.contains(&name)
 }
 

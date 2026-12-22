@@ -46,6 +46,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "hostname", usage: "[-s]", run: hostname },
     Builtin { name: "uptime", usage: "[-p]", run: uptime },
     Builtin { name: "id", usage: "[-u | -g]", run: id },
+    Builtin { name: "tty", usage: "[-s]  whether somebody types what it would read", run: tty },
     Builtin { name: "jobs", usage: "[-p] [%JOB]..  commands started with &; $! is the last", run: jobs },
     Builtin { name: "wait", usage: "[%JOB | PID]..  until they end", run: wait },
     Builtin { name: "kill", usage: "[-SIGNAL | -s SIGNAL] PID | %JOB ..  0: this script and its jobs", run: kill },
@@ -522,6 +523,16 @@ fn uptime(call: &mut Call) -> io::Result<i32> {
     }
     writeln!(call.out, "up {}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)?;
     Ok(0)
+}
+
+fn tty(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("s", "")?;
+    let is_pane = matches!(call.io.input, Input::Tty(_));
+    if !options.has('s') {
+        // A pane is no file. This name is the one that programs have for wherever they are.
+        writeln!(call.out, "{}", if is_pane { "/dev/tty" } else { "not a tty" })?;
+    }
+    Ok(!is_pane as i32)
 }
 
 fn id(call: &mut Call) -> io::Result<i32> {
