@@ -73,7 +73,7 @@ def plan(bundle: Path):
     if (bundle / "manifest.json").exists():
         pack = json.loads((bundle / "manifest.json").read_text())
         return pack["cores"], pack["entry"], [(bundle / image["file"], image["addr"]) for image in pack["images"]]
-    source = json.loads((bundle / "qemu64.json").read_text())
+    source = json.loads((bundle / "tinyarm64.json").read_text())
     return source["cores"], source["entry"], [(bundle / source["image"], source["load"]), (bundle / "initfs.cpio", 0x4a00_0000)]
 
 
@@ -389,10 +389,10 @@ class Machine:
 
 def arguments(description=__doc__):
     """The options every script that boots the phone has."""
-    packed = ROOT / "packs/violetos"
+    folders = [ROOT / "packs" / name for name in ("violetos", "source/built", "source/app-bundle")]
     parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--state", default=str(ROOT / "packs/native"))
-    parser.add_argument("--bundle", default=str(packed if (packed / "manifest.json").exists() else ROOT / "packs/source/app-bundle"))
+    parser.add_argument("--bundle", default=str(next((f for f in folders if (f / "initfs.cpio").exists()), folders[0])))
     checkout = Path(os.environ.get("TINYARM_DIR") or ROOT / "vendor/tinyarm")
     parser.add_argument("--tinyarm", default=str(checkout / "zig-out/bin/tinyarm"))
     parser.add_argument("--tinyarm-arg", action="append", default=[])

@@ -1,17 +1,22 @@
 #!/usr/bin/env node
 /** Makes packs/violetos, what the web app and scripts/native.py boot, from the
- *  prebuilt image in packs/source/app-bundle and the shell scripts/build-vsh.sh
- *  built. qemu64.bin stays as it is; the shell goes into initfs.cpio.
+ *  phone's image and the shell scripts/build-vsh.sh built. tinyarm64.bin stays
+ *  as it is; the shell goes into initfs.cpio.
  *
  *    node scripts/pack.mjs
  */
 import {createHash} from 'node:crypto';
-import {linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {join, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-export const SOURCE = join(ROOT, 'packs/source/app-bundle');
+/** The image scripts/build-image.sh built or, without one, the copy that
+ *  `make source` took out of Violet Agent for Mac. image/finish.py wrote both. */
+const SOURCES = ['built', 'app-bundle'].map(name => join(ROOT, 'packs/source', name));
+export const SOURCE = SOURCES.find(folder => existsSync(join(folder, 'source.json'))) ?? SOURCES[0];
+/** The licenses of what is in the image. The app's copy has none. */
+const NOTICES = 'THIRD_PARTY_NOTICES.txt';
 export const SHELL = join(ROOT, 'phone/vsh/target/aarch64-unknown-linux-musl/release/vsh');
 const OUT = join(ROOT, 'packs/violetos');
 
@@ -113,35 +118,30 @@ function readShell() {
 }
 
 function pack() {
+  if (!existsSync(join(SOURCE, 'source.json'))) throw new Error('no image in packs/source: run make image (or make source)');
   const json = name => JSON.parse(readFileSync(join(SOURCE, name), 'utf8'));
-  const plan = json('qemu64.json');
-  const bundle = json('app-manifest.json');
-  const kernel = readFileSync(join(SOURCE, plan.image));
-  const initfs = readFileSync(join(SOURCE, 'initfs.cpio'));
-  for (const [name, bytes, expected] of [
-    [plan.image, kernel, bundle.sha256.image],
-    ['initfs.cpio', initfs, bundle.sha256.initfs],
-  ]) {
-    if (sha256(bytes) !== expected) throw new Error(`${join(SOURCE, name)} is not the file app-manifest.json names`);
-  }
-  let commit;
-  for (const {name, start, end} of entries(initfs)) {
-    if (name === 'etc/violet-commit') commit = initfs.toString('utf8', start, end).trim();
-  }
+  const plan = json('tinyarm64.json');
+  const {name, version, commit, arch, board, sha256: sums} = json('source.json');
+  const [kernel, initfs] = [plan.image, 'initfs.cpio'].map(file => {
+    const bytes = readFileSync(join(SOURCE, file));
+    if (sha256(bytes) !== sums[file]) throw new Error(`${join(SOURCE, file)} is not the file source.json names`);
+    return bytes;
+  });
   const packed = addShell(initfs, readShell());
 
   const image = (file, addr, bytes) => ({file, addr, size: bytes.length, sha256: sha256(bytes)});
   const manifest = {
     version: 1,
-    os: {name: 'VioletOS', version: bundle.imageVersion, commit, arch: bundle.arch, board: bundle.board},
+    os: {name, version, commit, arch, board},
     cores: plan.cores,
     entry: plan.entry,
-    images: [image('qemu64.bin', plan.load, kernel), image('initfs.cpio', INITFS_ADDR, packed)],
+    images: [image(plan.image, plan.load, kernel), image('initfs.cpio', INITFS_ADDR, packed)],
     shell: true,
   };
 
   // Built beside the old pack and renamed, so that nothing reads half a file.
   mkdirSync(OUT, {recursive: true});
+  const old = new Set(readdirSync(OUT));
   const put = (name, write) => {
     const fresh = join(OUT, `.${name}.${process.pid}`);
     rmSync(fresh, {force: true});
@@ -149,10 +149,13 @@ function pack() {
     renameSync(fresh, join(OUT, name));
     // Renaming one link of a file onto another does nothing: both stay.
     rmSync(fresh, {force: true});
+    old.delete(name);
   };
-  put('qemu64.bin', path => linkSync(join(SOURCE, plan.image), path));
+  put(plan.image, path => linkSync(join(SOURCE, plan.image), path));
   put('initfs.cpio', path => writeFileSync(path, packed));
+  if (existsSync(join(SOURCE, NOTICES))) put(NOTICES, path => copyFileSync(join(SOURCE, NOTICES), path));
   put('manifest.json', path => writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`));
+  for (const name of old) rmSync(join(OUT, name), {force: true});
   return manifest;
 }
 
@@ -160,7 +163,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     const manifest = pack();
     for (const {file, size, sha256: sum} of manifest.images) console.log(`${file}  ${size}  ${sum}`);
-    console.log(`packed ${OUT}`);
+    console.log(`packed ${OUT}: ${manifest.os.version} from ${SOURCE}`);
   } catch (error) {
     console.error(`pack: ${error.message}`);
     process.exit(1);

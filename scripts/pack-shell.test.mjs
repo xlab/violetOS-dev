@@ -6,7 +6,7 @@ import {test} from 'node:test';
 import {INITFS_WINDOW, SOURCE, addShell, checkProgram, entries} from './pack.mjs';
 
 const archive = join(SOURCE, 'initfs.cpio');
-const options = {skip: existsSync(archive) ? false : 'no packs/source/app-bundle'};
+const options = {skip: existsSync(archive) ? false : 'no image in packs/source'};
 const last = (bytes, name) => {
   const found = [...entries(bytes)].findLast(entry => entry.name === name);
   return bytes.subarray(found.start, found.end);

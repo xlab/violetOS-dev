@@ -4,15 +4,18 @@
 #
 #   rustup target add aarch64-unknown-linux-musl --toolchain stable    (once)
 #   scripts/build-vsh.sh
+#
+# RUSTUP_TOOLCHAIN names another toolchain than "stable": the builder image has its own.
 set -eu
 cd "$(dirname "$0")/../phone/vsh"
 
 TARGET=aarch64-unknown-linux-musl
 # By path: a cargo from Homebrew comes first on some machines and has no such target.
-TOOLCHAIN="$(dirname "$(dirname "$(rustup which --toolchain stable rustc)")")"
+CHANNEL="${RUSTUP_TOOLCHAIN:-stable}"
+TOOLCHAIN="$(dirname "$(dirname "$(rustup which --toolchain "$CHANNEL" rustc)")")"
 HOST="$("$TOOLCHAIN/bin/rustc" -vV | sed -n 's/^host: //p')"
 CRT="$TOOLCHAIN/lib/rustlib/$TARGET/lib/self-contained"
-[ -f "$CRT/rcrt1.o" ] || { echo "no $TARGET: rustup target add $TARGET --toolchain stable" >&2; exit 1; }
+[ -f "$CRT/rcrt1.o" ] || { echo "no $TARGET: rustup target add $TARGET --toolchain $CHANNEL" >&2; exit 1; }
 
 # rustc has no static-PIE mode for musl, so the link is spelled out. The phone
 # loads code and data only when they are 64 KiB apart, and its cores have no LSE

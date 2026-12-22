@@ -1,7 +1,7 @@
 # VioletOS on the web
 #
 #   make init     fetch the submodules, build WraithTerm, install packages (once)
-#   make source   copy the phone's image out of the installed Violet Agent.app
+#   make image    build the phone's image from VioletOS's sources (needs Docker)
 #   make all      build TinyARM, the phone's shell and the pack
 #   make dev      http://127.0.0.1:7780
 #   make test     type check, unit tests, and the shell on a native boot
@@ -11,14 +11,14 @@ SHELL := /usr/bin/env bash
 
 TINYARM_DIR    ?= $(CURDIR)/vendor/tinyarm
 VIOLETOS_TREE  ?= $(CURDIR)/VioletOS
-# Where `make source` takes qemu64.bin, qemu64.json, initfs.cpio and their manifest from.
+# Where `make source` takes the image from.
 EMULATOR_DIR   ?= /Applications/Violet Agent.app/Contents/Resources/Emulator
 DEV_PORT       ?= 7780
 ZIG            ?= $(shell [ -x /opt/zig-0.17.0/zig ] && echo /opt/zig-0.17.0/zig || echo zig)
 STATE          ?= $(TMPDIR)violetos-native
 export TINYARM_DIR VIOLETOS_TREE DEV_PORT ZIG
 
-.PHONY: help init source all tinyarm vsh pack install dev build preview
+.PHONY: help init image source all tinyarm vsh pack install dev build preview
 .PHONY: test typecheck test-web test-vsh test-pack test-shell native clean
 
 help: ## Show this list
@@ -29,11 +29,13 @@ init: ## Fetch the submodules that are missing, build WraithTerm, install packag
 	@[ -f vendor/wraithterm/packages/wraith/dist/index.js ] || (cd vendor/wraithterm && npm ci --no-audit --no-fund && npm run build:sdk)  # install copies what is built
 	$(MAKE) install
 
-source: ## Copy the phone's image out of Violet Agent.app (EMULATOR_DIR)
+image: ## Build the phone's image from VIOLETOS_TREE in Docker: packs/source/built
+	scripts/build-image.sh
+
+source: ## Shortcut without Docker: the image of the installed Violet Agent.app, used while packs/source/built is missing
 	@mkdir -p packs/source/app-bundle
 	rm -f packs/source/app-bundle/*  # packs/violetos hard-links the old files
-	cp "$(EMULATOR_DIR)/manifest.json" packs/source/app-bundle/app-manifest.json
-	cp "$(EMULATOR_DIR)"/image/{qemu64.bin,qemu64.json,initfs.cpio} packs/source/app-bundle/
+	python3 image/finish.py --app "$(EMULATOR_DIR)" packs/source/app-bundle
 
 all: tinyarm pack ## Build everything the page loads
 

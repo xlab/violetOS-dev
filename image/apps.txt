@@ -1,0 +1,27 @@
+# What the phone's image must have in /apps. A build without one of these stops:
+# VioletOS's own build only says "skipping NAME" when an app does not compile.
+# The list is that of the image in Violet Agent for Mac (VioletOS fcea1256).
+abi64
+agent
+arcade
+bitchat
+c64
+calculator
+chess
+community
+compass
+health
+home
+hypernova
+ladybird
+maps
+meld
+missions
+moonlander
+music
+myviolet
+notes
+pixels
+recorder
+settings
+store
