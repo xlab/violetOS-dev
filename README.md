@@ -5,6 +5,8 @@ sits on the right with its buttons, touch, sound and microphone, and the middle 
 run a shell on the phone itself. Nothing runs on a server. The phone is a four-core AArch64 machine emulated by
 [TinyARM](https://trylle.com/xlab/tinyarm) in WebAssembly, in place of the QEMU the Mac app starts.
 
+![The page: chat and terminal panes on the left, the phone on the right](docs/images/preview.webp)
+
 The page is built on Microterm's: the same TinyARM and [WraithTerm](https://wraithterm.com), another machine and
 another operating system.
 
