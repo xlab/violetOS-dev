@@ -9,7 +9,7 @@ use crate::shell::{Leave, Shell, describe, why};
 use crate::stack;
 use crate::streams::{Output, Reader, Streams};
 use crate::shell::sum;
-use crate::shell::variables::{Key, SPACES};
+use crate::shell::variables::{Key, SPACES, in_brackets};
 use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
@@ -138,14 +138,15 @@ impl Shell {
 
     /// `${!name...}`: the same of what this one names: a variable, an argument, `array[index]`.
     fn target<'a>(&mut self, parameter: &'a Parameter, io: &Streams) -> Result<Cow<'a, Parameter>, String> {
-        if !parameter.through {
+        // One that refers to another variable is its name.
+        if !parameter.through || (parameter.index.is_none() && self.reference(&parameter.name).is_some()) {
             return Ok(Cow::Borrowed(parameter));
         }
         let asked = Parameter { through: false, change: None, ..parameter.clone() };
         let Found::Values(values) = self.parameter(&asked, io)? else { unreachable!() };
         let text = self.join(&asked, &values);
-        let mut target = match text.strip_suffix(']').and_then(|text| text.split_once('[')) {
-            Some((name, index)) if is_name(name) => Parameter {
+        let mut target = match in_brackets(&text) {
+            Some((name, index)) => Parameter {
                 index: Some(match index {
                     "@" => Index::Each,
                     "*" => Index::Joined,
@@ -153,7 +154,7 @@ impl Shell {
                 }),
                 ..Parameter::named(name.into())
             },
-            _ => Parameter::named(text.clone()),
+            None => Parameter::named(text.clone()),
         };
         let name = &target.name;
         let is_argument = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
@@ -168,18 +169,21 @@ impl Shell {
         if !stack::has_room() {
             return Err(self.fatal(TOO_DEEP.into()));
         }
-        let Parameter { name, index, change, .. } = parameter;
+        let Parameter { name, index, change, through, .. } = parameter;
         if let Some(Change::Unknown(what)) = change {
             return Err(format!("{what} is not supported"));
         }
-        let many = matches!(index, Some(Index::Each | Index::Joined));
-        let key = if let Some(Index::At(word)) = index { Some(self.key_of(name, word, io)?) } else { None };
+        let (name, element) = if *through { (Cow::Borrowed(name.as_str()), None) } else { self.meant(name)? };
+        let name = name.as_ref();
+        let many = element.is_none() && matches!(index, Some(Index::Each | Index::Joined));
+        let key = if let Some(Index::At(word)) = index { Some(self.key_of(name, word, io)?) } else { element };
         let mut values: Vec<String> = match (many, change) {
             (true, Some(Change::Keys)) => self.array(name).iter().flat_map(|array| array.keys()).map(Key::to_string).collect(),
             // Not one by one: `for ((i = 0; i < ${#a[@]}; i++))` asks each time.
             (true, Some(Change::Length)) => vec![self.array(name).map_or(0, |array| array.len()).to_string()],
-            (true, Some(Change::Names)) => self.names().into_iter().filter(|known| known.starts_with(name.as_str())).map(String::from).collect(),
+            (true, Some(Change::Names)) => self.names().into_iter().filter(|known| known.starts_with(name)).map(String::from).collect(),
             (true, _) => self.array(name).iter().flat_map(|array| array.values()).cloned().collect(),
+            _ if *through => vec![self.referred(name)?.into_owned()],
             _ => self.element(name, key.as_ref()).into_iter().collect(),
         };
         if let Some(Change::Default { operator, or_empty, word }) = change {

@@ -3,6 +3,7 @@
 use crate::parse::is_name;
 use crate::shell::{Frame, Options, Shell};
 use crate::shell::sum;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -48,6 +49,8 @@ pub struct Variable {
     pub readonly: bool,
     /// `declare -i`: what is assigned is a sum.
     pub integer: bool,
+    /// `declare -n`: `value` names another variable or an element of one, and this name is one more for that.
+    pub reference: bool,
     /// Of `OPTIND`: how far `getopts` is in an argument that holds several letters. Any new value starts again.
     pub letter: usize,
 }
@@ -71,6 +74,32 @@ impl Shell {
         }
     }
 
+    /// What a name is one more name for.
+    pub fn reference(&self, name: &str) -> Option<&str> {
+        self.variables.get(name).filter(|variable| variable.reference && !variable.value.is_empty()).map(|variable| variable.value.as_str())
+    }
+
+    /// `NAME` or `NAME[INDEX]` that a reference leads to, maybe through others. Any other name is itself.
+    pub fn referred<'a>(&self, name: &'a str) -> Result<Cow<'a, str>, String> {
+        let mut found = Cow::Borrowed(name);
+        for _ in 0..8 {
+            match self.reference(&found) {
+                Some(next) => found = Cow::Owned(next.into()),
+                None => return Ok(found),
+            }
+        }
+        Err(format!("{name}: references that go round in a circle"))
+    }
+
+    /// The variable that a name means, and which element of it, if it refers to one.
+    pub fn meant<'a>(&mut self, name: &'a str) -> Result<(Cow<'a, str>, Option<Key>), String> {
+        let found = self.referred(name)?;
+        let Some((array, index)) = in_brackets(&found) else { return Ok((found, None)) };
+        let (array, index) = (self.referred(array)?.into_owned(), index.to_string());
+        let key = self.key(&array, &index)?;
+        Ok((Cow::Owned(array), Some(key)))
+    }
+
     /// Whatever it was before, even readonly.
     pub fn set(&mut self, name: &str, value: String) {
         let variable = self.variables.entry(name.into()).or_default();
@@ -92,13 +121,10 @@ impl Shell {
 
     /// The same for a command that is given the name, which may be `name[key]`.
     pub fn assign_to(&mut self, target: &str, value: String) -> Result<(), String> {
-        match target.strip_suffix(']').and_then(|target| target.split_once('[')) {
-            Some((name, index)) if is_name(name) => {
-                let key = self.key(name, index)?;
-                self.assign(name, Some(key), value)
-            }
-            _ => self.assign(target, None, value),
-        }
+        let (name, index) = in_brackets(target).map_or((target, None), |(name, index)| (name, Some(index)));
+        let (name, element) = self.meant(name)?;
+        let key = index.map(|index| self.key(&name, index)).transpose()?;
+        self.assign(&name, key.or(element), value)
     }
 
     fn put(&mut self, name: &str, key: Option<Key>, mut value: String) -> Result<(), String> {
@@ -108,6 +134,12 @@ impl Shell {
         }
         if self.variables.get(name).is_some_and(|variable| variable.integer) {
             value = sum::evaluate(&value, self)?.to_string();
+        }
+        if key.is_none() && self.variables.get(name).is_some_and(|variable| variable.reference) {
+            let target = in_brackets(&value).map_or(value.as_str(), |(name, _)| name);
+            if !is_name(target) || target == name {
+                return Err(format!("{name} cannot be a name for \"{value}\""));
+            }
         }
         if name == "SECONDS" {
             let past = Duration::from_secs(value.parse().unwrap_or(0));
@@ -125,7 +157,8 @@ impl Shell {
         }
         let mut array = array.or_else(|| self.array(name)).unwrap_or_default();
         Arc::make_mut(&mut array).insert(key.unwrap_or(first(named)), value);
-        self.variables.entry(name.into()).or_default().array = Some(array);
+        let variable = self.variables.entry(name.into()).or_default();
+        (variable.array, variable.reference) = (Some(array), false);
         Ok(())
     }
 
@@ -155,7 +188,7 @@ impl Shell {
         let mut next = end(&before);
         let variable = self.variables.entry(name.into()).or_default();
         // No program can be given an array.
-        (variable.array, variable.exported) = (Some(before), false);
+        (variable.array, variable.exported, variable.reference) = (Some(before), false, false);
         for (index, value) in elements {
             let key = match index {
                 Some(index) => self.key(name, &index)?,
@@ -171,15 +204,16 @@ impl Shell {
     }
 
     pub fn assign_array(&mut self, name: &str, values: Vec<String>) -> Result<(), String> {
-        self.check(name)?;
-        self.set_array(name, values);
+        let (name, _) = self.meant(name)?;
+        self.check(&name)?;
+        self.set_array(&name, values);
         Ok(())
     }
 
     pub fn set_array(&mut self, name: &str, values: Vec<String>) {
         let variable = self.variables.entry(name.into()).or_default();
         variable.array = numbered(values);
-        (variable.named, variable.exported) = (false, false);
+        (variable.named, variable.exported, variable.reference) = (false, false, false);
     }
 
     /// Whether the name may be given a value.
@@ -193,7 +227,23 @@ impl Shell {
         Ok(())
     }
 
-    /// `unset NAME` or `unset 'NAME[index]'`
+    /// `unset NAME` or `unset 'NAME[index]'`, where `@` and `*` are all that have a number.
+    pub fn unset_meant(&mut self, target: &str) -> Result<(), String> {
+        let (name, index) = in_brackets(target).map_or((target, None), |(name, index)| (name, Some(index)));
+        let (name, element) = self.meant(name)?;
+        let key = match index {
+            Some("@" | "*") if !self.is_named(&name) && self.variables.get(name.as_ref()).is_none_or(|variable| variable.array.is_some()) => {
+                self.check(&name)?;
+                self.variables.entry(name.into()).and_modify(|variable| variable.array = numbered(Vec::new()));
+                return Ok(());
+            }
+            Some("@" | "*") if !self.is_named(&name) => return Err(format!("{name}: no such array")),
+            Some(index) => Some(self.key(&name, index)?),
+            None => element,
+        };
+        self.unset(&name, key)
+    }
+
     pub fn unset(&mut self, name: &str, key: Option<Key>) -> Result<(), String> {
         self.check(name)?;
         self.promised.remove(name);
@@ -214,14 +264,16 @@ impl Shell {
     }
 
     /// Whether `name` or `name[key]` is there.
-    pub fn is_set(&self, text: &str) -> bool {
-        let Some((name, index)) = text.strip_suffix(']').and_then(|text| text.split_once('[')) else { return self.element(text, None).is_some() };
-        let key = match index.parse() {
-            _ if self.is_named(name) => Key::Name(index.into()),
-            Ok(index) => self.place(name, index),
-            Err(_) => return matches!(index, "@" | "*") && self.array(name).is_some_and(|array| !array.is_empty()),
+    pub fn is_set(&mut self, text: &str) -> bool {
+        let (name, index) = in_brackets(text).map_or((text, None), |(name, index)| (name, Some(index)));
+        let Ok((name, element)) = self.meant(name) else { return false };
+        let key = match index.map(|index| (index, index.parse())) {
+            None => element,
+            Some((index, _)) if self.is_named(&name) => Some(Key::Name(index.into())),
+            Some((_, Ok(index))) => Some(self.place(&name, index)),
+            Some((index, _)) => return matches!(index, "@" | "*") && self.array(&name).is_some_and(|array| !array.is_empty()),
         };
-        self.element(name, Some(&key)).is_some()
+        self.element(&name, key.as_ref()).is_some()
     }
 
     /// All that `${name[@]}` is, with the keys. One value is an array of one.
@@ -243,7 +295,7 @@ impl Shell {
             }
             _ => {}
         }
-        let variable = self.variables.get(name)?;
+        let variable = self.variables.get(name).filter(|variable| !variable.reference)?;
         variable.array.clone().or_else(|| numbered(vec![variable.value.clone()]))
     }
 
@@ -296,6 +348,11 @@ fn groups() -> Vec<u32> {
     let count = unsafe { libc::getgroups(all.len() as i32, all.as_mut_ptr()) }.max(0) as usize;
     let own = unsafe { libc::getgid() };
     std::iter::once(own).chain(all[..count].iter().copied().filter(|&group| group != own)).collect()
+}
+
+/// `NAME[INDEX]`
+pub fn in_brackets(text: &str) -> Option<(&str, &str)> {
+    text.strip_suffix(']')?.split_once('[').filter(|(name, _)| is_name(name))
 }
 
 /// Where `$name` finds the value of an array.

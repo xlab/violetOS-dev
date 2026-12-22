@@ -155,7 +155,7 @@ fn getopts(call: &mut Call) -> io::Result<i32> {
     let mut at: usize = call.shell.get("OPTIND").and_then(|text| text.parse().ok()).unwrap_or(1).max(1);
     let quiet = letters.starts_with(':');
     let tells = call.shell.get("OPTERR") != Some("0");
-    let set = |call: &mut Call, name: &str, value: String| call.shell.assign(name, None, value).map_err(wrong);
+    let set = |call: &mut Call, name: &str, value: String| call.shell.assign_to(name, value).map_err(wrong);
     // The status stays 0, so that the loop comes to its `?`.
     let complain = |call: &Call, what: &str| if tells { call.shell.complain(call.io, &format!("getopts: {what}")) };
     let word = args.get(at - 1).filter(|word| word.starts_with('-') && *word != "-");
@@ -227,14 +227,14 @@ fn declare(call: &mut Call) -> io::Result<i32> {
         }
     }
     let known = match call.name {
-        "local" => "aAirxp",
+        "local" => "aAinrxp",
         "readonly" => "aAp",
-        _ => "aAirxgpfF",
+        _ => "aAinrxgpfF",
     };
     if let Some(letter) = flags.chars().find(|letter| !known.contains(*letter)) {
         return Err(usage(&format!("no option -{letter}")));
     }
-    if let Some(letter) = off.chars().find(|letter| !"xir".contains(*letter)) {
+    if let Some(letter) = off.chars().find(|letter| !"xirn".contains(*letter)) {
         return Err(usage(&format!("no option +{letter}")));
     }
     let local = call.name == "local" || (!flags.contains('g') && matches!(call.name, "declare" | "typeset"));
@@ -277,6 +277,16 @@ fn declare(call: &mut Call) -> io::Result<i32> {
         let (name, append) = target.strip_suffix('+').map_or((target, false), |name| (name, true));
         // What is readonly may still be given to programs, or not.
         let changes = value.is_some() || flags.contains(['a', 'A', 'i']) || off.contains('r') || (local && !call.shell.calls.is_empty());
+        let is_local = call.shell.calls.last().is_some_and(|call| call.locals().any(|local| local == name));
+        let refers = flags.contains('n');
+        if refers && local && !is_local && value == Some(name) && !call.shell.calls.is_empty() {
+            // `local -n r=$1` for an r of the caller: without another one, that is what r means here.
+            continue;
+        }
+        // What is new in a function, and what `-n` and `+n` change, is the name itself.
+        let itself = refers || off.contains('n') || (local && !is_local && !call.shell.calls.is_empty());
+        let (name, element) = if itself { (name.into(), None) } else { call.shell.meant(name).map_err(wrong)? };
+        let name = name.as_ref();
         if let Err(what) = call.shell.check(name)
             && (changes || !call.shell.variables.contains_key(name))
         {
@@ -292,8 +302,14 @@ fn declare(call: &mut Call) -> io::Result<i32> {
             continue;
         }
         let before = call.shell.element(name, None);
-        if value.is_some() || flags.contains(['i', 'x', 'r', 'a', 'A']) || call.name == "readonly" {
+        if value.is_some() || flags.contains(['i', 'n', 'x', 'r', 'a', 'A']) || call.name == "readonly" {
             call.shell.variables.entry(name.into()).or_default().integer |= flags.contains('i');
+        }
+        if refers {
+            call.shell.variables.entry(name.into()).and_modify(|variable| (variable.reference, variable.integer, variable.array) = (true, false, None));
+        }
+        if off.contains('n') && let Some(variable) = call.shell.variables.get_mut(name) {
+            variable.reference = false;
         }
         // Before the value, which is text from now on.
         if off.contains('i') && let Some(variable) = call.shell.variables.get_mut(name) {
@@ -307,7 +323,7 @@ fn declare(call: &mut Call) -> io::Result<i32> {
         }
         if let Some(value) = value {
             let value = if append { call.shell.appended(name, None, value.into()) } else { value.into() };
-            call.shell.assign(name, None, value).map_err(wrong)?;
+            call.shell.assign(name, element, value).map_err(wrong)?;
         }
         if let Some(variable) = call.shell.variables.get_mut(name) {
             variable.exported = exported || (variable.exported && !off.contains('x'));
@@ -345,7 +361,7 @@ pub fn functions(call: &mut Call, names: &[String], flags: &str, off: &str) -> i
 }
 
 fn attributes(variable: &Variable) -> String {
-    let all = [('a', variable.array.is_some() && !variable.named), ('A', variable.named), ('i', variable.integer), ('r', variable.readonly), ('x', variable.exported)];
+    let all = [('a', variable.array.is_some() && !variable.named), ('A', variable.named), ('i', variable.integer), ('n', variable.reference), ('r', variable.readonly), ('x', variable.exported)];
     let letters: String = all.into_iter().filter(|(_, is)| *is).map(|(letter, _)| letter).collect();
     format!("-{}", if letters.is_empty() { "-" } else { &letters })
 }

@@ -13,11 +13,11 @@ use std::path::Path;
 pub const BINARY_TESTS: [&str; 15] = ["=", "==", "!=", "=~", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"];
 
 pub fn is_unary_test(operator: &str) -> bool {
-    operator.strip_prefix('-').is_some_and(|letter| letter.len() == 1 && "aefdshLrwxbcpStvznNoOGugk".contains(letter))
+    operator.strip_prefix('-').is_some_and(|letter| letter.len() == 1 && "aefdshLrwxbcpStvRznNoOGugk".contains(letter))
 }
 
 /// `-f NAME`
-pub fn test_word(shell: &Shell, io: &Streams, operator: &str, word: &str) -> bool {
+pub fn test_word(shell: &mut Shell, io: &Streams, operator: &str, word: &str) -> bool {
     let path = shell.path(word);
     let about = || path.metadata().ok().filter(|_| !word.is_empty());
     let kind = |is: fn(&std::fs::FileType) -> bool| about().is_some_and(|file| is(&file.file_type()));
@@ -49,6 +49,7 @@ pub fn test_word(shell: &Shell, io: &Streams, operator: &str, word: &str) -> boo
             _ => false,
         },
         "-v" => shell.is_set(word),
+        "-R" => shell.reference(word).is_some(),
         _ => about().is_some(),
     }
 }

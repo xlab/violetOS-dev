@@ -224,6 +224,8 @@ fn export(call: &mut Call) -> io::Result<i32> {
     for arg in &options.rest {
         let (name, value) = arg.split_once('=').map_or((arg.as_str(), None), |(name, value)| (name, Some(value.to_string())));
         let (name, append) = name.strip_suffix('+').map_or((name, false), |name| (name, true));
+        let name = call.shell.meant(name).map_err(|what| usage(&what))?.0;
+        let name = name.as_ref();
         if value.is_none() && !call.shell.variables.contains_key(name) {
             // Once it has a value, programs get it.
             call.shell.check(name).map_err(|what| usage(&what))?;
@@ -247,17 +249,14 @@ fn export(call: &mut Call) -> io::Result<i32> {
 }
 
 fn unset(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("vf", "")?;
+    let options = call.options("vfn", "")?;
     for name in &options.rest {
-        if options.has('f') || (!options.has('v') && !call.shell.variables.contains_key(name) && call.shell.functions.contains_key(name)) {
+        if options.has('f') || (!options.has('v') && !options.has('n') && !call.shell.variables.contains_key(name) && call.shell.functions.contains_key(name)) {
             call.shell.functions.remove(name);
             continue;
         }
-        let element = name.strip_suffix(']').and_then(|name| name.split_once('['));
-        let result = match element {
-            Some((name, index)) => call.shell.key(name, index).and_then(|key| call.shell.unset(name, Some(key))),
-            None => call.shell.unset(name, None),
-        };
+        // -n: not what it refers to.
+        let result = if options.has('n') { call.shell.unset(name, None) } else { call.shell.unset_meant(name) };
         if let Err(what) = result {
             call.complain(&what);
         }

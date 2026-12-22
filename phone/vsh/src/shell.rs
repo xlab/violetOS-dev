@@ -1032,6 +1032,7 @@ impl Shell {
             Body::Loop { until, test, body } => {
                 self.repeat(body, io, |shell, io| Ok((shell.guard(true, |shell| shell.run(&test.0, io)) == 0) != *until))?
             }
+            // A reference goes from one variable to the next.
             Body::For { name, words, body } => {
                 let mut values = self.words(words, io)?.into_iter();
                 self.repeat(body, io, |shell, _| values.next().map(|value| shell.assign(name, None, value)).transpose().map(|next| next.is_some()))?
@@ -1165,12 +1166,13 @@ impl Shell {
         // `NAME=value command`: for this command only.
         let mut hidden = Hidden::new();
         for assignment in &simple.assignments {
-            hidden.push((assignment.name.clone(), self.variables.get(&assignment.name).cloned()));
+            let name = self.meant(&assignment.name)?.0.into_owned();
+            hidden.push((name.clone(), self.variables.get(&name).cloned()));
             if let Err(error) = self.give(assignment, io) {
                 self.put_back(hidden);
                 return Err(error);
             }
-            self.variables.entry(assignment.name.clone()).and_modify(|variable| variable.exported = true);
+            self.variables.entry(name).and_modify(|variable| variable.exported = true);
         }
         trace(self, io);
         if self.is_last() && let Some((streams, _)) = redirected.take() {
@@ -1183,29 +1185,31 @@ impl Shell {
         }
         self.put_back(hidden);
         for (name, values) in arrays {
-            self.set_elements(name, false, values)?;
+            let (name, _) = self.meant(name)?;
+            self.set_elements(&name, false, values)?;
         }
         Ok(status)
     }
 
     fn give(&mut self, assignment: &Assignment, io: &Streams) -> Result<(), String> {
         let Assignment { name, index, append, value } = assignment;
-        let key = index.as_ref().map(|index| self.key_of(name, index, io)).transpose()?;
+        let (name, element) = self.meant(name)?;
+        let key = index.as_ref().map(|index| self.key_of(&name, index, io)).transpose()?.or(element);
         match value {
             Value::Array(words) => {
                 let elements = self.elements(words, io)?;
-                self.check(name)?;
-                self.set_elements(name, *append, elements)
+                self.check(&name)?;
+                self.set_elements(&name, *append, elements)
             }
             Value::Text(word) => {
                 let mut value = self.text(word, io)?;
                 if *append {
-                    value = self.appended(name, key.as_ref(), value);
+                    value = self.appended(&name, key.as_ref(), value);
                 }
                 if self.options.xtrace {
                     self.complain(io, &format!("+ {name}={}", quote(&value)));
                 }
-                self.assign(name, key, value)
+                self.assign(&name, key, value)
             }
         }
     }
@@ -1878,6 +1882,22 @@ mod tests {
         check("substitution", &[
             ("cat <(echo a) <(echo b; exit 3); echo $?; /bin/cat --  <(echo c)", 0, "a\nb\n0\nc\n"),
             ("f=<(echo d); [ -e $f ] || echo gone; for f in <(echo e); do cat $f; done", 0, "gone\ne\n"),
+        ]);
+    }
+
+    /// `declare -n`
+    #[test]
+    fn names_for_other_variables() {
+        check("references", &[
+            ("f() { local -n r=$1; r=(a b); r+=(c); r[1]=B; echo ${#r[@]} ${r[1]} ${!r} ${!r[@]}; unset 'r[0]'; }; f out; declare -p out", 0, "3 B out 0 1 2\ndeclare -a out=([1]=B [2]=c)\n"),
+            ("f() { local -n h=$1; h[k]+=5; ((h[n]++)); [[ -v h[k] && ! -v h[x] ]] && echo ${h[k]} ${h[n]}; }; declare -A m=([k]=1); f m; echo ${m[k]}", 0, "15 1\n15\n"),
+            ("declare -n r=v; r=1; ((r += 2)); r+=0; echo $r $v; read r <<< x; printf -v r y$r; export r; r=z env | grep -E '^[rv]='; echo $v; unset r; echo ${v-gone}; declare -p r; unset -n r; echo ${r-gone}", 0,
+                "30 30\nv=z\nyx\ngone\ndeclare -n r=v\ngone\n"),
+            ("a=(1 2 3); declare -n r='a[1]'; r+=x; echo ${a[@]} ${!r}; unset r; echo ${!a[@]}; b=1; for r in a b; do echo $r; done; declare +n r; echo $r; unset r", 0, "1 2x 3 a[1]\n0 2\n1\n1\nb\n"),
+            ("v=out; f() { local -n v=$1; v=in; }; f v; echo $v; f() { local -n r=$1; r=5; echo no; }; f 1x", 1, "in\nlocal: r cannot be a name for \"1x\"\nr cannot be a name for \"5\"\n"),
+            ("a=(1 2); unset 'a[@]'; echo ${#a[@]}; a+=(x); declare -p a; declare -A m=([@]=1 [k]=2); unset 'm[@]'; echo ${!m[@]}; s=1; unset 's[*]'; echo $s", 0,
+                "0\ndeclare -a a=([0]=x)\nk\n1\nunset: s: no such array\n"),
+            ("declare -n a=b b=a; echo $a no\n[[ -R a ]] && echo is; unset -n a b; declare -n a=a", 1, "is\na: references that go round in a circle\ndeclare: a cannot be a name for \"a\"\n"),
         ]);
     }
 
