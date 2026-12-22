@@ -26,7 +26,7 @@ pub fn shell(home: &Path) -> Shell {
 /// (status, what it wrote to 1, what it wrote to 2)
 pub fn run_in(shell: &mut Shell, line: &str) -> (i32, String, String) {
     let (out, err) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
-    let io = Streams { input: Input::Empty, out: Output::Text(out.clone()), err: Output::Text(err.clone()), job: Job::new() };
+    let io = Streams::new(Input::Empty, Output::Text(out.clone()), Output::Text(err.clone()), Job::new());
     let status = shell.run_text(line, &io);
     let text = |bytes: &Mutex<Vec<u8>>| String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
     (status, text(&out), text(&err))

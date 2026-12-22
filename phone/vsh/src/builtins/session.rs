@@ -4,9 +4,9 @@ use super::printf::{echo, printf};
 use super::{Builtin, Call, help, number, pause, usage};
 use crate::phone;
 use crate::pane::ending;
+use crate::parse::escape::in_quotes;
 use crate::program::signal;
 use crate::shell::{Leave, Shell, why};
-use crate::shell::sum;
 use crate::tty::RESET_MODES;
 use crate::shell::variables::Variable;
 use std::ffi::CString;
@@ -19,12 +19,12 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "pwd", usage: " the folder", run: pwd },
     Builtin { name: "echo", usage: "[-n] [-e] [TEXT]..", run: echo },
     Builtin { name: "printf", usage: "[-v NAME] FORMAT [VALUE]..  %s %b %q %c %d %x %o %f %e %g %%", run: printf },
-    Builtin { name: "env", usage: "[NAME=VALUE].. [COMMAND]", run: env },
+    Builtin { name: "env", usage: "[-i] [-u NAME] [-0] [NAME=VALUE].. [COMMAND]", run: env },
     Builtin { name: "export", usage: "[-n] [NAME[=VALUE]]..  give a variable to programs", run: export },
     Builtin { name: "unset", usage: "[-f] NAME..", run: unset },
     Builtin { name: "umask", usage: "[-S] [MODE]  what new files do not allow", run: umask },
-    Builtin { name: "alias", usage: "[NAME='COMMAND']..", run: alias },
-    Builtin { name: "unalias", usage: "NAME..", run: unalias },
+    Builtin { name: "alias", usage: "[-p] [NAME='COMMAND']..", run: alias },
+    Builtin { name: "unalias", usage: "[-a] NAME..", run: unalias },
     Builtin { name: "history", usage: "[-c | N]  lines typed before; -c forgets them", run: history },
     Builtin { name: "sh", usage: "FILE [ARGUMENT].. | -c COMMAND  run a script", run: sh },
     Builtin { name: "source", usage: "FILE [ARGUMENT]..  run a script in this shell", run: source },
@@ -78,21 +78,35 @@ fn pwd(call: &mut Call) -> io::Result<i32> {
 }
 
 fn env(call: &mut Call) -> io::Result<i32> {
-    let given = call.args.iter().take_while(|arg| arg.contains('=')).count();
     let mut shell = call.shell.clone();
-    for (name, value) in call.args[..given].iter().filter_map(|arg| arg.split_once('=')) {
-        shell.export(name, value.into());
+    let (mut args, mut end) = (call.args, '\n');
+    while let [arg, rest @ ..] = args {
+        args = rest;
+        match arg.as_str() {
+            "-0" | "--null" => end = '\0',
+            "-" | "-i" | "--ignore-environment" => shell.variables.values_mut().for_each(|variable| variable.exported = false),
+            "-u" => {
+                let (name, rest) = rest.split_first().ok_or_else(|| usage("-u needs a name"))?;
+                shell.variables.remove(name);
+                args = rest;
+            }
+            "--" => {}
+            flag if flag.starts_with('-') => return Err(usage(&format!("no option {flag}"))),
+            arg => match arg.split_once('=') {
+                Some((name, value)) => shell.export(name, value.into()),
+                None => {
+                    call.out.flush()?;
+                    return Ok(shell.invoke_command(&call.args[call.args.len() - rest.len() - 1..], call.io));
+                }
+            },
+        }
     }
-    if given < call.args.len() {
-        call.out.flush()?;
-        return Ok(shell.invoke_command(&call.args[given..], call.io));
-    }
-    show_exported(&shell, &mut call.out)
+    show_exported(&shell, end, &mut call.out)
 }
 
-fn show_exported(shell: &Shell, out: &mut impl Write) -> io::Result<i32> {
+fn show_exported(shell: &Shell, end: char, out: &mut impl Write) -> io::Result<i32> {
     for (name, Variable { value, .. }) in shell.variables.iter().filter(|(_, variable)| variable.exported) {
-        writeln!(out, "{name}={value}")?;
+        write!(out, "{name}={value}{end}")?;
     }
     Ok(0)
 }
@@ -104,14 +118,14 @@ fn export(call: &mut Call) -> io::Result<i32> {
         let (name, append) = name.strip_suffix('+').map_or((name, false), |name| (name, true));
         if value.is_some() || call.shell.get(name).is_none() {
             let value = value.unwrap_or_default();
-            let value = if append { call.shell.appended(name, 0, value) } else { value };
+            let value = if append { call.shell.appended(name, None, value) } else { value };
             call.shell.assign(name, None, value).map_err(|what| usage(&what))?;
         }
         if let Some(variable) = call.shell.variables.get_mut(name) {
             variable.exported = !options.has('n');
         }
     }
-    if options.rest.is_empty() { show_exported(call.shell, &mut call.out) } else { Ok(0) }
+    if options.rest.is_empty() { show_exported(call.shell, '\n', &mut call.out) } else { Ok(0) }
 }
 
 fn unset(call: &mut Call) -> io::Result<i32> {
@@ -123,7 +137,7 @@ fn unset(call: &mut Call) -> io::Result<i32> {
         }
         let element = name.strip_suffix(']').and_then(|name| name.split_once('['));
         let result = match element {
-            Some((name, index)) => sum::evaluate(index, call.shell).and_then(|index| call.shell.unset(name, Some(index))),
+            Some((name, index)) => call.shell.key(name, index).and_then(|key| call.shell.unset(name, Some(key))),
             None => call.shell.unset(name, None),
         };
         if let Err(what) = result {
@@ -153,25 +167,30 @@ fn umask(call: &mut Call) -> io::Result<i32> {
 }
 
 fn alias(call: &mut Call) -> io::Result<i32> {
-    for arg in call.args {
+    let options = call.options("p", "")?;
+    for arg in &options.rest {
         match arg.split_once('=') {
             Some((name, value)) => drop(call.shell.aliases.insert(name.into(), value.into())),
             None => match call.shell.aliases.get(arg) {
-                Some(value) => writeln!(call.out, "{arg}='{value}'")?,
+                Some(value) => writeln!(call.out, "alias {arg}={}", in_quotes(value))?,
                 None => call.complain(&format!("{arg}: no such alias")),
             },
         }
     }
-    if call.args.is_empty() {
+    if options.rest.is_empty() {
         for (name, value) in &call.shell.aliases {
-            writeln!(call.out, "{name}='{value}'")?;
+            writeln!(call.out, "alias {name}={}", in_quotes(value))?;
         }
     }
     Ok(0)
 }
 
 fn unalias(call: &mut Call) -> io::Result<i32> {
-    for name in call.args {
+    let options = call.options("a", "")?;
+    if options.has('a') {
+        call.shell.aliases.clear();
+    }
+    for name in &options.rest {
         if call.shell.aliases.remove(name).is_none() {
             call.complain(&format!("{name}: no such alias"));
         }

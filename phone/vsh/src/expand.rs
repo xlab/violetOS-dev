@@ -3,9 +3,9 @@
 use crate::glob::{self, Pattern};
 use crate::parse::{Body, Change, Command, Index, List, Parameter, Part, Pipeline, Target, Word, is_name};
 use crate::shell::{Leave, Shell, why};
-use crate::streams::{Output, Streams};
+use crate::streams::{Output, Reader, Streams};
 use crate::shell::sum;
-use crate::shell::variables::SPACES;
+use crate::shell::variables::{Key, SPACES};
 use std::io;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -68,6 +68,7 @@ impl Shell {
                 },
                 Part::Command { list, quoted } => add(&self.substitute(list, io)?, *quoted),
                 Part::Sum { expression, quoted } => add(&self.sum(expression, io)?.to_string(), *quoted),
+                Part::File(list) => add(&self.file(list, io)?, true),
             }
         }
         Ok(())
@@ -94,6 +95,7 @@ impl Shell {
                 Part::Command { list, quoted: true } => fields.add(&self.substitute(list, io)?, true),
                 Part::Command { list, .. } => fields.split(&self.substitute(list, io)?),
                 Part::Sum { expression, quoted } => fields.add(&self.sum(expression, io)?.to_string(), *quoted),
+                Part::File(list) => fields.add(&self.file(list, io)?, true),
             }
         }
         Ok(())
@@ -110,11 +112,11 @@ impl Shell {
     fn parameter<'a>(&mut self, parameter: &'a Parameter, io: &Streams) -> Result<Found<'a>, String> {
         let Parameter { name, index, change } = parameter;
         let many = matches!(index, Some(Index::Each | Index::Joined));
-        let at = if let Some(Index::At(word)) = index { self.sum(word, io)? } else { 0 };
+        let key = if let Some(Index::At(word)) = index { Some(self.key_of(name, word, io)?) } else { None };
         let mut values: Vec<String> = match (many, change) {
-            (true, Some(Change::Named)) => self.array(name).iter().flat_map(|array| array.keys()).map(usize::to_string).collect(),
+            (true, Some(Change::Named)) => self.array(name).iter().flat_map(|array| array.keys()).map(Key::to_string).collect(),
             (true, _) => self.array(name).iter().flat_map(|array| array.values()).cloned().collect(),
-            _ => self.element(name, at).into_iter().collect(),
+            _ => self.element(name, key.as_ref()).into_iter().collect(),
         };
         if let Some(Change::Default { operator, or_empty, word }) = change {
             let missing = values.is_empty() || (*or_empty && values.iter().all(String::is_empty));
@@ -123,7 +125,7 @@ impl Shell {
                 ('+', false) | ('-', true) => return Ok(Found::Word(word)),
                 ('=', true) => {
                     values = vec![self.text(word, io)?];
-                    self.assign(name, index.as_ref().map(|_| at), values[0].clone())?;
+                    self.assign(name, key, values[0].clone())?;
                 }
                 ('?', true) => {
                     let what = self.text(word, io)?;
@@ -144,7 +146,7 @@ impl Shell {
                 if !is_name(&target) {
                     return Err(format!("${{!{name}}}: \"{target}\" is not a name"));
                 }
-                values.extend(self.element(&target, 0));
+                values.extend(self.element(&target, None));
             }
             Some(Change::Length) => values = vec![if many { values.len() } else { values.concat().chars().count() }.to_string()],
             Some(Change::Trim { from_end, most, pattern }) => {
@@ -195,7 +197,7 @@ impl Shell {
         let mut streams = Streams { out: Output::Text(output.clone()), ..io.clone() };
         if let Some(file) = only_reads(list) {
             let name = self.text(file, io)?;
-            let copied = std::fs::File::open(self.path(&name)).and_then(|mut file| io::copy(&mut file, &mut *output.lock().unwrap()));
+            let copied = self.reads(&name, io).and_then(|from| io::copy(&mut Reader::new(from, &io.job), &mut *output.lock().unwrap()));
             self.substituted = copied.is_err() as i32;
             if let Err(error) = copied {
                 self.complain(io, &format!("{name}: {}", why(&error)));

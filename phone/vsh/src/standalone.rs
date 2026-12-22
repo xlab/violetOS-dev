@@ -40,7 +40,7 @@ pub fn run(arguments: Vec<String>) -> i32 {
     let job = Job::new();
     pass_signals_on(&job);
     let file = |fd| Arc::new(File::from(unsafe { OwnedFd::from_raw_fd(fd) }));
-    let mut io = Streams { input: Input::File(file(0)), out: Output::File(file(1)), err: Output::File(file(2)), job };
+    let mut io = Streams::new(Input::File(file(0)), Output::File(file(1)), Output::File(file(2)), job);
     let text = match request.from {
         Source::Command(text) => text,
         Source::File(name) => match std::fs::read_to_string(shell.path(&name)) {

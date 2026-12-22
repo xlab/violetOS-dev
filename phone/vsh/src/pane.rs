@@ -88,7 +88,7 @@ fn set_zone(shell: &mut Shell) {
 
 fn streams(shell: &Shell, input: Input, job: &Arc<Job>) -> Streams {
     let out = Output::Tty(shell.tty.clone());
-    Streams { input, out: out.clone(), err: out, job: job.clone() }
+    Streams::new(input, out.clone(), out, job.clone())
 }
 
 /// Nobody types into this pane, so a command that reads finds the end at once.

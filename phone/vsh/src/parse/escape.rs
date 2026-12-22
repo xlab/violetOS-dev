@@ -78,6 +78,11 @@ pub fn quote(text: &str) -> String {
     out
 }
 
+/// The same in `' '`, which reads better.
+pub fn in_quotes(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +95,6 @@ mod tests {
         for (text, quoted) in [("a-b/c.d", "a-b/c.d"), ("", "''"), ("a b's", "a\\ b\\'s"), ("a\nb'", "$'a\\nb\\''"), ("~", "\\~"), ("a~#", "a~#")] {
             assert_eq!(quote(text), quoted);
         }
+        assert_eq!(in_quotes("a b's"), "'a b'\\''s'");
     }
 }

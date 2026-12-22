@@ -2,6 +2,7 @@
 
 use crate::parse::is_name;
 use crate::shell::Shell;
+use crate::shell::variables::Key;
 
 /// A variable's value may be a sum itself: `x=x+1; echo $((x))` must end.
 const DEEPEST: usize = 32;
@@ -133,9 +134,9 @@ impl<'a> Sum<'a> {
             let after = self.peek().strip_prefix(operator).map(str::trim_start);
             if after.is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')) {
                 self.eat(operator);
-                let (name, index) = self.name()?;
-                let value = self.value(name, index)?.wrapping_add(step);
-                return self.assign(name, index, value);
+                let (name, key) = self.name()?;
+                let value = self.value(name, &key)?.wrapping_add(step);
+                return self.assign(name, key, value);
             }
         }
         if self.eat("-") {
@@ -181,20 +182,23 @@ impl<'a> Sum<'a> {
         digits.chars().try_fold(0, digit).filter(|_| !digits.is_empty()).ok_or_else(|| self.error(&format!("{text} is not a number")))
     }
 
-    /// `x`, or `x[i]` with what its index is.
-    fn name(&mut self) -> Result<(&'a str, Option<i64>), String> {
+    /// `x`, or `x[i]` with where that is.
+    fn name(&mut self) -> Result<(&'a str, Option<Key>), String> {
         let name = self.take(|c| c.is_ascii_alphanumeric() || c == '_');
-        let index = if self.rest.starts_with('[') && is_name(name) {
-            self.eat("[");
-            let index = self.comma()?;
-            if !self.eat("]") {
-                return Err(self.wrong());
-            }
-            Some(index)
+        if !is_name(name) || !self.rest.starts_with('[') {
+            return Ok((name, None));
+        }
+        self.eat("[");
+        let key = if self.shell.variables.get(name).is_some_and(|variable| variable.named) {
+            let (key, rest) = self.rest.split_at(self.rest.find(']').unwrap_or(self.rest.len()));
+            self.rest = rest;
+            let unquoted = ['"', '\''].into_iter().find_map(|quote| key.strip_prefix(quote)?.strip_suffix(quote));
+            Key::Name(unquoted.unwrap_or(key).into())
         } else {
-            None
+            let index = self.comma()?;
+            self.shell.place(name, index)
         };
-        Ok((name, index))
+        if self.eat("]") { Ok((name, Some(key))) } else { Err(self.wrong()) }
     }
 
     fn assigning(&mut self) -> Option<&'static str> {
@@ -203,43 +207,44 @@ impl<'a> Sum<'a> {
     }
 
     fn variable(&mut self) -> Result<i64, String> {
-        let (name, index) = self.name()?;
+        let (name, key) = self.name()?;
         if let Some(operator) = self.assigning() {
             self.eat(operator);
             let right = self.choice()?;
             let value = match operator.trim_end_matches('=') {
                 "" => right,
                 _ if self.skipped => 0,
-                operator => apply(operator, self.value(name, index)?, right).map_err(|what| self.error(what))?,
+                operator => apply(operator, self.value(name, &key)?, right).map_err(|what| self.error(what))?,
             };
-            return self.assign(name, index, value);
+            return self.assign(name, key, value);
         }
-        let value = self.value(name, index)?;
+        let value = self.value(name, &key)?;
         for (operator, step) in [("++", 1), ("--", -1)] {
             if self.eat(operator) {
-                self.assign(name, index, value.wrapping_add(step))?;
+                self.assign(name, key, value.wrapping_add(step))?;
+                break;
             }
         }
         Ok(value)
     }
 
-    fn value(&mut self, name: &str, index: Option<i64>) -> Result<i64, String> {
+    fn value(&mut self, name: &str, key: &Option<Key>) -> Result<i64, String> {
         if self.skipped {
             return Ok(0);
         }
         if self.depth == DEEPEST {
             return Err(self.error(&format!("{name} stands for itself")));
         }
-        match self.shell.element(name, index.unwrap_or(0)) {
+        match self.shell.element(name, key.as_ref()) {
             Some(value) => nested(&value, self.shell, self.depth + 1),
             None if self.shell.options.nounset => Err(self.shell.unbound(name)),
             None => Ok(0),
         }
     }
 
-    fn assign(&mut self, name: &str, index: Option<i64>, value: i64) -> Result<i64, String> {
+    fn assign(&mut self, name: &str, key: Option<Key>, value: i64) -> Result<i64, String> {
         if !self.skipped {
-            self.shell.assign(name, index, value.to_string())?;
+            self.shell.assign(name, key, value.to_string())?;
         }
         Ok(value)
     }

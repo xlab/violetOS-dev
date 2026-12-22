@@ -2,14 +2,15 @@
 //! own: `[[ ]]`, `(( ))`, `NAME=( )`.
 
 use crate::builtins::{BINARY_TESTS, is_unary_test};
+use crate::parse::braces;
 use crate::parse::escape::unescape;
-use crate::parse::{Aliases, Change, Condition, Error, Index, List, Parameter, Part, Target, Word, is_name, parse, parse_tokens, push, start_at_home};
+use crate::parse::{Aliases, Change, Condition, Element, Error, Index, List, Parameter, Part, Target, Word, is_name, parse, parse_tokens, push, start_at_home};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     Word(Word),
     /// `NAME=(...)`, or `+=`
-    Array { name: String, append: bool, values: Vec<Word> },
+    Array { name: String, append: bool, values: Vec<Element> },
     Condition(Condition),
     /// What `((...))` holds.
     Sum(String),
@@ -49,6 +50,10 @@ fn ends_word(c: char) -> bool {
 
 fn unsupported<T>(what: &str) -> Result<T, Error> {
     Err(Error::Syntax(format!("{what} is not supported")))
+}
+
+fn no_descriptor(number: &str) -> Error {
+    Error::Syntax(format!("{number}: descriptors end at 255"))
 }
 
 impl<'a> Lexer<'a> {
@@ -170,17 +175,49 @@ impl<'a> Lexer<'a> {
                 Some(')') => break self.at += 1,
                 None => return Err(Error::Incomplete),
                 Some(c) if ends_word(c) => return Err(Error::Syntax(format!("unexpected {c} in {name}=( )"))),
-                Some('[') if self.text[self.at..self.line_end()].windows(2).take_while(|pair| !ends_word(pair[0])).any(|pair| pair == [']', '=']) => {
-                    return unsupported("[INDEX]=VALUE in ( )");
-                }
-                Some(_) => values.extend(crate::parse::braces::expand(self.word(ends_word)?)?),
+                Some(_) => match self.element_index()? {
+                    Some(index) => values.push(Element { index: Some(index), word: self.word(ends_word)? }),
+                    None => values.extend(braces::expand(self.word(ends_word)?)?.into_iter().map(|word| Element { index: None, word })),
+                },
             }
         }
         Ok(Token::Array { name: name.into(), append, values })
     }
 
+    /// `[index]=` of an array's element, if that is what comes: `[ab]*` is a pattern.
+    fn element_index(&mut self) -> Result<Option<Word>, Error> {
+        let start = self.at;
+        if self.eat("[") {
+            let index = self.index()?;
+            if self.eat("=") {
+                return Ok(Some(index));
+            }
+        }
+        self.at = start;
+        Ok(None)
+    }
+
+    /// After a `[`, with its `]`.
+    fn index(&mut self) -> Result<Word, Error> {
+        let (mut word, mut depth) = (Word::default(), 0);
+        loop {
+            let c = self.peek(0).ok_or(Error::Incomplete)?;
+            self.at += 1;
+            match c {
+                ']' if depth == 0 => return Ok(word),
+                ']' => depth -= 1,
+                '[' => depth += 1,
+                _ => {}
+            }
+            self.piece(&mut word, c)?;
+        }
+    }
+
     fn redirect(&mut self, tokens: &Tokens) -> Result<Option<Vec<Token>>, Error> {
         let start = self.at;
+        if self.starts("<(") {
+            return Ok(None);
+        }
         let digits: String = self.text[start..].iter().take_while(|c| c.is_ascii_digit()).collect();
         self.at += digits.len();
         let both = digits.is_empty() && self.starts("&>") && self.eat("&");
@@ -191,21 +228,17 @@ impl<'a> Lexer<'a> {
         let input = operator.starts_with('<');
         let fd = match digits.as_str() {
             "" => !input as u8,
-            "0" | "1" | "2" => digits.as_bytes()[0] - b'0',
-            _ => return unsupported(&format!("descriptor {digits}; only 0, 1 and 2 are there: {digits}{operator}")),
+            _ => digits.parse().map_err(|_| no_descriptor(&digits))?,
         };
-        if matches!(operator, "<>" | "<&") {
+        if operator == "<>" {
             return unsupported(operator);
-        }
-        if input != (fd == 0) {
-            return unsupported(&format!("{digits}{operator}"));
         }
         self.skip_blanks();
         if operator == "<" && self.eat("<(") {
-            return Ok(Some(vec![Token::Redirect(0, Target::Output(self.commands()?))]));
+            return Ok(Some(vec![Token::Redirect(fd, Target::Output(self.commands()?))]));
         }
-        if matches!(operator, "<" | ">") && (self.starts("(") || self.starts(">(")) {
-            return unsupported(&format!("{operator}( ), other than as < <( ),"));
+        if self.starts(">(") || (operator == ">" && self.starts("(")) {
+            return unsupported(">( )");
         }
         let mut word = self.word(ends_word)?;
         if word.0.is_empty() {
@@ -219,12 +252,11 @@ impl<'a> Lexer<'a> {
                 push(&mut word, '\n', true);
                 Target::Text(word)
             }
-            ">&" => match word.plain() {
-                Some("1") => Target::Same(1),
-                Some("2") => Target::Same(2),
-                Some(other) if other == "-" || other.parse::<usize>().is_ok() => return unsupported(&format!(">&{other}")),
-                _ if digits.is_empty() => return Ok(Some(vec![Token::Redirect(1, Target::Write(word)), Token::Redirect(2, Target::Same(1))])),
-                _ => return Err(Error::Syntax(">& needs 1 or 2".into())),
+            ">&" | "<&" => match word.plain() {
+                Some("-") => Target::Close,
+                Some(number) if number.chars().all(|c| c.is_ascii_digit()) => Target::Same(number.parse().map_err(|_| no_descriptor(number))?),
+                _ if digits.is_empty() && !input => return Ok(Some(vec![Token::Redirect(1, Target::Write(word)), Token::Redirect(2, Target::Same(1))])),
+                _ => return Err(Error::Syntax(format!("{digits}{operator} needs a descriptor's number, or -"))),
             },
             _ => {
                 let quoted = word.0.iter().any(|part| matches!(part, Part::Text { quoted: true, .. }));
@@ -258,7 +290,9 @@ impl<'a> Lexer<'a> {
                 body.push('\n');
             }
             let word = if quoted { Word(vec![Part::Text { text: body, quoted: true }]) } else { unquoted(&body)? };
-            tokens[token].0 = Token::Redirect(0, Target::Text(word));
+            if let Token::Redirect(_, target) = &mut tokens[token].0 {
+                *target = Target::Text(word);
+            }
         }
         Ok(())
     }
@@ -267,7 +301,12 @@ impl<'a> Lexer<'a> {
 
     fn word(&mut self, ends: fn(char) -> bool) -> Result<Word, Error> {
         let mut word = Word::default();
-        while let Some(c) = self.peek(0).filter(|&c| !ends(c)) {
+        loop {
+            if self.eat("<(") {
+                word.0.push(Part::File(self.commands()?));
+                continue;
+            }
+            let Some(c) = self.peek(0).filter(|&c| !ends(c)) else { break };
             self.at += 1;
             self.piece(&mut word, c)?;
         }
@@ -386,9 +425,7 @@ impl<'a> Lexer<'a> {
             } else if self.eat("*]") {
                 Index::Joined
             } else {
-                let index = self.quoted("]")?;
-                self.at += 1;
-                Index::At(index)
+                Index::At(self.index()?)
             });
         }
         parameter.change = match before {

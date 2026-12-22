@@ -18,6 +18,8 @@ pub enum Part {
     Command { list: List, quoted: bool },
     /// `$((...))`
     Sum { expression: Word, quoted: bool },
+    /// `<(...)`: the name of a file with what these print.
+    File(List),
 }
 
 /// `$name`, or `${name[index]change}`.
@@ -104,7 +106,14 @@ pub enum Body {
     Subshell(List),
     Condition(Condition),
     Sum(Word),
-    Function { name: String, body: Arc<Command> },
+    Function { name: String, function: Arc<Function> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    pub body: Command,
+    /// As it was written.
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -112,7 +121,7 @@ pub struct Simple {
     pub assignments: Vec<Assignment>,
     pub words: Vec<Word>,
     /// Of `local a=(x y)` and its like: the name is in `words` too.
-    pub arrays: Vec<(String, Vec<Word>)>,
+    pub arrays: Vec<(String, Vec<Element>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,7 +136,14 @@ pub struct Assignment {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Text(Word),
-    Array(Vec<Word>),
+    Array(Vec<Element>),
+}
+
+/// Of `NAME=(...)`: a word, or `[index]=word`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Element {
+    pub index: Option<Word>,
+    pub word: Word,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +189,8 @@ pub enum Target {
     Append(Word),
     /// `2>&1`
     Same(u8),
+    /// `2>&-`
+    Close,
     /// `<<END` and `<<<`: the text itself.
     Text(Word),
     /// `< <(...)`: what these print.
@@ -439,6 +457,7 @@ impl Parser<'_> {
 
     /// `name() { ...; }` or `function name { ...; }`
     fn function(&mut self) -> Result<Option<Body>, Error> {
+        let start = self.tokens[self.at].1;
         let keyword = self.keyword("function");
         let Token::Word(word) = self.peek() else {
             return if keyword { Err(unexpected(self.peek())) } else { Ok(None) };
@@ -455,7 +474,8 @@ impl Parser<'_> {
         if matches!(body.body, Body::Simple(_) | Body::Function { .. }) {
             return Err(Error::Syntax(format!("{name}() needs {{ }} around its commands")));
         }
-        Ok(Some(Body::Function { name, body: Arc::new(body) }))
+        let text = self.text[start..self.tokens[self.at].1.clamp(start, self.text.len())].iter().collect::<String>().trim().to_string();
+        Ok(Some(Body::Function { name, function: Arc::new(Function { body, text }) }))
     }
 
     fn for_loop(&mut self) -> Result<Body, Error> {
@@ -552,9 +572,6 @@ impl Parser<'_> {
                     } else if let Some(name @ ("select" | "coproc")) = word.plain().filter(|_| first) {
                         return Err(Error::Syntax(format!("{name} is not supported")));
                     } else if declares {
-                        if word.plain().is_some_and(|flags| flags.starts_with('-') && flags.contains('A')) {
-                            return Err(Error::Syntax("an associative array (declare -A) is not supported".into()));
-                        }
                         simple.words.push(undivided(word));
                     } else {
                         simple.words.extend(braces::expand(word)?);
@@ -632,6 +649,7 @@ fn quote(word: &mut Word) {
                     quote(word);
                 }
             }
+            Part::File(_) => {}
         }
     }
 }
@@ -664,6 +682,10 @@ mod tests {
 
     fn word(text: &str) -> Word {
         Word(vec![Part::Text { text: text.into(), quoted: false }])
+    }
+
+    fn element(text: &str) -> Element {
+        Element { index: None, word: word(text) }
     }
 
     #[test]
@@ -750,8 +772,9 @@ mod tests {
     #[test]
     fn functions_and_cases() {
         for text in ["f() { a; }", "f ()\n{ a; }", "function f { a; }", "function f() { a; }"] {
-            let Body::Function { name, body } = first(text).body else { panic!("{text}") };
-            assert_eq!((name.as_str(), matches!(body.body, Body::Group(_))), ("f", true), "{text}");
+            let Body::Function { name, function } = first(&format!("{text} # text\na")).body else { panic!("{text}") };
+            assert_eq!((name.as_str(), matches!(function.body.body, Body::Group(_))), ("f", true), "{text}");
+            assert!(function.text.starts_with(text), "{}", function.text);
         }
         let Body::Case { arms, .. } = first("case $x in a|b) c;; (esac2) ;& *) case y in z) d; esac; esac").body else { panic!() };
         assert_eq!(arms.iter().map(|arm| (arm.patterns.len(), arm.body.0.len(), arm.next)).collect::<Vec<_>>(), [
@@ -767,13 +790,13 @@ mod tests {
         let Simple { assignments, words, .. } = simple(&command);
         let seen: Vec<_> = assignments.iter().map(|a| (a.name.as_str(), a.index.is_some(), a.append)).collect();
         assert_eq!(seen, [("a", false, false), ("b", false, true), ("c", true, false), ("d", false, false), ("e", false, false)]);
-        assert_eq!(assignments[3].value, Value::Array(vec![word("x"), word("y")]));
+        assert_eq!(assignments[3].value, Value::Array(["x", "y"].map(element).to_vec()));
         assert!(matches!(&assignments[4].value, Value::Text(Word(parts)) if parts.len() == 2));
         assert_eq!(words.len(), 2);
         // One word each, though `$b` may hold several.
         let command = first("local a=$b c=(d e) -r");
         assert!(matches!(&simple(&command).words[1].0[1], Part::Variable { quoted: true, .. }));
-        assert_eq!(simple(&command).arrays, [("c".to_string(), vec![word("d"), word("e")])]);
+        assert_eq!(simple(&command).arrays, [("c".to_string(), ["d", "e"].map(element).to_vec())]);
         assert!(assignment(&word("1a=b")).is_none() && assignment(&word("a[b=c")).is_none() && assignment(&word("=")).is_none());
     }
 
@@ -786,21 +809,15 @@ mod tests {
     #[test]
     fn what_is_not_supported_is_named() {
         for (text, what) in [
-            ("a 3>b", "descriptor 3; only 0, 1 and 2 are there: 3>"),
-            ("exec 3<&1", "descriptor 3; only 0, 1 and 2 are there: 3<&"),
-            ("a >&3", ">&3"),
-            ("a 2>&-", ">&-"),
             ("a {b}>c", "a descriptor in {b}"),
             ("a <>b", "<>"),
-            ("a <(b)", "<( ), other than as < <( ),"),
-            ("a > >(b)", ">( ), other than as < <( ),"),
+            ("a > >(b)", ">( )"),
+            ("a >(b)", ">( )"),
             ("echo ${x@Q}", "${x@Q}"),
             ("echo ${!x*}", "${!x*}"),
             ("echo ${x^^a}", "${x^^a}"),
             ("ls *.+(a|b)", "a pattern with ( )"),
             ("[[ a == @(a|b) ]]", "a pattern with ( )"),
-            ("a=([b]=c)", "[INDEX]=VALUE in ( )"),
-            ("declare -A a", "an associative array (declare -A)"),
             ("select a in b; do c; done", "select"),
             ("coproc a", "coproc"),
         ] {

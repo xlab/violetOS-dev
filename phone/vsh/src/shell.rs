@@ -9,17 +9,18 @@ use crate::parse::escape::quote;
 use crate::glob::{self, characters};
 use crate::history::History;
 use crate::job::Job;
-use crate::parse::{Aliases, Arm, Assignment, Body, Command, Error, Item, List, Next, Pipeline, Redirect, Simple, Target, Value, Word, parse};
-use crate::streams::{Input, Output, Streams, pipe};
+use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Next, Pipeline, Redirect, Simple, Target, Value, Word, parse};
+use crate::streams::{End, Input, Output, Streams, descriptor, pipe};
 use crate::tty::Tty;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
-use variables::{SPACES, Variable};
+use variables::{Elements, Key, SPACES, Variable};
 
 /// Threads that run commands: a deep nest of `$(...)` and `( )` fits.
 const STACK: usize = 512 << 10;
@@ -97,7 +98,7 @@ impl Options {
             'a' => self.allexport = on,
             'E' => self.errtrace = on,
             // How it is here anyway, or about what a phone does not have.
-            'b' | 'h' | 'm' | 'p' | 'B' | 'H' | 'P' | 'T' => {}
+            'b' | 'h' | 'm' | 'p' | 'v' | 'B' | 'H' | 'P' | 'T' => {}
             _ => return Err(format!("no option -{letter}")),
         }
         Ok(())
@@ -118,7 +119,7 @@ impl Options {
             "allexport" => 'a',
             "errtrace" => 'E',
             "braceexpand" | "emacs" | "functrace" | "hashall" | "histexpand" | "history" | "interactive-comments" | "monitor" | "notify" | "physical"
-            | "posix" | "vi" => 'h',
+            | "posix" | "verbose" | "vi" => 'h',
             _ => return Err(format!("no option {name}")),
         };
         self.letter(letter, on)
@@ -172,7 +173,7 @@ impl Clone for Traps {
 pub struct Shell {
     pub cwd: String,
     pub variables: BTreeMap<String, Variable>,
-    pub functions: BTreeMap<String, Arc<Command>>,
+    pub functions: BTreeMap<String, Arc<Function>>,
     pub aliases: Aliases,
     pub options: Options,
     pub traps: Traps,
@@ -201,6 +202,8 @@ pub struct Shell {
     pub started: Instant,
     /// How far `getopts` is in an argument that holds several letters.
     pub letter: usize,
+    /// What `<(...)` wrote for the commands that run now.
+    files: Vec<PathBuf>,
     pub background: Arc<Mutex<Vec<Background>>>,
     /// The number of the last `&`.
     pub last_job: Option<usize>,
@@ -231,6 +234,7 @@ impl Shell {
             trapped: false,
             started: Instant::now(),
             letter: 0,
+            files: Vec::new(),
             background: Arc::default(),
             last_job: None,
             tty,
@@ -457,6 +461,7 @@ impl Shell {
             return 1;
         }
         self.depth += 1;
+        let files = self.files.len();
         let result = match &command.body {
             Body::Simple(simple) => self.simple(simple, &command.redirects, io),
             body if command.redirects.is_empty() => self.compound(body, io),
@@ -469,6 +474,9 @@ impl Shell {
             },
         };
         self.depth -= 1;
+        for file in self.files.drain(files..) {
+            let _ = std::fs::remove_file(file);
+        }
         result.unwrap_or_else(|error| {
             self.complain(io, &error);
             self.leave.get_or_insert(Leave::Line);
@@ -524,8 +532,8 @@ impl Shell {
                     1
                 }
             },
-            Body::Function { name, body } => {
-                self.functions.insert(name.clone(), body.clone());
+            Body::Function { name, function } => {
+                self.functions.insert(name.clone(), function.clone());
                 0
             }
         })
@@ -591,7 +599,7 @@ impl Shell {
         }
         let mut arrays = Vec::new();
         for (name, values) in &simple.arrays {
-            arrays.push((name, self.words(values, io)?));
+            arrays.push((name, self.elements(values, io)?));
         }
         let mut redirected;
         let io = if redirects.is_empty() {
@@ -626,36 +634,54 @@ impl Shell {
         let status = io.job.cancelled_status().unwrap_or_else(|| self.invoke(&words, io));
         self.put_back(hidden);
         for (name, values) in arrays {
-            self.set_array(name, values);
+            self.set_elements(name, false, values)?;
         }
         Ok(status)
     }
 
     fn give(&mut self, assignment: &Assignment, io: &Streams) -> Result<(), String> {
         let Assignment { name, index, append, value } = assignment;
-        let index = index.as_ref().map(|index| self.sum(index, io)).transpose()?;
+        let key = index.as_ref().map(|index| self.key_of(name, index, io)).transpose()?;
         match value {
             Value::Array(words) => {
-                let mut values = if *append { self.array(name).iter().flat_map(|array| array.values()).cloned().collect() } else { Vec::new() };
-                values.extend(self.words(words, io)?);
-                self.assign_array(name, values)
+                let elements = self.elements(words, io)?;
+                self.check(name)?;
+                self.set_elements(name, *append, elements)
             }
             Value::Text(word) => {
                 let mut value = self.text(word, io)?;
                 if *append {
-                    value = self.appended(name, index.unwrap_or(0), value);
+                    value = self.appended(name, key.as_ref(), value);
                 }
                 if self.options.xtrace {
                     self.complain(io, &format!("+ {name}={}", quote(&value)));
                 }
-                self.assign(name, index, value)
+                self.assign(name, key, value)
             }
         }
     }
 
+    /// What the word between the `[ ]` after a name stands for.
+    pub fn key_of(&mut self, name: &str, index: &Word, io: &Streams) -> Result<Key, String> {
+        let text = self.text(index, io)?;
+        self.key(name, &text)
+    }
+
+    /// The words of `NAME=(...)`.
+    fn elements(&mut self, elements: &[Element], io: &Streams) -> Result<Elements, String> {
+        let mut out = Elements::new();
+        for Element { index, word } in elements {
+            match index {
+                Some(index) => out.push((Some(self.text(index, io)?), self.text(word, io)?)),
+                None => out.extend(self.words(std::slice::from_ref(word), io)?.into_iter().map(|value| (None, value))),
+            }
+        }
+        Ok(out)
+    }
+
     /// `+=`: text goes on, an integer grows.
-    pub fn appended(&self, name: &str, index: i64, value: String) -> String {
-        let before = self.element(name, index).unwrap_or_default();
+    pub fn appended(&self, name: &str, key: Option<&Key>, value: String) -> String {
+        let before = self.element(name, key).unwrap_or_default();
         let plus = if self.variables.get(name).is_some_and(|variable| variable.integer) { "+" } else { "" };
         before + plus + &value
     }
@@ -681,14 +707,14 @@ impl Shell {
     /// Runs a command by its name and arguments.
     pub fn invoke(&mut self, words: &[String], io: &mut Streams) -> i32 {
         match self.functions.get(&words[0]).cloned() {
-            Some(body) => self.call(&body, words, io),
+            Some(function) => self.call(&function.body, words, io),
             None => self.invoke_command(words, io),
         }
     }
 
     /// The same, but not a function.
     pub fn invoke_command(&mut self, words: &[String], io: &Streams) -> i32 {
-        match builtins::find(&words[0]) {
+        match builtins::find(stands_in(&words[0])) {
             Some(builtin) => builtins::run(self, builtin, words, io),
             None => self.fresh().external(words, io),
         }
@@ -717,37 +743,58 @@ impl Shell {
     fn redirect(&mut self, redirects: &[Redirect], io: &Streams) -> Result<Streams, String> {
         let mut streams = io.clone();
         for Redirect { fd, to } in redirects {
-            let output = match to {
+            let end = match to {
                 Target::Read(word) => {
                     let name = self.text(word, io)?;
-                    streams.input = Input::File(self.open(&name, OpenOptions::new().read(true))?);
-                    continue;
+                    Some(End::Input(self.reads(&name, &streams).map_err(|error| format!("{name}: {}", why(&error)))?))
                 }
-                Target::Text(word) => {
-                    streams.input = Input::File(Arc::new(self.document(word, io)?));
-                    continue;
+                Target::Write(word) | Target::Append(word) => {
+                    let name = self.text(word, io)?;
+                    let output = self.writes(&name, matches!(to, Target::Append(_)), &streams);
+                    Some(End::Output(output.map_err(|error| format!("{name}: {}", why(&error)))?))
                 }
-                Target::Output(list) => {
-                    streams.input = Input::File(Arc::new(self.output(list, io)?));
-                    continue;
-                }
-                Target::Same(1) => streams.out.clone(),
-                Target::Same(_) => streams.err.clone(),
-                Target::Write(word) | Target::Append(word) => match self.text(word, io)?.as_str() {
-                    // Of the whole process, these would be somewhere else.
-                    "/dev/stdout" => streams.out.clone(),
-                    "/dev/stderr" => streams.err.clone(),
-                    name if matches!(to, Target::Append(_)) => Output::File(self.open(name, OpenOptions::new().append(true).create(true))?),
-                    name => Output::File(self.open(name, OpenOptions::new().write(true).create(true).truncate(true))?),
-                },
+                Target::Text(word) => Some(End::Input(Input::File(Arc::new(self.document(word, io)?)))),
+                Target::Output(list) => Some(End::Input(Input::File(Arc::new(self.output(list, io)?)))),
+                Target::Same(from) => Some(streams.get(*from)?),
+                Target::Close => None,
             };
-            if *fd == 1 { streams.out = output } else { streams.err = output }
+            streams.set(*fd, end)?;
         }
         Ok(streams)
     }
 
-    fn open(&self, name: &str, options: &OpenOptions) -> Result<Arc<File>, String> {
-        options.open(self.path(name)).map(Arc::new).map_err(|error| format!("{name}: {}", why(&error)))
+    /// A file to read from, by its name.
+    pub fn reads(&self, name: &str, io: &Streams) -> io::Result<Input> {
+        let Some(number) = descriptor(name) else { return Ok(Input::File(Arc::new(File::open(self.path(name))?))) };
+        match io.get(number) {
+            Ok(End::Input(input)) => Ok(input),
+            _ => Err(io::Error::other("cannot be read")),
+        }
+    }
+
+    fn writes(&self, name: &str, append: bool, io: &Streams) -> io::Result<Output> {
+        let Some(number) = descriptor(name) else {
+            let mut options = OpenOptions::new();
+            if append { options.append(true) } else { options.write(true).truncate(true) };
+            return Ok(Output::File(Arc::new(options.create(true).open(self.path(name))?)));
+        };
+        match io.get(number) {
+            Ok(End::Output(output)) => Ok(output),
+            _ => Err(io::Error::other("cannot be written to")),
+        }
+    }
+
+    /// `<(...)`: the name of a file with what the commands print. They have ended by then.
+    pub fn file(&mut self, list: &List, io: &Streams) -> Result<String, String> {
+        static NUMBER: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("vsh-{}-{}", std::process::id(), NUMBER.fetch_add(1, Relaxed)));
+        let file = File::create(&path).map_err(|error| format!("{}: {}", path.display(), why(&error)))?;
+        self.files.push(path.clone());
+        let mut shell = self.clone();
+        let mut streams = Streams { out: Output::File(Arc::new(file)), ..io.clone() };
+        shell.run(&list.0, &mut streams);
+        shell.finish(&streams);
+        Ok(path.to_string_lossy().into_owned())
     }
 
     /// A pipe that a here-document comes out of. It may be longer than a pipe holds.
@@ -769,6 +816,14 @@ impl Shell {
         };
         thread::Builder::new().stack_size(STACK).spawn(run).map_err(|error| why(&error))?;
         Ok(reader)
+    }
+}
+
+/// The command that a program's path stands for: `/usr/bin/env` is `env`. The phone keeps no such files.
+pub fn stands_in(name: &str) -> &str {
+    match name.rsplit_once('/') {
+        Some(("/bin" | "/sbin" | "/usr/bin" | "/usr/sbin" | "/usr/local/bin", base)) if !Path::new(name).exists() => base,
+        _ => name,
     }
 }
 
@@ -870,6 +925,52 @@ mod tests {
     }
 
     #[test]
+    fn arrays_with_names() {
+        check("named", &[
+            ("declare -A m=([a]=1 [\"b c\"]='x y'); m[a]+=2; echo ${m[a]} \"${m[b c]}\" ${#m[@]} \"${!m[@]}\" ${m[z]-none}", 0, "12 x y 2 a b c none\n"),
+            ("k='b c'; unset 'm[a]'; [[ -v m[$k] && ! -v m[a] ]] && echo ${!m[*]}; m+=([d]=); declare -p m", 0, "b c\ndeclare -A m=([b\\ c]=x\\ y [d]='')\n"),
+            ("declare -A n; for w in a b a; do ((n[$w]++, n[\"$w\"]++)); done; echo ${n[a]} ${n[b]}; o=(1); declare -A o", 1, "4 2\ndeclare: o has numbers already, not names\n"),
+            ("m=(x)", 1, "m needs [NAME]=VALUE\n"),
+            ("f() { local -A in=([k]=v); echo ${in[k]}; }; f; echo ${in-gone}", 0, "v\ngone\n"),
+            ("a=([3]=c [1]=a d); echo ${!a[@]} ${a[-1]} ${a[a[1]=3]}; a[-9]=x", 1, "1 2 3 c c\na: no such index\n"),
+            ("readonly r=(p q); echo ${r[1]}; r[0]=x", 1, "q\nr is readonly\n"),
+            ("i=0; while ((i < 20000)); do b[i]=$i; ((i++)); done; echo ${#b[@]}", 0, "20000\n"),
+        ]);
+    }
+
+    #[test]
+    fn descriptors() {
+        check("descriptors", &[
+            ("exec 3> f 4>&1; echo in >&3; echo out >&4; exec 3>&-; cat f; echo x >&3", 1, "out\nin\n3: no such descriptor\n"),
+            ("printf 'a b\\nc d\\n' > g; while read -ru 5 x y; do echo $y; done 5< g; cat <&5", 1, "b\nd\n5: no such descriptor\n"),
+            ("{ echo o; echo e >&2; } 3>&1 1>&2 2>&3 3>&- | sed s/^/pipe:/", 0, "pipe:e\no\n"),
+            ("exec 9>&2 2> /dev/null; echo no >&2; exec 2>&9 9>&-; echo yes >&2", 0, "yes\n"),
+            ("cat /dev/fd/0 - <<< a; cat 7<<< b /dev/fd/7; echo $(< /dev/fd/7) 7<<< c", 0, "a\nb\n\n/dev/fd/7: cannot be read\n"),
+            ("echo a >&300", 2, "300: descriptors end at 255\n"),
+        ]);
+    }
+
+    #[test]
+    fn files_from_commands() {
+        check("substitution", &[
+            ("cat <(echo a) <(echo b; exit 3); echo $?; /bin/cat --  <(echo c)", 0, "a\nb\n0\nc\n"),
+            ("f=<(echo d); [ -e $f ] || echo gone; for f in <(echo e); do cat $f; done", 0, "gone\ne\n"),
+        ]);
+    }
+
+    /// What fx runs to learn what a login shell has set up, and to give that to later ones.
+    #[test]
+    fn looking_at_the_shell_itself() {
+        check("itself", &[
+            ("f() { echo hi; } # text\nunset -f nothing; declare -f f; declare -F; declare -F f; compgen -A function; declare -f g", 1, "f() { echo hi; } # text\ndeclare -f f\nf\nf\n"),
+            ("unalias -a; alias a='b c'; alias -p; compgen -a; \\builtin eval -- 'echo $1' $((1+1))", 0, "alias a='b c'\na\n2\n"),
+            ("shopt -p nullglob globasciiranges; shopt -s nullglob; shopt -p nullglob; trap - DEBUG; set +x +v", 0, "shopt -u nullglob\nshopt -s globasciiranges\nshopt -s nullglob\n"),
+            ("env -i A=1 env -0 | tr '\\0' ,; /usr/local/bin/pwd > /dev/null && echo is; ((BASH_VERSINFO[0] > 3)) && echo new", 0, "A=1,is\nnew\n"),
+            ("read -t 0.05 x < <(sleep 0.3); echo $?; read -t 5 x <<< in; echo $? $x", 0, "142\n0 in\n"),
+        ]);
+    }
+
+    #[test]
     fn background_jobs() {
         check("background", &[
             ("sleep 60 & /bin/sleep 60 & jobs | cut -d ' ' -f 1-4", 0, "[1] running  sleep\n[2] running  /bin/sleep\n"),
@@ -888,7 +989,7 @@ mod tests {
             let mut shell = shell(&folder("interrupt"));
             let text = Arc::new(Mutex::new(Vec::new()));
             let job = Job::new();
-            let io = Streams { input: Input::Empty, out: Output::Text(text.clone()), err: Output::Text(text.clone()), job: job.clone() };
+            let io = Streams::new(Input::Empty, Output::Text(text.clone()), Output::Text(text.clone()), job.clone());
             let started = Instant::now();
             let status = std::thread::scope(|scope| {
                 let run = scope.spawn(|| shell.run_text(line, &io));

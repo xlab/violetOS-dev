@@ -57,7 +57,7 @@ fn files() {
 fn session() {
     check("session", &[
         ("cd nowhere; cd /usr/./bin/..; pwd; cd - > /dev/null; cd -", 0, "/usr\n/usr\ncd: nowhere: No such file or directory\n"),
-        ("alias hi='echo hello |'; alias hi; unalias hi; hi", 127, "hi='echo hello |'\nhi: not found\n"),
+        ("alias hi='echo hello |'; alias hi; unalias hi; hi", 127, "alias hi='echo hello |'\nhi: not found\n"),
         ("which cd cat; which nosuch", 1, "cd: in the shell\ncat: in the shell\n"),
         ("TZ=UTC0 date +%Z; TZ=CET-1 date +%z", 0, "UTC\n+0100\n"),
         ("sleep x; sleep 0.01 && echo ok", 0, "ok\nsleep: needs a number of seconds\n"),

@@ -41,7 +41,7 @@ pub fn test_word(shell: &Shell, io: &Streams, operator: &str, word: &str) -> boo
             "2" => shows(&io.err),
             _ => false,
         },
-        "-v" => shell.element(word, 0).is_some() || shell.variables.contains_key(word),
+        "-v" => shell.is_set(word),
         _ => about().is_some(),
     }
 }

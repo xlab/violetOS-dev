@@ -4,17 +4,43 @@ use crate::parse::is_name;
 use crate::shell::{Background, Shell};
 use crate::shell::sum;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub type Array = BTreeMap<usize, String>;
+/// Where an element of an array is.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Key {
+    Number(usize),
+    /// After `declare -A`.
+    Name(String),
+    /// Below zero, further from the end than there are elements.
+    Nowhere,
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Key::Number(number) => number.fmt(out),
+            Key::Name(name) => name.fmt(out),
+            Key::Nowhere => Ok(()),
+        }
+    }
+}
+
+pub type Array = BTreeMap<Key, String>;
+
+/// The words of `NAME=(...)`, each with what its `[ ]` holds, if it has one.
+pub type Elements = Vec<(Option<String>, String)>;
 
 #[derive(Clone, Default)]
 pub struct Variable {
     pub value: String,
     /// `a=(x y)`: then `value` is not used.
     pub array: Option<Arc<Array>>,
+    /// `declare -A`: the elements have names, not numbers.
+    pub named: bool,
     pub exported: bool,
     pub readonly: bool,
     /// `declare -i`: what is assigned is a sum.
@@ -28,7 +54,7 @@ impl Shell {
     pub fn get(&self, name: &str) -> Option<&str> {
         let variable = self.variables.get(name)?;
         match &variable.array {
-            Some(array) => array.get(&0).map(String::as_str),
+            Some(array) => array.get(&first(variable.named)).map(String::as_str),
             None => Some(&variable.value),
         }
     }
@@ -37,7 +63,7 @@ impl Shell {
     pub fn set(&mut self, name: &str, value: String) {
         let variable = self.variables.entry(name.into()).or_default();
         variable.value = value;
-        variable.array = None;
+        (variable.array, variable.named) = (None, false);
         variable.exported |= self.options.allexport;
     }
 
@@ -46,9 +72,13 @@ impl Shell {
         self.variables.get_mut(name).unwrap().exported = true;
     }
 
-    /// `NAME=value` or `NAME[index]=value`
-    pub fn assign(&mut self, name: &str, index: Option<i64>, mut value: String) -> Result<(), String> {
+    /// `NAME=value` or `NAME[key]=value`
+    pub fn assign(&mut self, name: &str, key: Option<Key>, value: String) -> Result<(), String> {
         self.check(name)?;
+        self.put(name, key, value)
+    }
+
+    fn put(&mut self, name: &str, key: Option<Key>, mut value: String) -> Result<(), String> {
         if self.variables.get(name).is_some_and(|variable| variable.integer) {
             value = sum::evaluate(&value, self)?.to_string();
         }
@@ -56,15 +86,60 @@ impl Shell {
             let past = Duration::from_secs(value.parse().unwrap_or(0));
             self.started = Instant::now().checked_sub(past).unwrap_or(self.started);
         }
-        let array = self.variables.get(name).and_then(|variable| variable.array.clone());
-        if index.is_none() && array.is_none() {
+        if key == Some(Key::Nowhere) {
+            return Err(format!("{name}: no such index"));
+        }
+        let named = self.is_named(name);
+        // Taken out, so that an array which nobody else has is changed in place.
+        let array = self.variables.get_mut(name).and_then(|variable| variable.array.take());
+        if key.is_none() && array.is_none() {
             self.set(name, value);
             return Ok(());
         }
         let mut array = array.or_else(|| self.array(name)).unwrap_or_default();
-        let at = place(&array, index.unwrap_or(0)).ok_or_else(|| format!("{name}: no such index"))?;
-        Arc::make_mut(&mut array).insert(at, value);
+        Arc::make_mut(&mut array).insert(key.unwrap_or(first(named)), value);
         self.variables.entry(name.into()).or_default().array = Some(array);
+        Ok(())
+    }
+
+    fn is_named(&self, name: &str) -> bool {
+        self.variables.get(name).is_some_and(|variable| variable.named)
+    }
+
+    /// What the text between `[ ]` after a name stands for: a sum, or after `declare -A` itself.
+    pub fn key(&mut self, name: &str, text: &str) -> Result<Key, String> {
+        if self.is_named(name) {
+            return Ok(Key::Name(text.into()));
+        }
+        let index = sum::evaluate(text, self)?;
+        Ok(self.place(name, index))
+    }
+
+    /// An index below zero counts from the end.
+    pub fn place(&self, name: &str, index: i64) -> Key {
+        let end = if index < 0 { self.array(name).map_or(0, |array| end(&array)) as i64 } else { 0 };
+        usize::try_from(end + index).map_or(Key::Nowhere, Key::Number)
+    }
+
+    /// `NAME=(...)`, or `+=`, even if it is readonly: `readonly a=(x)` made it that before.
+    pub fn set_elements(&mut self, name: &str, append: bool, elements: Elements) -> Result<(), String> {
+        let before = self.array(name).filter(|_| append).unwrap_or_default();
+        let named = self.is_named(name);
+        let mut next = end(&before);
+        let variable = self.variables.entry(name.into()).or_default();
+        // No program can be given an array.
+        (variable.array, variable.exported) = (Some(before), false);
+        for (index, value) in elements {
+            let key = match index {
+                Some(index) => self.key(name, &index)?,
+                None if named => return Err(format!("{name} needs [NAME]=VALUE")),
+                None => Key::Number(next),
+            };
+            if let Key::Number(number) = key {
+                next = number + 1;
+            }
+            self.put(name, Some(key), value)?;
+        }
         Ok(())
     }
 
@@ -76,9 +151,8 @@ impl Shell {
 
     pub fn set_array(&mut self, name: &str, values: Vec<String>) {
         let variable = self.variables.entry(name.into()).or_default();
-        variable.array = Some(Arc::new(values.into_iter().enumerate().collect()));
-        // No program can be given an array.
-        variable.exported = false;
+        variable.array = numbered(values);
+        (variable.named, variable.exported) = (false, false);
     }
 
     /// Whether the name may be given a value.
@@ -93,32 +167,40 @@ impl Shell {
     }
 
     /// `unset NAME` or `unset 'NAME[index]'`
-    pub fn unset(&mut self, name: &str, index: Option<i64>) -> Result<(), String> {
+    pub fn unset(&mut self, name: &str, key: Option<Key>) -> Result<(), String> {
         self.check(name)?;
-        match (index, self.variables.get_mut(name).and_then(|variable| variable.array.as_mut())) {
-            (Some(index), Some(array)) => {
-                if let Some(at) = place(array, index) {
-                    Arc::make_mut(array).remove(&at);
-                }
-            }
+        match (key, self.variables.get_mut(name).and_then(|variable| variable.array.as_mut())) {
+            (Some(key), Some(array)) => drop(Arc::make_mut(array).remove(&key)),
             _ => drop(self.variables.remove(name)),
         }
         Ok(())
     }
 
-    /// `$name` or `${name[index]}`: None when it is not set.
-    pub fn element(&self, name: &str, index: i64) -> Option<String> {
+    /// `$name` or `${name[key]}`: None when it is not set.
+    pub fn element(&self, name: &str, key: Option<&Key>) -> Option<String> {
         if let Some(value) = self.own(name) {
-            return (index == 0).then_some(value);
+            return matches!(key, None | Some(Key::Number(0))).then_some(value);
         }
-        let array = self.array(name)?;
-        array.get(&place(&array, index)?).cloned()
+        let first = first(self.is_named(name));
+        self.array(name)?.get(key.unwrap_or(&first)).cloned()
     }
 
-    /// All that `${name[@]}` is, with the indexes. One value is an array of one.
+    /// Whether `name` or `name[key]` is there.
+    pub fn is_set(&self, text: &str) -> bool {
+        let Some((name, index)) = text.strip_suffix(']').and_then(|text| text.split_once('[')) else { return self.element(text, None).is_some() };
+        let key = match index.parse() {
+            _ if self.is_named(name) => Key::Name(index.into()),
+            Ok(index) => self.place(name, index),
+            Err(_) => return matches!(index, "@" | "*") && self.array(name).is_some_and(|array| !array.is_empty()),
+        };
+        self.element(name, Some(&key)).is_some()
+    }
+
+    /// All that `${name[@]}` is, with the keys. One value is an array of one.
     pub fn array(&self, name: &str) -> Option<Arc<Array>> {
-        let numbered = |values: Vec<String>| Some(Arc::new(values.into_iter().enumerate().collect()));
         match name {
+            // Scripts ask for these before they use what only bash has.
+            "BASH_VERSINFO" => return numbered(["5", "2", "0", "1", "vsh", "aarch64"].map(String::from).to_vec()),
             "@" | "*" => return numbered(self.arguments[1..].to_vec()),
             "PIPESTATUS" => return numbered(self.statuses.iter().map(i32::to_string).collect()),
             "FUNCNAME" => return numbered(self.calls.iter().rev().map(|call| call.name.clone()).collect()),
@@ -149,6 +231,8 @@ impl Shell {
             "PPID" => unsafe { libc::getppid() }.to_string(),
             "UID" | "EUID" => unsafe { libc::getuid() }.to_string(),
             "OSTYPE" => "linux".into(),
+            "BASH" => "/bin/bash".into(),
+            "BASH_VERSION" => "5.2.0(1)-vsh".into(),
             "LINENO" => self.line.to_string(),
             "SECONDS" => self.started.elapsed().as_secs().to_string(),
             "RANDOM" => (RandomState::new().build_hasher().finish() & 0x7fff).to_string(),
@@ -157,8 +241,16 @@ impl Shell {
     }
 }
 
-/// Where an index is; one below zero counts from the end.
-fn place(array: &Array, index: i64) -> Option<usize> {
-    let end = array.last_key_value().map_or(0, |(last, _)| *last as i64 + 1);
-    usize::try_from(if index < 0 { end + index } else { index }).ok()
+/// Where `$name` finds the value of an array.
+fn first(named: bool) -> Key {
+    if named { Key::Name("0".into()) } else { Key::Number(0) }
+}
+
+/// The number after the last.
+fn end(array: &Array) -> usize {
+    if let Some((Key::Number(last), _)) = array.last_key_value() { last + 1 } else { 0 }
+}
+
+fn numbered(values: Vec<String>) -> Option<Arc<Array>> {
+    Some(Arc::new(values.into_iter().enumerate().map(|(number, value)| (Key::Number(number), value)).collect()))
 }

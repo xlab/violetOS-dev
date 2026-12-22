@@ -2,7 +2,7 @@
 //! pipes to the pane. Each takes one of the phone's few app slots.
 
 use crate::job::Job;
-use crate::shell::{Shell, why};
+use crate::shell::{Shell, stands_in, why};
 use crate::streams::{Input, Output, Streams, pipe};
 use crate::tty::Tty;
 use std::fs::File;
@@ -79,15 +79,22 @@ impl Shell {
         folders.map(|folder| self.path(folder).join(name)).find(|path| path.is_file())
     }
 
+    /// A program by its bare name, which may be one of toybox's.
+    fn program(&self, name: &str) -> Option<(PathBuf, Vec<String>)> {
+        let toy = || toys().iter().any(|toy| toy == name).then(|| (TOYBOX.into(), vec![name.into()]));
+        self.search(name).map(|path| (path, Vec::new())).or_else(toy)
+    }
+
     fn find(&self, name: &str) -> Result<Found, (i32, String)> {
+        let name = stands_in(name);
         let path = if name.contains('/') {
             self.path(name)
-        } else if let Some(path) = self.search(name) {
-            path
-        } else if toys().iter().any(|toy| toy == name) {
-            return Ok(Found::Program(TOYBOX.into(), vec![name.into()]));
         } else {
-            return Err((NOT_FOUND, "not found".into()));
+            match self.program(name) {
+                Some((path, before)) if before.is_empty() => path,
+                Some((path, before)) => return Ok(Found::Program(path, before)),
+                None => return Err((NOT_FOUND, "not found".into())),
+            }
         };
         if path.is_dir() {
             return Err((NOT_RUNNABLE, "is a folder".into()));
@@ -113,10 +120,12 @@ impl Shell {
         if matches!(base, "sh" | "bash" | "ash" | "dash" | "vsh") {
             return Ok(Found::Script(path));
         }
-        let Some(program) = Some(PathBuf::from(&interpreter)).filter(|path| path.is_file()).or_else(|| self.search(base)) else {
+        let own = Path::new(&interpreter).is_file().then(|| (interpreter.clone().into(), Vec::new()));
+        let Some((program, mut arguments)) = own.or_else(|| self.program(base)) else {
             return Err((NOT_RUNNABLE, format!("the phone has no {interpreter}")));
         };
-        Ok(Found::Program(program, words.chain([path.to_string_lossy().into_owned()]).collect()))
+        arguments.extend(words.chain([path.to_string_lossy().into_owned()]));
+        Ok(Found::Program(program, arguments))
     }
 
     fn start(&self, name: &str, path: &Path, arguments: &[String], console: bool, io: &Streams) -> std::io::Result<i32> {

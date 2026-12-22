@@ -19,9 +19,7 @@ pub use test::{BINARY_TESTS, is_unary_test, test_word, test_words};
 use crate::job::cancelled;
 use crate::shell::{Shell, why};
 use crate::streams::{Input, Reader, Streams, Writer};
-use std::fs::File;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
-use std::sync::Arc;
 
 pub struct Builtin {
     pub name: &'static str,
@@ -97,19 +95,21 @@ impl Call<'_> {
     }
 
     pub fn input(&self) -> Reader {
-        Reader { from: self.io.input.clone(), job: self.io.job.clone() }
+        Reader::new(self.io.input.clone(), &self.io.job)
     }
 
     /// A file by its name, or the input for "-".
     pub fn open(&self, name: &str) -> io::Result<Reader> {
-        if matches!(name, "-" | "/dev/stdin") {
+        if name == "-" {
             return Ok(self.input());
         }
-        let file = File::open(self.shell.path(name))?;
-        if file.metadata()?.is_dir() {
+        let from = self.shell.reads(name, self.io)?;
+        if let Input::File(file) = &from
+            && file.metadata()?.is_dir()
+        {
             return Err(io::Error::other("is a folder"));
         }
-        Ok(Reader { from: Input::File(Arc::new(file)), job: self.io.job.clone() })
+        Ok(Reader::new(from, &self.io.job))
     }
 
     /// `each` for every file named, or for the input when none is.
@@ -231,8 +231,8 @@ fn help(call: &mut Call) -> io::Result<i32> {
         call.out,
         "\x1b[1mPrograms\x1b[0m\n  /bin/python3. A program has pipes, not a terminal: full-screen ones do not work.\n\
          \x1b[1mLanguage\x1b[0m\n  | |& < > >> 2>&1 &> && || ; & ! {{ }} ( ) if while until for case NAME() {{ }}\n  \
-         $NAME ${{NAME...}} NAME=( ) $(command) $(( )) (( )) [[ ]] {{a,b}} {{1..9}} * ? [a-z] <<END <<< < <(command)\n  \
-         Not here: descriptors above 2, <( ) as a file, declare -A, select, coproc, +( )"
+         $NAME ${{NAME...}} NAME=( ) $(command) $(( )) (( )) [[ ]] {{a,b}} {{1..9}} * ? [a-z] <<END <<< <(command)\n  \
+         Not here: descriptors above 2 for programs, >( ), select, coproc, +( )"
     )?;
     Ok(0)
 }
