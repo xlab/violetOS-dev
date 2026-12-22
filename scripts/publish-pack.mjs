@@ -7,10 +7,12 @@
  *    node scripts/publish-pack.mjs             writes packs/published
  *    node scripts/publish-pack.mjs --upload    and puts it into R2_BUCKET
  *
- *  wrangler takes the account from CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID, or
- *  from the login WRANGLER_PROFILE names.
+ *  Takes CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, an account token that needs
+ *  no more than to write objects of this one bucket. Such a token works only on R2's
+ *  S3 interface, where its id is the name and its hash the password.
  */
 import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -23,8 +25,8 @@ const FROM = join(ROOT, 'packs', PACK);
 const TO = join(ROOT, 'packs/published', PACK);
 const BUCKET = process.env.R2_BUCKET || 'violetos-images';
 
-const FOR_GOOD = ['--content-type', 'application/octet-stream', '--content-encoding', 'br', '--cache-control', 'public, max-age=31536000, immutable'];
-const FOR_A_MINUTE = ['--content-type', 'application/json; charset=utf-8', '--cache-control', 'public, max-age=60'];
+const FOR_GOOD = {'Content-Type': 'application/octet-stream', 'Content-Encoding': 'br', 'Cache-Control': 'public, max-age=31536000, immutable'};
+const FOR_A_MINUTE = {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=60'};
 
 async function prepare(image) {
   const file = `${image.sha256.slice(0, 16)}/${image.file}`;
@@ -42,18 +44,37 @@ async function prepare(image) {
   return {...image, file};
 }
 
-function put(file, headers) {
-  const profile = process.env.WRANGLER_PROFILE ? ['--profile', process.env.WRANGLER_PROFILE] : [];
-  const command = ['--yes', 'wrangler@4', 'r2', 'object', 'put', `${BUCKET}/packs/${PACK}/${file}`, '--remote', '--file', join(TO, file), ...headers, ...profile];
-  console.log(`put ${BUCKET}/packs/${PACK}/${file}`);
-  const {status} = spawnSync('npx', command, {stdio: ['ignore', 'ignore', 'inherit']});
-  if (status !== 0) process.exit(1);
+async function login() {
+  const {CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: token} = process.env;
+  if (!account || !token) throw new Error('--upload needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN');
+  const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${account}/tokens/verify`, {headers: {Authorization: `Bearer ${token}`}});
+  const {result} = await response.json();
+  if (result?.status !== 'active') throw new Error('Cloudflare does not accept the token');
+  return {store: `https://${account}.r2.cloudflarestorage.com/${BUCKET}`, user: `${result.id}:${createHash('sha256').update(token).digest('hex')}`};
+}
+
+/** curl signs the request. It gets the password through its input, where no list of processes shows it. */
+function put({store, user}, file, headers) {
+  const key = `packs/${PACK}/${file}`;
+  const options = [
+    ['url', `${store}/${key}`],
+    ['upload-file', join(TO, file)],
+    ['aws-sigv4', 'aws:amz:auto:s3'],
+    ['user', user],
+    ['retry', '3'],
+    ...Object.entries(headers).map(([name, value]) => ['header', `${name}: ${value}`]),
+  ];
+  const input = options.map(([name, value]) => `${name} = "${value}"\n`).join('');
+  const {status} = spawnSync('curl', ['-sS', '--fail-with-body', '-K', '-'], {input, stdio: ['pipe', 'inherit', 'inherit']});
+  if (status !== 0) throw new Error(`${key} was not stored`);
+  console.log(`stored ${BUCKET}/${key}`);
 }
 
 const manifest = JSON.parse(readFileSync(join(FROM, 'manifest.json'), 'utf8'));
 manifest.images = await Promise.all(manifest.images.map(prepare));
 writeFileSync(join(TO, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 if (process.argv.includes('--upload')) {
-  for (const {file} of manifest.images) put(file, FOR_GOOD);
-  put('manifest.json', FOR_A_MINUTE);
+  const bucket = await login();
+  for (const {file} of manifest.images) put(bucket, file, FOR_GOOD);
+  put(bucket, 'manifest.json', FOR_A_MINUTE);
 }
