@@ -14,12 +14,14 @@ VIOLETOS_TREE  ?= $(CURDIR)/VioletOS
 # Where `make source` takes the image from.
 EMULATOR_DIR   ?= /Applications/Violet Agent.app/Contents/Resources/Emulator
 DEV_PORT       ?= 7780
+TUNNEL_PORT    ?= 7781
 ZIG            ?= $(shell [ -x /opt/zig-0.17.0/zig ] && echo /opt/zig-0.17.0/zig || echo zig)
 STATE          ?= $(TMPDIR)violetos-native
 export TINYARM_DIR VIOLETOS_TREE DEV_PORT ZIG
 
 .PHONY: help init wraithterm image source all tinyarm vsh pack install dev build preview deploy-site
 .PHONY: test typecheck test-web test-vsh test-pack test-shell native clean
+.PHONY: tunnel install-worker test-tunnel test-worker
 
 help: ## Show this list
 	@awk -F':.*## ' '/^[a-z-]+:.*## /{printf "  make %-11s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -56,6 +58,9 @@ install:
 dev: ## Serve the app with hot reload on DEV_PORT
 	cd webapp && pnpm dev
 
+tunnel: ## Run the phone's network here, for make dev VITE_TUNNEL_URL=ws://127.0.0.1:7781/tcp
+	cd tunnel && LISTEN=127.0.0.1:$(TUNNEL_PORT) DEV_ORIGINS=http://127.0.0.1:$(DEV_PORT),http://localhost:$(DEV_PORT) go run .
+
 build: ## Build the static site into webapp/dist (packs are served beside it)
 	cd webapp && pnpm typecheck && pnpm build
 
@@ -65,7 +70,7 @@ preview: build ## Serve the built site
 deploy-site: ## Put webapp/dist on Cloudflare Pages (CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN)
 	cd webapp && wrangler pages deploy --project-name violetos --branch main --commit-dirty=true
 
-test: typecheck test-web test-vsh test-pack test-shell ## Every check (test-shell boots the phone)
+test: typecheck test-web test-vsh test-pack test-tunnel test-worker test-shell ## Every check (test-shell boots the phone)
 
 typecheck:
 	cd webapp && pnpm typecheck
@@ -78,6 +83,15 @@ test-vsh:
 
 test-pack:
 	node --test scripts/pack-shell.test.mjs
+
+test-tunnel:  # the TCP half of the network, with the race detector
+	cd tunnel && go vet ./... && go test -race ./...
+
+test-worker: install-worker  # its Cloudflare half
+	cd worker && pnpm typecheck && pnpm test
+
+install-worker:
+	cd worker && pnpm install --frozen-lockfile
 
 test-shell: $(TINYARM_DIR)/zig-out/bin/tinyarm
 	scripts/test-shell.py --state "$(STATE)"

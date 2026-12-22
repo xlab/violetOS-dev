@@ -45,6 +45,7 @@ that copy only while there is no `packs/source/built`.
 | `image` | Building the phone's image: the builder image with the tools, the build in it, the apps it must have |
 | `scripts/pack.mjs` | Puts the shell into the image and writes `packs/violetos` |
 | `scripts/native.py` | The same phone in the native TinyARM, for work without a browser |
+| `worker`, `tunnel` | The service that opens the phone's TCP connections: a Cloudflare Worker, and the Go program behind it ([docs/network.md](docs/network.md)) |
 | `docs/specs` | What the image needs from its machine and its host, read out of the sources and the binary |
 | `VioletOS`, `vendor/*` | Checkouts of their own, not part of this repository |
 
@@ -92,8 +93,9 @@ Cross-Origin-Embedder-Policy: require-corp
 
 ## Limits
 
-- The phone reaches only what the page answers for it: names, the clock, the shell. A browser tab cannot open TCP
-  connections, so the web and Violet's relay need a WebSocket tunnel that does not exist yet.
+- A browser tab cannot open TCP connections. The phone's go through a service of its own, with limits, when the page is built
+  with `VITE_TUNNEL_URL` ([docs/network.md](docs/network.md)). Without it the phone reaches only what the page answers: the
+  clock and the shell. There is no UDP, nothing can connect to the phone, and programs started in the shell have no network.
 - There is no language model behind the chat. What you type runs in the phone's shell, or goes into a prompt for a coding
   agent of yours.
 - The phone's disk lives in the browser (OPFS). Clearing site data erases it.

@@ -184,9 +184,9 @@ On a snapshot restore set every slot whose state is CONNECTING or OPEN to PEER_C
 - Magic absent: `online()` = 0, every connect returns ENETUNREACH at once (net.rs:396-399); Home runs, clock stays at build time.
 - Magic present but the relay stops: a command never acked reads as CONNECTING forever (net.rs:433-438); apps see a hanging connect.
   So publish the magic only if the relay really runs, and always ack.
-- A browser has no raw sockets. Suggested transports behind `startDial`: (a) in-page servers for the `.violet` names; (b) a WebSocket
-  tunnel in the dev server (open/data/end/error frames); (c) else FAILED 101. TLS runs in the guest, so `fetch()` cannot stand in
-  for port 443.
+- A browser has no raw sockets. Behind `startDial` are (a) in-page servers for the `.violet` names; (b) a WebSocket to a tunnel for
+  everything else (`docs/network.md`, with its errnos); (c) without a tunnel, FAILED 101. TLS runs in the guest, so `fetch()` cannot
+  stand in for port 443.
 - **Clock**: the guest sets its clock by SNTP over UDP slots to `time.cloudflare.com`, `time.google.com`, `pool.ntp.org` port 123
   (runtime/open/sntp.rs:32), when `online` is 1 or 3 (timesync.rs:102). A round starts 5 s after the network is up and lasts at most 8 s; each
   server is asked twice (by name, to learn its address, then at that address). The clock is set when **two of the three** agree within 2 s.
