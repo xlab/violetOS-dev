@@ -1,7 +1,6 @@
 //! Where a command reads and writes.
 
 use crate::job::Job;
-use crate::parse::Redirect;
 use crate::tty::Tty;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -57,12 +56,11 @@ impl Streams {
         }
     }
 
-    /// Goes on with what a command left whose `redirects` were its own. Only these end with it: `exec` in it may have
-    /// changed others.
-    pub fn follow(&mut self, left: Streams, redirects: &[Redirect]) {
+    /// Goes on with what a command left whose own `redirected` ones end with it. `exec` in it may have changed others.
+    pub fn follow(&mut self, left: Streams, redirected: &[u8]) {
         let before = std::mem::replace(self, left);
-        for Redirect { fd, .. } in redirects {
-            let _ = self.set(*fd, before.get(*fd).ok());
+        for descriptor in redirected {
+            let _ = self.set(*descriptor, before.get(*descriptor).ok());
         }
     }
 

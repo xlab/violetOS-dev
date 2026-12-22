@@ -3,6 +3,7 @@
 //! interpreter is this program (scripts/pack.mjs), so their name comes first.
 
 use crate::builtins::ALWAYS;
+use crate::bytes;
 use crate::history::History;
 use crate::job::{Job, Process, know};
 use crate::link::Outbox;
@@ -26,14 +27,14 @@ pub fn run(arguments: Vec<String>) -> i32 {
             return 2;
         }
     };
-    let variable = |name| std::env::var(name).ok();
+    let variable = |name| std::env::var_os(name).map(bytes::from_os);
     let size = |name, usual| variable(name).and_then(|text| text.parse().ok()).unwrap_or(usual);
     let term = variable("TERM").unwrap_or("dumb".into());
     let tty = Arc::new(Tty::new(0, Arc::new(Outbox::default()), size("COLUMNS", 80), size("LINES", 24), &term, true));
     let home = variable("HOME").unwrap_or_else(phone::home);
-    let mut shell = Shell::new(tty, Arc::new(History::new(PathBuf::new())), &home, std::env::vars());
+    let mut shell = Shell::new(tty, Arc::new(History::new(PathBuf::new())), &home, bytes::environment());
     if let Ok(folder) = std::env::current_dir() {
-        shell.cwd = folder.to_string_lossy().into_owned();
+        shell.cwd = bytes::from_os(folder);
         shell.export("PWD", shell.cwd.clone());
     }
     let job = Job::new();
@@ -132,12 +133,10 @@ impl Request {
         match self.from {
             Source::Command(text) => shell.include(&text, io),
             Source::Input => shell.run_input(io),
-            Source::File(name) => match std::fs::read(shell.path(&name)) {
-                // Of a script it is the first line that has no such byte. More may follow it than commands.
-                Ok(text) if !text.split(|&byte| byte == b'\n').next().unwrap_or_default().contains(&0) => shell.include(&String::from_utf8_lossy(&text), io),
-                result => {
-                    let what = result.map_or_else(|error| why(&error), |_| "is no script".into());
-                    shell.complain(io, &format!("{name}: {what}"));
+            Source::File(name) => match std::fs::read(shell.path(&name)).and_then(|text| bytes::script(&text)) {
+                Ok(text) => shell.include(&text, io),
+                Err(error) => {
+                    shell.complain(io, &format!("{name}: {}", why(&error)));
                     return if shell.path(&name).exists() { 126 } else { 127 };
                 }
             },

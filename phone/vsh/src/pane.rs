@@ -1,5 +1,6 @@
 //! One pane: a session with prompt, editor and history, or one command line.
 
+use crate::bytes;
 use crate::complete;
 use crate::editor::{Editor, Step};
 use crate::frame::{EXIT, OPENED, Open};
@@ -54,7 +55,7 @@ fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
     // Before the first unlock this does not last, so it is done for every pane.
     let _ = std::fs::create_dir_all(&home);
     let history = HISTORY.get_or_init(|| Arc::new(History::new(Path::new(&home).join("history")))).clone();
-    let mut shell = Shell::new(tty.clone(), history, &home, std::env::vars());
+    let mut shell = Shell::new(tty.clone(), history, &home, bytes::environment());
     if phone::is_phone() {
         shell.export("TZ", phone::FIRST_ZONE.into());
         // The tools beside this program (scripts/pack.mjs).

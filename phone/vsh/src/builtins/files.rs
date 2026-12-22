@@ -2,6 +2,7 @@
 
 use super::session::time_text;
 use super::{Builtin, Call, Options, human, usage};
+use crate::bytes::{from_os, to_os};
 use crate::complete::columns;
 use crate::shell::{Shell, why};
 use std::fs::{self, Metadata, OpenOptions};
@@ -81,7 +82,7 @@ fn read_folder(path: &Path) -> io::Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = path
         .read_dir()?
         .flatten()
-        .filter_map(|entry| Some(Entry { name: entry.file_name().to_string_lossy().into_owned(), about: entry.metadata().ok()? }))
+        .filter_map(|entry| Some(Entry { name: from_os(entry.file_name()), about: entry.metadata().ok()? }))
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
@@ -129,7 +130,7 @@ fn list(call: &mut Call, options: &Options, mut entries: Vec<Entry>) -> io::Resu
                 entry.map_or(cell.to_string(), |entry| format!("{}{}", coloured(entry), &cell[entry.name.len()..]))
             }).collect();
         }
-        return call.out.write_all(text.as_bytes());
+        return write!(call.out, "{text}");
     }
     for entry in &entries {
         writeln!(call.out, "{}{}", entry.name, mark(entry))?;
@@ -211,7 +212,7 @@ fn realpath(call: &mut Call) -> io::Result<i32> {
         // The phone has no links to look through, and may refuse to look. Only the end of a path may be missing.
         let known = path.exists() || options.has('m') || (!options.has('e') && path.parent().is_some_and(Path::is_dir));
         match fs::canonicalize(&path).or_else(|error| if known { Ok(path) } else { Err(error) }) {
-            Ok(path) => writeln!(call.out, "{}", path.display())?,
+            Ok(path) => writeln!(call.out, "{}", from_os(path))?,
             Err(_) if options.has('q') => status = 1,
             Err(error) => call.complain(&format!("{name}: {}", why(&error))),
         }
@@ -290,7 +291,7 @@ fn copy(call: &Call, from: &Path, to: &Path) -> io::Result<()> {
     }
     fs::create_dir(to).or_else(|error| if to.is_dir() { Ok(()) } else { Err(error) })?;
     for entry in read_folder(from)? {
-        copy(call, &from.join(&entry.name), &to.join(&entry.name))?;
+        copy(call, &from.join(to_os(&entry.name)), &to.join(to_os(&entry.name)))?;
     }
     Ok(())
 }
@@ -317,7 +318,7 @@ fn remove(call: &Call, path: &Path) -> io::Result<()> {
         return fs::remove_file(path);
     }
     for entry in read_folder(path)? {
-        remove(call, &path.join(&entry.name))?;
+        remove(call, &path.join(to_os(&entry.name)))?;
     }
     fs::remove_dir(path)
 }
@@ -397,7 +398,7 @@ fn measure(call: &mut Call, options: &Options, name: &str, path: &Path, top: boo
     let mut bytes = if about.is_dir() { 0 } else { about.len() };
     if about.is_dir() {
         for entry in read_folder(path)? {
-            bytes += measure(call, options, &format!("{}/{}", name.trim_end_matches('/'), entry.name), &path.join(&entry.name), false)?;
+            bytes += measure(call, options, &format!("{}/{}", name.trim_end_matches('/'), entry.name), &path.join(to_os(&entry.name)), false)?;
         }
     }
     if top || (about.is_dir() && !options.has('s')) {

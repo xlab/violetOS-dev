@@ -2,6 +2,7 @@
 
 use super::regex::{Regex, literal};
 use super::{Builtin, Call, Options, number, pager, pause, unknown, usage};
+use crate::bytes::{byte, decode, encode, from_os};
 use crate::glob::CLASSES;
 use crate::streams::{Input, Reader};
 use std::cmp::Ordering;
@@ -273,7 +274,7 @@ impl Search {
         let mut names: Vec<_> = path.read_dir()?.flatten().map(|entry| entry.file_name()).collect();
         names.sort();
         for inside in names {
-            let shown = format!("{}/{}", name.trim_end_matches('/'), inside.to_string_lossy());
+            let shown = format!("{}/{}", name.trim_end_matches('/'), from_os(&inside));
             self.folder(call, &shown, &path.join(&inside))?;
         }
         Ok(())
@@ -347,16 +348,16 @@ impl Search {
 
     /// The line with its matches marked, or with -o only them.
     fn show(&self, call: &mut Call, line: &CString, before: &str, first: Option<(usize, usize)>, tty: bool) -> io::Result<()> {
-        let bytes = line.as_bytes();
+        let (bytes, before) = (line.as_bytes(), &*encode(before));
         let only = self.options.has('o');
         if !only {
-            call.out.write_all(before.as_bytes())?;
+            call.out.write_all(before)?;
         }
         let (mark, unmark): (&[u8], &[u8]) = if tty { (b"\x1b[1;31m", b"\x1b[0m") } else { (b"", b"") };
         let (mut shown, mut next) = (0, first);
         while let Some((start, end)) = next.filter(|_| only || tty) {
             if end > start {
-                call.out.write_all(if only { before.as_bytes() } else { &bytes[shown..start] })?;
+                call.out.write_all(if only { before } else { &bytes[shown..start] })?;
                 for part in [mark, &bytes[start..end], unmark, if only { b"\n" } else { b"" }] {
                     call.out.write_all(part)?;
                 }
@@ -453,7 +454,7 @@ type Placed = (Vec<(usize, usize)>, Vec<u8>);
 
 fn sort(call: &mut Call) -> io::Result<i32> {
     let options = call.options("nruf", "kt")?;
-    let separator = match options.value('t').map(str::as_bytes) {
+    let separator = match options.value('t').map(encode).as_deref() {
         None => None,
         Some([separator]) => Some(*separator),
         Some(_) => return Err(unknown("-t needs one character")),
@@ -530,8 +531,8 @@ fn cut(call: &mut Call) -> io::Result<i32> {
         each_line(reader, |line| {
             let line = without_newline(line);
             let kept: Vec<u8> = if kind == 'c' {
-                let line = String::from_utf8_lossy(line);
-                line.chars().enumerate().filter(|(at, _)| chosen(*at)).map(|(_, c)| c).collect::<String>().into_bytes()
+                let line = decode(line);
+                encode(&line.chars().enumerate().filter(|(at, _)| chosen(*at)).map(|(_, c)| c).collect::<String>()).into_owned()
             } else if kind == 'b' {
                 line.iter().enumerate().filter(|(at, _)| chosen(*at)).map(|(_, byte)| *byte).collect()
             } else if !line.contains(&separator) {
@@ -632,8 +633,11 @@ fn repeated(chars: &VecDeque<char>) -> Option<(char, usize, usize)> {
     (rest.pop_front() == Some(']')).then_some((c, count, chars.len() - rest.len()))
 }
 
-/// Whether a set has `\200` or more in it.
+/// Whether a set has `\200` or more in it, or a byte itself that is no character.
 fn names_a_byte(set: &str) -> bool {
+    if set.chars().any(|c| byte(c).is_some()) {
+        return true;
+    }
     let mut chars: VecDeque<char> = set.chars().collect();
     while let Some(&c) = chars.front() {
         let number = c == '\\' && chars.get(1).is_some_and(char::is_ascii_digit);
@@ -653,7 +657,7 @@ fn tr(call: &mut Call) -> io::Result<i32> {
         _ => return Err(unknown("takes two sets")),
     };
     let sets = |bytes: bool| {
-        let chars = |text: &str| -> VecDeque<char> { if bytes { text.bytes().map(char::from).collect() } else { text.chars().collect() } };
+        let chars = |text: &str| -> VecDeque<char> { if bytes { encode(text).iter().copied().map(char::from).collect() } else { text.chars().collect() } };
         let from = set(chars(first), None)?;
         let to = second.map_or(Ok(Vec::new()), |second| set(chars(second), Some(&from)))?;
         Ok::<_, io::Error>((from, to))
@@ -806,6 +810,6 @@ fn yes(call: &mut Call) -> io::Result<i32> {
     let line = if call.args.is_empty() { "y\n".to_string() } else { call.args.join(" ") + "\n" };
     let many = line.repeat((4096 / line.len()).max(1));
     loop {
-        call.out.write_all(many.as_bytes())?;
+        call.out.write_all(&encode(&many))?;
     }
 }

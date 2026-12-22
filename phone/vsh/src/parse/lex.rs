@@ -2,6 +2,7 @@
 //! own: `[[ ]]`, `(( ))`, `NAME=( )`.
 
 use crate::builtins::{BINARY_TESTS, is_unary_test};
+use crate::bytes;
 use crate::parse::braces;
 use crate::parse::escape::unescape;
 use crate::parse::{Aliases, Change, Condition, Element, Error, Index, List, Missing, Parameter, Part, Target, Word, deeper, is_name, parse_nested, parse_tokens, push, start_at_home};
@@ -18,13 +19,15 @@ pub enum Token {
     Redirect(u8, Target),
     Newline,
     End,
+    /// Here the text stops making sense.
+    Wrong(Error),
 }
 
 /// With where it starts in the text.
 pub type Tokens = Vec<(Token, usize)>;
 
 pub struct Lexer<'a> {
-    text: &'a [char],
+    pub text: &'a [char],
     at: usize,
     /// Here-documents whose text begins after the next newline: (token, end mark, quoted, strip tabs)
     documents: Vec<(usize, String, bool, bool)>,
@@ -44,6 +47,21 @@ enum Open {
     Pattern,
     /// Of `case`: the commands after them.
     Arm,
+}
+
+/// Where the lines so far have come to.
+pub struct Place {
+    open: Vec<Open>,
+    /// Whether a command may begin here, so that `[[` and `case` are more than words.
+    command: bool,
+    /// The `)` of a `$(`, or the end of the text.
+    end: Option<char>,
+}
+
+impl Place {
+    pub fn start(end: Option<char>) -> Place {
+        Place { open: Vec::new(), command: true, end }
+    }
 }
 
 const OPERATORS: [&str; 11] = [";;&", ";;", ";&", "&&", "||", "|&", ";", "&", "|", "(", ")"];
@@ -99,6 +117,10 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    pub fn is_over(&self) -> bool {
+        self.text[self.at..].iter().all(|c| c.is_whitespace())
+    }
+
     fn line_end(&self) -> usize {
         self.text[self.at..].iter().position(|&c| c == '\n').map_or(self.text.len(), |length| self.at + length)
     }
@@ -108,27 +130,33 @@ impl<'a> Lexer<'a> {
         self.tokens_to(None)
     }
 
-    /// `end`: the `)` of a `$(`.
     fn tokens_to(&mut self, end: Option<char>) -> Result<Tokens, Error> {
-        let mut tokens: Tokens = Vec::new();
-        let mut open = Vec::new();
-        // Whether a command may begin here, so that `[[` and `case` are more than words.
-        let mut command = true;
+        let (mut tokens, mut place) = (Tokens::new(), Place::start(end));
+        while !matches!(tokens.last(), Some((Token::End, _))) {
+            self.line(&mut tokens, &mut place)?;
+        }
+        Ok(tokens)
+    }
+
+    /// Adds the tokens of a line, or of more when quotes or a here-document go on after it. The last is Newline or End.
+    pub fn line(&mut self, tokens: &mut Tokens, place: &mut Place) -> Result<(), Error> {
+        let Place { open, command, end } = place;
         loop {
             self.skip_blanks();
             let start = self.at;
             let next = self.peek(0);
-            if (next == end && open.is_empty()) || next.is_none() {
+            if (next == *end && open.is_empty()) || next.is_none() {
                 break;
             }
             let in_pattern = open.last() == Some(&Open::Pattern);
             if self.eat("\n") {
-                self.fill_documents(&mut tokens)?;
+                self.fill_documents(tokens)?;
                 tokens.push((Token::Newline, start));
-                command = true;
+                *command = true;
+                return Ok(());
             } else if self.starts("((") && let Some(text) = self.sum()? {
                 tokens.push((Token::Sum(text), start));
-            } else if let Some(redirect) = self.redirect(&tokens)? {
+            } else if let Some(redirect) = self.redirect(tokens)? {
                 tokens.extend(redirect.into_iter().map(|token| (token, start)));
             } else if let Some(operator) = OPERATORS.into_iter().find(|operator| self.eat(operator)) {
                 match (operator, open.last_mut()) {
@@ -139,35 +167,35 @@ impl<'a> Lexer<'a> {
                     _ => {}
                 }
                 tokens.push((Token::Operator(operator), start));
-                command = true;
-            } else if command && !in_pattern && self.starts("[[") && self.peek(2).is_none_or(char::is_whitespace) {
+                *command = true;
+            } else if *command && !in_pattern && self.starts("[[") && self.peek(2).is_none_or(char::is_whitespace) {
                 self.at += 2;
                 let condition = self.nest(Self::either)?;
                 if !self.mark("]]") {
                     return Err(self.unexpected_in_condition());
                 }
                 tokens.push((Token::Condition(condition), start));
-                command = false;
+                *command = false;
             } else {
                 let word = self.word(ends_word)?;
                 let plain = word.plain().unwrap_or_default();
                 match plain {
-                    "case" if command && !in_pattern => open.push(Open::Pattern),
-                    "esac" if in_pattern || (command && open.last() == Some(&Open::Arm)) => drop(open.pop()),
+                    "case" if *command && !in_pattern => open.push(Open::Pattern),
+                    "esac" if in_pattern || (*command && open.last() == Some(&Open::Arm)) => drop(open.pop()),
                     _ if plain.strip_prefix('{').and_then(|name| name.strip_suffix('}')).is_some_and(is_name) && (self.starts("<") || self.starts(">")) => {
                         return unsupported(&format!("a descriptor in {plain}"));
                     }
                     _ => {}
                 }
-                command = (command && BEFORE_COMMANDS.contains(&plain)) || plain == "{";
+                *command = (*command && BEFORE_COMMANDS.contains(&plain)) || plain == "{";
                 tokens.push((self.array(word)?, start));
             }
         }
-        if !self.documents.is_empty() || self.peek(0) != end {
+        if !self.documents.is_empty() || self.peek(0) != *end {
             return Err(Error::Incomplete);
         }
         tokens.push((Token::End, self.at));
-        Ok(tokens)
+        Ok(())
     }
 
     /// `NAME=` before a `(` begins an array; another word there has no meaning.
@@ -270,8 +298,7 @@ impl<'a> Lexer<'a> {
             ">&" | "<&" => match word.plain() {
                 Some("-") => Target::Close,
                 Some(number) if number.chars().all(|c| c.is_ascii_digit()) => Target::Same(number.parse().map_err(|_| no_descriptor(number))?),
-                _ if digits.is_empty() && !input => return Ok(Some(vec![Token::Redirect(1, Target::Write(word)), Token::Redirect(2, Target::Same(1))])),
-                _ => return Err(Error::Syntax(format!("{digits}{operator} needs a descriptor's number, or -"))),
+                _ => Target::Named { word, both: digits.is_empty() && !input },
             },
             _ => {
                 let quoted = word.0.iter().any(|part| matches!(part, Part::Text { quoted: true, .. }));
@@ -401,7 +428,7 @@ impl<'a> Lexer<'a> {
             }
             let text: String = self.text[start..self.at].iter().collect();
             self.at += 1;
-            let text = String::from_utf8_lossy(&unescape(&text.replace("\\'", "'").replace("\\\"", "\"")).0).into_owned();
+            let text = bytes::decode(&unescape(&text.replace("\\'", "'").replace("\\\"", "\"")).0);
             word.0.push(Part::Text { text, quoted: true });
         } else if let Some(name) = self.name() {
             word.0.push(Part::Variable { parameter: Box::new(Parameter::named(name)), quoted });
@@ -427,7 +454,8 @@ impl<'a> Lexer<'a> {
     /// After `${`, with its `}`.
     fn braced(&mut self, quoted: bool) -> Result<Parameter, Error> {
         let start = self.at;
-        let before = self.peek(0).filter(|c| "#!".contains(*c) && self.peek(1).is_some_and(|c| c.is_ascii_alphanumeric() || "_@*".contains(c)));
+        let named = self.peek(1).is_some_and(|c| c.is_ascii_alphanumeric() || "_@*".contains(c)) || self.starts("!#}");
+        let before = self.peek(0).filter(|c| "#!".contains(*c) && named);
         self.at += before.is_some() as usize;
         let mut name = self.name().unwrap_or_default();
         while name.starts_with(|c: char| c.is_ascii_digit()) && let Some(digit) = self.peek(0).filter(char::is_ascii_digit) {
@@ -444,10 +472,19 @@ impl<'a> Lexer<'a> {
                 Index::At(self.index()?)
             });
         }
+        let is_list = is_name(&parameter.name) && matches!(parameter.index, Some(Index::Each | Index::Joined));
         parameter.change = match before {
             Some('#') => Some(Change::Length),
-            Some(_) => Some(Change::Named),
-            None => self.change(quoted)?,
+            Some(_) if is_list => Some(Change::Keys),
+            Some(_) if is_name(&parameter.name) && (self.starts("@}") || self.starts("*}")) => {
+                parameter.index = Some(if self.eat("@") { Index::Each } else { Index::Joined });
+                self.eat("*");
+                Some(Change::Names)
+            }
+            _ => {
+                parameter.through = before.is_some();
+                self.change(quoted)?
+            }
         };
         if self.eat("}") && !parameter.name.is_empty() {
             return Ok(parameter);

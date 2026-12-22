@@ -2,6 +2,7 @@
 //! in the shell takes no process.
 
 use super::{Call, number, usage};
+use crate::bytes::decode;
 use crate::parse::escape::quote;
 use crate::streams::{Input, Streams};
 use std::io::{self, Read, Write};
@@ -19,13 +20,13 @@ pub fn xargs(call: &mut Call) -> io::Result<i32> {
     let most_bytes = options.number('s')?.unwrap_or(MOST_BYTES);
     let mut bytes = Vec::new();
     call.input().read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes);
+    let text = decode(&bytes);
     // Each may be several arguments, of one line: `-L` counts those.
     let mut items: Vec<Vec<String>> = Vec::new();
     if options.has('0') {
         items.extend(text.split_terminator('\0').map(|item| vec![item.into()]));
     } else if let Some(end) = options.value('d') {
-        let end = String::from_utf8_lossy(&crate::parse::escape::unescape(end).0).into_owned();
+        let end = decode(&crate::parse::escape::unescape(end).0);
         if end.is_empty() {
             return Err(usage("-d needs a character"));
         }

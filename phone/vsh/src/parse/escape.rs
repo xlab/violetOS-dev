@@ -1,5 +1,6 @@
 //! `\n` and its like to characters, and text to what the shell reads back.
 
+use crate::bytes::encode;
 use std::iter::Peekable;
 use std::str::Chars;
 
@@ -18,7 +19,7 @@ fn characters(text: &str, after_zero: usize) -> (Vec<u8>, bool) {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\\' {
-            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            out.extend_from_slice(&encode(c.encode_utf8(&mut [0; 4])));
             continue;
         }
         match chars.next() {
@@ -41,7 +42,7 @@ fn characters(text: &str, after_zero: usize) -> (Vec<u8>, bool) {
             Some('\\') | None => out.push(b'\\'),
             Some(other) => {
                 out.push(b'\\');
-                out.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes());
+                out.extend_from_slice(&encode(other.encode_utf8(&mut [0; 4])));
             }
         }
     }

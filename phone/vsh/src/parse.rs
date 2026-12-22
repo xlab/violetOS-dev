@@ -5,7 +5,8 @@ pub mod escape;
 mod lex;
 
 use crate::stack;
-use lex::{Lexer, Token, Tokens, ends_word, unquoted};
+pub use lex::unquoted;
+use lex::{Lexer, Place, Token, Tokens, ends_word};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -28,7 +29,11 @@ pub enum Part {
 pub struct Parameter {
     pub name: String,
     pub index: Option<Index>,
+    /// `${!name...}`: the change is of the variable that this one names.
+    pub through: bool,
     pub change: Option<Change>,
+    /// In what is assigned: one word, whatever it stands for.
+    pub whole: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,8 +49,10 @@ pub enum Index {
 pub enum Change {
     /// `${#name}`
     Length,
-    /// `${!name}`: the variable that it names. `${!name[@]}`: the indexes.
-    Named,
+    /// `${!name[@]}`: the indexes.
+    Keys,
+    /// `${!name@}`: the names of variables that begin so.
+    Names,
     /// `${name:-word}`; `or_empty` is the colon.
     Default { operator: char, or_empty: bool, word: Word },
     Trim { from_end: bool, most: bool, pattern: Word },
@@ -62,7 +69,7 @@ impl Parameter {
             "*" => Some(Index::Joined),
             _ => None,
         };
-        Parameter { name, index, change: None }
+        Parameter { name, index, through: false, change: None, whole: false }
     }
 }
 
@@ -190,6 +197,9 @@ pub enum Target {
     Append(Word),
     /// `2>&1`
     Same(u8),
+    /// `>&$name`: what the word stands for says which of these it is. `both`: no number is before it, so a name is a
+    /// file for 1 and 2.
+    Named { word: Word, both: bool },
     /// `2>&-`
     Close,
     /// `<<END` and `<<<`: the text itself.
@@ -198,7 +208,7 @@ pub enum Target {
     Output(List),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Error {
     /// More lines may complete it.
     Incomplete,
@@ -265,9 +275,47 @@ fn parse_tokens(tokens: Tokens, (line, text): (usize, &[char]), aliases: &Aliase
     Ok((parser.all()?, parser.deepest))
 }
 
+/// A script, which is read as it runs: a line may change what the next one means, or end it before text that is no
+/// script at all.
+pub struct Script<'a> {
+    lexer: Lexer<'a>,
+    place: Place,
+    /// Read, and not parsed yet.
+    tokens: Tokens,
+    line: (usize, usize),
+}
+
+impl<'a> Script<'a> {
+    pub fn new(text: &'a [char]) -> Script<'a> {
+        // As if a line had just ended: the first one is not read yet either.
+        Script { lexer: Lexer::new(text), place: Place::start(None), tokens: vec![(Token::Newline, 0)], line: (0, 1) }
+    }
+
+    /// Whether nothing but blanks follows.
+    pub fn is_over(&self) -> bool {
+        self.lexer.is_over() && matches!(self.tokens[..], [] | [(Token::Newline | Token::End, _)])
+    }
+
+    /// The commands of the next line that has any, with the lines that they go on for. None at the end.
+    pub fn next(&mut self, aliases: &Aliases) -> Result<Option<List>, Error> {
+        let (tokens, text) = (std::mem::take(&mut self.tokens), self.lexer.text);
+        let lines = Some((&mut self.lexer, &mut self.place));
+        let mut parser = Parser { lines, line: self.line, ..Parser::new(tokens, (0, text), aliases, 0) };
+        parser.skip_newlines();
+        let mut items = Vec::new();
+        while parser.item(&mut items)? && *parser.peek() != Token::Newline {}
+        if !matches!(parser.peek(), Token::Newline | Token::End) {
+            return Err(unexpected(parser.peek()));
+        }
+        (self.tokens, self.line) = (parser.tokens.split_off(parser.at), parser.line);
+        Ok(Some(List(items)).filter(|list| !list.0.is_empty()))
+    }
+}
+
 fn unexpected(token: &Token) -> Error {
     Error::Syntax(match token {
         Token::End => return Error::Incomplete,
+        Token::Wrong(error) => return error.clone(),
         Token::Newline => "unexpected end of line".into(),
         Token::Operator(text) => format!("unexpected {text}"),
         Token::Redirect(..) => "unexpected redirect".into(),
@@ -318,13 +366,49 @@ pub fn start_at_home(word: &mut Word) {
         && (rest.starts_with('/') || (rest.is_empty() && alone))
     {
         *text = rest.into();
-        word.0.insert(0, Part::Variable { parameter: Box::new(Parameter::named("HOME".into())), quoted: true });
+        word.0.insert(0, home());
     }
 }
 
-struct Parser<'a> {
+fn home() -> Part {
+    Part::Variable { parameter: Box::new(Parameter::named("HOME".into())), quoted: true }
+}
+
+/// In what is assigned also after each `:`, as in `PATH=$PATH:~/bin`. Whether there were any.
+fn homes(value: &mut Word) -> bool {
+    let (parts, mut found) = (std::mem::take(&mut value.0), false);
+    let last = parts.len().saturating_sub(1);
+    for (at, mut part) in parts.into_iter().enumerate() {
+        match &mut part {
+            Part::Text { text, quoted: false } => {
+                for (i, piece) in text.split_inclusive(':').enumerate() {
+                    let rest = piece.strip_prefix('~').filter(|_| i > 0 || at == 0);
+                    let rest = rest.filter(|rest| rest.starts_with(['/', ':']) || (rest.is_empty() && at == last));
+                    if rest.is_some() {
+                        value.0.push(home());
+                        found = true;
+                    }
+                    rest.unwrap_or(piece).chars().for_each(|c| push(value, c, false));
+                }
+                continue;
+            }
+            Part::Variable { parameter, quoted: false } => {
+                if let Some(Change::Default { word, .. }) = &mut parameter.change {
+                    found |= homes(word);
+                }
+            }
+            _ => {}
+        }
+        value.0.push(part);
+    }
+    found
+}
+
+struct Parser<'a, 'b> {
     tokens: Tokens,
     at: usize,
+    /// Where the tokens after these come from. None when these are all.
+    lines: Option<(&'a mut Lexer<'b>, &'a mut Place)>,
     aliases: &'a Aliases,
     /// Aliases already replaced in the command being read: `alias ls='ls -l'` ends.
     expanded: Vec<String>,
@@ -348,9 +432,9 @@ const CLOSING: [&str; 8] = ["then", "elif", "else", "fi", "do", "done", "esac", 
 /// Commands whose arguments are assignments, which are not split.
 const DECLARING: [&str; 5] = ["local", "declare", "typeset", "readonly", "export"];
 
-impl<'a> Parser<'a> {
-    fn new(tokens: Tokens, (line, text): (usize, &'a [char]), aliases: &'a Aliases, nested: usize) -> Parser<'a> {
-        Parser { tokens, at: 0, aliases, expanded: Vec::new(), text, line: (0, line), depth: 0, nested, deepest: 0, closing: None }
+impl<'a> Parser<'a, '_> {
+    fn new(tokens: Tokens, (line, text): (usize, &'a [char]), aliases: &'a Aliases, nested: usize) -> Self {
+        Parser { tokens, at: 0, lines: None, aliases, expanded: Vec::new(), text, line: (0, line), depth: 0, nested, deepest: 0, closing: None }
     }
 
     /// All there is.
@@ -363,9 +447,10 @@ impl<'a> Parser<'a> {
         &self.tokens[self.at].0
     }
 
+    /// Past a line's end only `skip_newlines` goes.
     fn next(&mut self) -> Token {
         let token = self.peek().clone();
-        if token != Token::End {
+        if !matches!(token, Token::Newline | Token::End | Token::Wrong(_)) {
             self.at += 1;
         }
         token
@@ -390,6 +475,14 @@ impl<'a> Parser<'a> {
     fn skip_newlines(&mut self) {
         while *self.peek() == Token::Newline {
             self.at += 1;
+            if self.at == self.tokens.len()
+                && let Some((lexer, place)) = &mut self.lines
+            {
+                if let Err(error) = lexer.line(&mut self.tokens, place) {
+                    self.tokens.push((Token::Wrong(error), self.text.len()));
+                }
+                self.nested = self.nested.max(std::mem::take(&mut lexer.nested));
+            }
         }
     }
 
@@ -403,32 +496,35 @@ impl<'a> Parser<'a> {
     /// Commands up to something that closes them, or the end.
     fn list(&mut self) -> Result<List, Error> {
         let mut items = Vec::new();
-        loop {
+        self.skip_newlines();
+        while self.item(&mut items)? {
             self.skip_newlines();
-            match self.peek() {
-                Token::End | Token::Operator(")" | ";;" | ";&" | ";;&") => break,
-                Token::Word(word) if word.plain().is_some_and(|word| CLOSING.contains(&word)) => break,
-                _ => {}
-            }
-            let start = self.tokens[self.at].1;
-            let line = self.line(start);
-            let first = self.pipeline()?;
-            let mut rest = Vec::new();
-            loop {
-                let and = if self.eat("&&") { true } else if self.eat("||") { false } else { break };
-                self.skip_newlines();
-                rest.push((and, self.pipeline()?));
-            }
-            let end = self.tokens[self.at].1.max(start).min(self.text.len());
-            let source = self.text[start.min(end)..end].iter().collect::<String>().trim().to_string();
-            let background = self.eat("&");
-            let more = background || self.eat(";") || *self.peek() == Token::Newline;
-            items.push(Item { first, rest, background, ends_line: *self.peek() == Token::Newline, line, source });
-            if !more {
-                break;
-            }
         }
         Ok(List(items))
+    }
+
+    /// The next one, if there is one. Whether more may follow it.
+    fn item(&mut self, items: &mut Vec<Item>) -> Result<bool, Error> {
+        match self.peek() {
+            Token::End | Token::Operator(")" | ";;" | ";&" | ";;&") => return Ok(false),
+            Token::Word(word) if word.plain().is_some_and(|word| CLOSING.contains(&word)) => return Ok(false),
+            _ => {}
+        }
+        let start = self.tokens[self.at].1;
+        let line = self.line(start);
+        let first = self.pipeline()?;
+        let mut rest = Vec::new();
+        loop {
+            let and = if self.eat("&&") { true } else if self.eat("||") { false } else { break };
+            self.skip_newlines();
+            rest.push((and, self.pipeline()?));
+        }
+        let end = self.tokens[self.at].1.max(start).min(self.text.len());
+        let source = self.text[start.min(end)..end].iter().collect::<String>().trim().to_string();
+        let background = self.eat("&");
+        let more = background || self.eat(";") || *self.peek() == Token::Newline;
+        items.push(Item { first, rest, background, ends_line: *self.peek() == Token::Newline, line, source });
+        Ok(more)
     }
 
     /// A list that must not be empty.
@@ -588,7 +684,7 @@ impl<'a> Parser<'a> {
                 self.eat(";");
                 return Ok(Body::Count { start, test, step, body: self.for_body()? });
             }
-            Token::End => return Err(Error::Incomplete),
+            end @ (Token::End | Token::Wrong(_)) => return Err(unexpected(&end)),
             _ => return Err(Error::Syntax("for needs a name".into())),
         };
         self.skip_newlines();
@@ -596,7 +692,7 @@ impl<'a> Parser<'a> {
         if self.keyword("in") {
             while let Token::Word(word) = self.peek().clone() {
                 self.at += 1;
-                words.extend(braces::expand(word)?);
+                words.extend(braces::expand(argument(word))?);
             }
             if !self.eat(";") && *self.peek() != Token::Newline {
                 return Err(unexpected(self.peek()));
@@ -670,7 +766,7 @@ impl<'a> Parser<'a> {
                     } else if declares {
                         simple.words.push(undivided(word));
                     } else {
-                        simple.words.extend(braces::expand(word)?);
+                        simple.words.extend(braces::expand(argument(word))?);
                     }
                 }
                 _ => break,
@@ -708,7 +804,7 @@ impl<'a> Parser<'a> {
 /// `NAME=value`, `NAME+=value`, `NAME[index]=value`: the name must be plain text.
 fn assignment(word: &Word) -> Option<Assignment> {
     let (mut target, mut value) = word.split('=')?;
-    start_at_home(&mut value);
+    homes(&mut value);
     let mut append = false;
     if let Part::Text { text, quoted: false } = target.0.last_mut()?
         && text.ends_with('+')
@@ -726,6 +822,17 @@ fn assignment(word: &Word) -> Option<Assignment> {
     Some(Assignment { name, index, append, value: Value::Text(value) })
 }
 
+/// `make PREFIX=~/x` assigns nothing, but its folder is meant like that.
+fn argument(word: Word) -> Word {
+    let Some((mut whole, mut value)) = word.split('=').filter(|_| assignment(&word).is_some()) else { return word };
+    if !homes(&mut value) {
+        return word;
+    }
+    push(&mut whole, '=', false);
+    whole.0.extend(value.0);
+    whole
+}
+
 /// `NAME=value` after `export` and its like: one word, whatever the value holds.
 fn undivided(word: Word) -> Word {
     let Some(Assignment { name, index: None, append, value: Value::Text(mut value) }) = assignment(&word) else { return word };
@@ -740,10 +847,7 @@ fn quote(word: &mut Word) {
         match part {
             Part::Text { quoted, .. } | Part::Command { quoted, .. } | Part::Sum { quoted, .. } => *quoted = true,
             Part::Variable { parameter, quoted } => {
-                *quoted = true;
-                if parameter.index == Some(Index::Each) {
-                    parameter.index = Some(Index::Joined);
-                }
+                (*quoted, parameter.whole) = (true, true);
                 if let Some(Change::Default { word, .. }) = &mut parameter.change {
                     quote(word);
                 }
@@ -913,7 +1017,7 @@ mod tests {
             ("a > >(b)", ">( )"),
             ("a >(b)", ">( )"),
             ("echo ${x@Q}", "${x@Q}"),
-            ("echo ${!x*}", "${!x*}"),
+            ("echo ${!x@Q}", "${!x@Q}"),
             ("echo ${x^^a}", "${x^^a}"),
             ("ls *.+(a|b)", "a pattern with ( )"),
             ("[[ a == @(a|b) ]]", "a pattern with ( )"),

@@ -1,6 +1,7 @@
 //! What `[[ ]]` finds.
 
 use crate::builtins::{Regex, literal, test_word, test_words};
+use crate::bytes::{decode, encode};
 use crate::glob::{self, characters};
 use crate::parse::{Condition, Word};
 use crate::shell::Shell;
@@ -38,9 +39,9 @@ impl Shell {
         let mut regex = String::new();
         self.pieces(pattern, io, &mut |text, quoted| regex += &if quoted { literal(text) } else { text.into() })?;
         let regex = Regex::new(&regex, true, false).map_err(|error| error.to_string())?;
-        let text = CString::new(text.replace('\0', "")).unwrap();
+        let text = CString::new(encode(&text.replace('\0', ""))).unwrap();
         let groups = regex.groups(&text);
-        let group = |group: Option<(usize, usize)>| group.map_or(String::new(), |(start, end)| String::from_utf8_lossy(&text.as_bytes()[start..end]).into_owned());
+        let group = |group: Option<(usize, usize)>| group.map_or(String::new(), |(start, end)| decode(&text.as_bytes()[start..end]));
         let found = !groups.is_empty();
         self.set_array("BASH_REMATCH", groups.into_iter().map(group).collect());
         Ok(found)

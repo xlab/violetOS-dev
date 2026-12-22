@@ -1,6 +1,7 @@
 //! Regular expressions, by the C library.
 
 use super::usage;
+use crate::bytes::encode;
 use std::ffi::{CStr, CString};
 use std::io;
 
@@ -12,7 +13,7 @@ pub struct Regex {
 
 impl Regex {
     pub fn new(pattern: &str, extended: bool, any_case: bool) -> io::Result<Regex> {
-        let text = CString::new(pattern).map_err(|_| usage("the pattern has a zero byte"))?;
+        let text = CString::new(encode(pattern)).map_err(|_| usage("the pattern has a zero byte"))?;
         let flags = if extended { libc::REG_EXTENDED } else { 0 } | if any_case { libc::REG_ICASE } else { 0 };
         unsafe {
             let mut compiled = std::mem::zeroed();

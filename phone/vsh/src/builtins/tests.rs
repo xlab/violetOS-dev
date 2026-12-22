@@ -36,6 +36,7 @@ fn characters() {
         ("echo 'some  words, here' | tr -cs 'A-Za-z' '[\\n*]'; echo abcdef | tr a-f '[x*3]y'; echo abcdef | tr a-f '[x*]z'; echo 'aa  bb' | tr -cs 'a-z\\n'", 0,
             "some\nwords\nhere\nxxxyyy\nxxxxxz\naa bb\n"),
         // What is not UTF-8 stays as it is, and a byte can be named.
+        ("printf 'a\\351\\303\\251' | tr $'\\351' e | xxd -p; printf 'a\\351b' | { read -d $'\\351' x; echo $x; cat; }", 0, "6165c3a9\na\nb"),
         ("printf 'a\\377b' | tr ab xy | xxd; printf 'a\\303\\251b\\377' | tr -d '\\200-\\377'; printf ' caf\\303\\251\\n' | tr \u{e9} e; printf 'a\\tb \\1c' | tr -cd '[:graph:]'", 0,
             "00000000: 78ff 79                                  x.y\nab cafe\nabc"),
         ("tr z-a x; tr '[:foo:]' x; tr '[x*]' y; tr a", 1,

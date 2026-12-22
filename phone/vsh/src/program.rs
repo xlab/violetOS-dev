@@ -1,6 +1,7 @@
 //! Programs outside the shell: finding them, starting them, and joining their
 //! pipes to the pane. Each takes one of the phone's few app slots.
 
+use crate::bytes::{decode, from_os, to_os};
 use crate::job::Job;
 use crate::shell::{Shell, stands_in, why};
 use crate::standalone::Request;
@@ -34,7 +35,7 @@ impl Shell {
         match self.find(name) {
             Ok(Found::Script(path, options)) => {
                 // As written if that is where it is, so that `dirname "$0"` finds its folder.
-                let file = if self.path(name) == path { name.clone() } else { path.to_string_lossy().into_owned() };
+                let file = if self.path(name) == path { name.clone() } else { from_os(&path) };
                 match Request::read(&[&["sh".into()], &options[..], &[file], &words[1..]].concat()) {
                     Ok(request) => self.fresh().run_apart(request, io),
                     Err(what) => {
@@ -70,7 +71,7 @@ impl Shell {
     /// Where a bare name is found, for `which` too.
     pub fn search(&self, name: &str) -> Option<PathBuf> {
         let folders = self.get("PATH").unwrap_or("/bin").split(':');
-        folders.map(|folder| self.path(if folder.is_empty() { "." } else { folder }).join(name)).find(|path| path.is_file())
+        folders.map(|folder| self.path(if folder.is_empty() { "." } else { folder }).join(to_os(name))).find(|path| path.is_file())
     }
 
     /// A script is none: it may ask this shell for what it does not know.
@@ -102,7 +103,7 @@ impl Shell {
             return Ok(Found::Script(path, Vec::new()));
         };
         // The phone would read this line itself, but not for a file in /data, and it has neither sh nor env.
-        let line = String::from_utf8_lossy(line.split(|&byte| byte == b'\n').next().unwrap_or(line)).into_owned();
+        let line = decode(line.split(|&byte| byte == b'\n').next().unwrap_or(line));
         let mut words = line.split_whitespace().skip_while(|word| word.ends_with("/env") || *word == "-S").map(String::from);
         let interpreter = words.next().unwrap_or_default();
         let base = interpreter.rsplit('/').next().unwrap_or_default();
@@ -112,13 +113,13 @@ impl Shell {
         let Some(program) = Some(PathBuf::from(&interpreter)).filter(|path| path.is_file()).or_else(|| self.search(base)) else {
             return Err((NOT_RUNNABLE, format!("the phone has no {interpreter}")));
         };
-        Ok(Found::Program(program, words.chain([path.to_string_lossy().into_owned()]).collect()))
+        Ok(Found::Program(program, words.chain([from_os(path)]).collect()))
     }
 
     fn start(&self, name: &str, path: &Path, arguments: &[String], console: bool, io: &Streams) -> std::io::Result<i32> {
         let mut command = Command::new(path);
-        command.args(arguments).env_clear();
-        command.envs(self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (name, &variable.value)));
+        command.args(arguments.iter().map(|word| to_os(word))).env_clear();
+        command.envs(self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (to_os(name), to_os(&variable.value))));
         let (cols, rows) = self.tty.size();
         command.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string());
 

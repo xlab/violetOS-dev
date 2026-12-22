@@ -5,11 +5,12 @@ pub mod sum;
 pub mod variables;
 
 use crate::builtins;
+use crate::bytes::{decode, encode, from_os, to_os};
 use crate::parse::escape::quote;
 use crate::glob::{self, characters};
 use crate::history::History;
 use crate::job::{Job, Process, know};
-use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Simple, TOO_DEEP, Target, Value, Word, parse, parse_begun};
+use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Script, Simple, TOO_DEEP, Target, Value, Word, parse_begun};
 use crate::stack;
 use crate::standalone::Request;
 use crate::streams::{End, Input, Output, Streams, descriptor, pipe, read_line};
@@ -159,6 +160,22 @@ impl Options {
         self.letter(letter, on)
     }
 
+    /// `[[ -o NAME ]]`: what is on, or how it is here anyway.
+    pub fn has(&self, name: &str) -> bool {
+        match name {
+            "errexit" => self.errexit,
+            "nounset" => self.nounset,
+            "xtrace" => self.xtrace,
+            "pipefail" => self.pipefail,
+            "noglob" => self.noglob,
+            "noexec" => self.noexec,
+            "allexport" => self.allexport,
+            "errtrace" => self.errtrace,
+            "braceexpand" | "hashall" | "interactive-comments" => true,
+            _ => false,
+        }
+    }
+
     /// Of `shopt`
     pub fn extra(&mut self, name: &str) -> Option<&mut bool> {
         Some(match name {
@@ -269,7 +286,7 @@ pub struct Shell {
 impl Shell {
     pub fn new(tty: Arc<Tty>, history: Arc<History>, home: &str, environment: impl IntoIterator<Item = (String, String)>) -> Shell {
         let mut shell = Shell {
-            cwd: if Path::new(home).is_dir() { home.into() } else { "/".into() },
+            cwd: if Path::new(&to_os(home)).is_dir() { home.into() } else { "/".into() },
             variables: BTreeMap::new(),
             functions: BTreeMap::new(),
             aliases: Aliases::from([("ll".into(), "ls -l".into()), ("la".into(), "ls -la".into())]),
@@ -381,7 +398,7 @@ impl Shell {
             return PathBuf::from("/proc/none/none");
         }
         let mut path = PathBuf::from("/");
-        for part in Path::new(&self.cwd).join(name).components() {
+        for part in Path::new(&to_os(&self.cwd)).join(to_os(name)).components() {
             match part {
                 Component::ParentDir => drop(path.pop()),
                 Component::Normal(name) => path.push(name),
@@ -392,7 +409,7 @@ impl Shell {
     }
 
     pub fn complain(&self, io: &Streams, text: &str) {
-        let _ = io.err.write(format!("{text}\n").as_bytes(), None);
+        let _ = io.err.write(&encode(&format!("{text}\n")), None);
     }
 
     /// Runs a script's text, or a line that is known to be whole, and ends the shell.
@@ -401,18 +418,25 @@ impl Shell {
         self.finish(io)
     }
 
-    /// Runs a script's text as part of this shell.
+    /// Runs a script's text as part of this shell, each line before the next one is read.
     pub fn include(&mut self, text: &str, io: &mut Streams) -> i32 {
         let line = self.line;
-        self.status = match parse(text, &self.aliases) {
-            Ok(list) if list.0.is_empty() || self.options.noexec => 0,
-            Ok(list) => self.run_lines(&list, io),
-            Err(error) => {
-                self.complain(io, &describe(&error));
-                2
+        let text: Vec<char> = text.chars().collect();
+        let mut script = Script::new(&text);
+        let mut status = 0;
+        while self.leave.is_none() && !io.job.is_cancelled() {
+            match script.next(&self.aliases) {
+                Ok(None) => break,
+                Ok(_) if self.options.noexec => {}
+                Ok(Some(list)) => status = self.before(!script.is_over(), |shell| shell.run_lines(&list, io)),
+                Err(error) => {
+                    self.complain(io, &describe(&error));
+                    status = 2;
+                    break;
+                }
             }
-        };
-        self.line = line;
+        }
+        (self.line, self.status) = (line, io.job.cancelled_status().unwrap_or(status));
         self.status
     }
 
@@ -433,7 +457,7 @@ impl Shell {
             if read.is_empty() && text.is_empty() {
                 break;
             }
-            let read = String::from_utf8_lossy(&read);
+            let read = decode(&read);
             let may_be_complete = read.is_empty() || text.ends_with("\\\n") || missing.is_in(read.trim_end_matches('\n'));
             text += &read;
             next += 1;
@@ -687,13 +711,13 @@ impl Shell {
             Body::Simple(simple) => self.simple(simple, &command.redirects, io),
             body if command.redirects.is_empty() => self.compound(body, io),
             body => match self.redirect(&command.redirects, io) {
-                Ok(streams) if self.is_last() => {
+                Ok((streams, _)) if self.is_last() => {
                     *io = streams;
                     self.compound(body, io)
                 }
-                Ok(mut streams) => {
+                Ok((mut streams, changed)) => {
                     let result = self.compound(body, &mut streams);
-                    io.follow(streams, &command.redirects);
+                    io.follow(streams, &changed);
                     result
                 }
                 Err(error) => {
@@ -843,8 +867,8 @@ impl Shell {
         };
         let mut redirected = None;
         if !redirects.is_empty() {
-            let streams = match self.redirect(redirects, io) {
-                Ok(streams) => streams,
+            let (streams, changed) = match self.redirect(redirects, io) {
+                Ok(redirected) => redirected,
                 Err(error) => {
                     trace(self, io);
                     self.complain(io, &error);
@@ -857,7 +881,7 @@ impl Shell {
                 *io = streams;
                 return Ok(0);
             }
-            redirected = Some(streams);
+            redirected = Some((streams, changed));
         }
         // `NAME=value command`: for this command only.
         let mut hidden = Hidden::new();
@@ -870,13 +894,13 @@ impl Shell {
             self.variables.entry(assignment.name.clone()).and_modify(|variable| variable.exported = true);
         }
         trace(self, io);
-        if self.is_last() && let Some(streams) = redirected.take() {
+        if self.is_last() && let Some((streams, _)) = redirected.take() {
             *io = streams;
         }
-        let io = redirected.as_mut().unwrap_or(io);
+        let io = redirected.as_mut().map_or(io, |(streams, _)| streams);
         let status = io.job.cancelled_status().unwrap_or_else(|| self.invoke(&words, io));
-        if let Some(streams) = redirected {
-            outer.follow(streams, redirects);
+        if let Some((streams, changed)) = redirected {
+            outer.follow(streams, &changed);
         }
         self.put_back(hidden);
         for (name, values) in arrays {
@@ -991,8 +1015,9 @@ impl Shell {
         status
     }
 
-    fn redirect(&mut self, redirects: &[Redirect], io: &Streams) -> Result<Streams, String> {
-        let mut streams = io.clone();
+    /// Also gives the descriptors that are others now.
+    fn redirect(&mut self, redirects: &[Redirect], io: &Streams) -> Result<(Streams, Vec<u8>), String> {
+        let (mut streams, mut changed) = (io.clone(), Vec::new());
         for Redirect { fd, to } in redirects {
             let end = match to {
                 Target::Read(word) => {
@@ -1007,11 +1032,39 @@ impl Shell {
                 Target::Text(word) => Some(End::Input(Input::File(Arc::new(self.document(word, io)?)))),
                 Target::Output(list) => Some(End::Input(Input::File(Arc::new(self.output(list, io)?)))),
                 Target::Same(from) => Some(streams.get(*from)?),
+                Target::Named { word, both } => {
+                    let name = self.text(word, io)?;
+                    self.named(&name, *both, &mut streams, &mut changed)?
+                }
                 Target::Close => None,
             };
             streams.set(*fd, end)?;
+            changed.push(*fd);
         }
-        Ok(streams)
+        Ok((streams, changed))
+    }
+
+    /// What `>&NAME` stands for: a descriptor's number, with a `-` after it one that is closed then, or `-` alone.
+    fn named(&self, name: &str, both: bool, streams: &mut Streams, changed: &mut Vec<u8>) -> Result<Option<End>, String> {
+        let number = name.strip_suffix('-').unwrap_or(name);
+        if number.is_empty() && !name.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(from) = number.parse() {
+            let end = streams.get(from)?;
+            if number != name {
+                streams.set(from, None)?;
+                changed.push(from);
+            }
+            return Ok(Some(end));
+        }
+        if !both || number.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("\"{name}\" is no descriptor"));
+        }
+        let end = End::Output(self.writes(name, false, streams).map_err(|error| format!("{name}: {}", why(&error)))?);
+        streams.set(2, Some(end.clone()))?;
+        changed.push(2);
+        Ok(Some(end))
     }
 
     /// A file to read from, by its name.
@@ -1050,13 +1103,13 @@ impl Shell {
     pub fn file(&mut self, list: &List, io: &Streams) -> Result<String, String> {
         static NUMBER: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!("vsh-{}-{}", std::process::id(), NUMBER.fetch_add(1, Relaxed)));
-        let file = File::create(&path).map_err(|error| format!("{}: {}", path.display(), why(&error)))?;
+        let file = File::create(&path).map_err(|error| format!("{}: {}", from_os(&path), why(&error)))?;
         self.files.push(path.clone());
         let mut shell = self.aside();
         let mut streams = Streams { out: Output::File(Arc::new(file)), ..io.clone() };
         shell.run(&list.0, &mut streams);
         shell.finish(&streams);
-        Ok(path.to_string_lossy().into_owned())
+        Ok(from_os(path))
     }
 
     /// A pipe that a here-document comes out of. It may be longer than a pipe holds.
@@ -1065,7 +1118,7 @@ impl Shell {
         let (reader, mut writer) = pipe().map_err(|error| why(&error))?;
         let busy = io.job.busy(1);
         let write = move || {
-            let _ = writer.write_all(text.as_bytes());
+            let _ = writer.write_all(&encode(&text));
             drop(busy);
         };
         thread::Builder::new().spawn(write).map_err(|error| why(&error))?;
@@ -1135,6 +1188,48 @@ mod tests {
             ("x=$(false); echo $?; x=1; echo $?", 0, "1\n0\n"),
             ("cd /; echo ~root ~/x \"~\" | sed s/a/a/ | grep -c x", 0, "1\n"),
             ("echo \"$(printf 'a\\nb\\n\\n')\" $(printf 'c\\nd\\n')", 0, "a\nb c d\n"),
+        ]);
+    }
+
+    #[test]
+    fn home_folders() {
+        check("home", &[
+            ("HOME=/h; p=/a:~/b:~; echo $p; p=~:~/b\"$p\"~/c; echo $p; export q=$p:~/d; echo ${q##*:}", 0, "/a:/h/b:/h\n/h:/h/b/a:/h/b:/h~/c\n/h/d\n"),
+            ("p=a:\"~/b\":\\~/c:~d/e:~$q; echo $p; echo a:~/b x=~/b:~ 'y'=~/b --p=~/b; f() { local r=~:~; echo $r; }; f", 0,
+                "a:~/b:~/c:~d/e:~/h:/h/b/a:/h/b:/h~/c:/h/d\na:~/b x=/h/b:/h y=~/b --p=~/b\n/h:/h\n"),
+            ("p=${NO:-a:~/b}; echo $p; for p in x=~/b; do echo $p; done; p+=:~; echo $p; a=(x:~/b); echo $a", 0, "a:/h/b\nx=/h/b\nx=/h/b:/h\nx:~/b\n"),
+        ]);
+    }
+
+    #[test]
+    fn names_in_variables() {
+        check("indirect", &[
+            ("f() { for ((i = 1; i <= $#; i++)); do echo \"${!i}\"; done; echo ${!#} ${!1:-c}; }; f p 'q r'", 0, "p\nq r\nq r c\n"),
+            ("n=v; v='a  b'; echo \"${!n:-no}\" ${!n%b} ${!n:0:1} ${!n+set}; n=w; echo ${!n:-c d} \"${!n-e  f}\" ${!n:=g}$w", 0, "a  b a a set\nc d e  f gg\n"),
+            ("a=(1 '2 3'); r='a[@]'; for n in \"${!r}\"; do echo $n.; done; r='a[1]'; echo ${!r}; i=0 r='a[$i]'; echo ${!r}; r='a[@]'; export x=${!r}; echo \"$x\"", 0, "1.\n2 3.\n2 3\n1\n1 2 3\n"),
+            ("A_1=x; A_2=y; echo ${!A_*}; for n in \"${!A_@}\"; do echo ${!n}; done; echo \"[${!NONE@}]\"; a=(v w); echo ${!a[1]} ${!a[@]}", 0, "A_1 A_2\nx\ny\n[]\ng 0 1\n"),
+            ("n='x y'; echo ${!n:-no}; echo not", 1, "${!n}: \"x y\" is not a name\n"),
+            ("echo ${!nothing}", 1, "${!nothing}: \"\" is not a name\n"),
+        ]);
+    }
+
+    #[test]
+    fn owners_modes_and_options() {
+        check("owners", &[
+            ("touch f g; chgrp $(/usr/bin/id -g) f; chmod 6755 f; mkdir t; chmod 1777 t; [[ -O f && -G f && -u f && -g f && ! -k f && -k t ]] && echo is; for t in O G u g k; do [ -$t no ] || printf $t; done; [ -u g ]", 1, "is\nOGugk"),
+            ("[[ -o pipefail ]] || echo off; set -o pipefail; [[ -o pipefail && ! -o errexit && -o braceexpand && ! -o nothing ]] && [ -o pipefail ] && echo on; set +o pipefail", 0, "off\non\n"),
+            ("[ ! -o errexit ] && [ ! -a no ] && [ ! '' -a x ] && echo not; [ ! x -o y ] || [ '' -o '' ] || echo or", 0, "not\nor\n"),
+        ]);
+    }
+
+    /// The word of `${name:-word}` is split like a value, but for what is quoted in it.
+    #[test]
+    fn words_for_a_missing_value() {
+        check("missing", &[
+            ("for f in ${NO:-a.c b.c}; do echo $f; done; p=/usr; printf '[%s]' ${p:+--prefix \"$p\"} ${NO-c d}", 0, "a.c\nb.c\n[--prefix][/usr][c][d]"),
+            ("printf '[%s]' x${NO:-a \"b  c\" 'd  '\\ e }y ${NO:-${NO:-1 2}} \"${NO:-a  b}\" ${NO:-\"\"} ${NO:-}", 0, "[xa][b  c][d   e][y][1][2][a  b][]"),
+            ("touch 1.z 2.z; echo ${NO:-*.z '*.z'}; v=${NO:-a  b}; echo \"$v\"; export w=${NO:-a  b}; echo \"$w\"", 0, "1.z 2.z *.z\na  b\na  b\n"),
+            ("IFS=:; printf '[%s]' ${NO:-a:b c}; unset IFS", 0, "[a][b c]"),
         ]);
     }
 
@@ -1227,6 +1322,21 @@ mod tests {
         ]);
     }
 
+    /// Bytes that are not UTF-8 come out as they went in, and count as characters.
+    #[test]
+    fn bytes_of_any_encoding() {
+        check("bytes", &[
+            ("printf 'a\\351 b\\\\\\377c\\n' > f; x=$(cat f); echo \"$x\" | cmp - f && read -r y < f && [ \"$x\" = \"$y\" ] && cat <<< $y | cmp - f && mapfile z < f && printf %s \"$z\" | cmp - f && echo ${#x} ${#z}", 0, "7 8\n"),
+            ("read x < f; echo $x | xxd; for w in $(<f); do echo ${#w}; done; [[ $x == a?' b'?c ]] && [[ $x =~ a(.) ]] && [ ${BASH_REMATCH[1]} = $'\\351' ] && echo ${x%?' b'*}", 0,
+                "00000000: 61e9 2062 ff63 0a                        a. b.c.\n2\n4\na\n"),
+            ("export X=$'\\351'; /bin/sh -c 'printf \"$X$1\"' - $'\\377' | xxd; echo \"${X/$X/ok}\" ${X#$X}. $(printf %d \"'$X\"); case $X in [[:print:]]) ;; [$X]) echo in;; esac", 0,
+                "00000000: e9ff                                     ..\nok . 233\nin\n"),
+            // Not every system has such names.
+            ("n=$'\\351'; mkdir d; { echo in > d/$n; } 2> /dev/null || { n=e; echo in > d/$n; }; for f in d/*; do cat $f; done; cp -r d c; find c -type f | xargs cat; cd c; [ \"$(ls)$(echo ?)\" = $n$n ] && rm $n && ls", 0, "in\nin\n"),
+            ("printf 'echo x\\0\\n' > s; sh s; . ./s", 1, "s: is not a script\n.: ./s: is not a script\n"),
+        ]);
+    }
+
     #[test]
     fn programs() {
         check("programs", &[
@@ -1254,6 +1364,36 @@ mod tests {
         ]);
     }
 
+    /// What is after a line is not looked at before it has run.
+    #[test]
+    fn scripts_line_by_line() {
+        check("lines", &[
+            ("echo a; echo b\necho c; fi\necho d", 2, "a\nb\nunexpected fi\n"),
+            ("echo a\nselect x in y; do z; done\necho b", 2, "a\nselect is not supported\n"),
+            ("echo a\necho 'b", 2, "a\nthe line is not complete\n"),
+            ("if true; then\n  echo a; exit 3\nfi\n)) 'x `${", 3, "a\n"),
+            ("alias hi='echo hello'\nhi you; alias hi='echo again'; hi you\nhi; f() { echo f; }\nf; unalias hi\nhi", 127, "hello you\nhello you\nagain\nf\nhi: not found\n"),
+            ("alias two='echo 1\necho 2'; echo 0\ntwo; echo 3\necho 4", 0, "0\n1\n2\n3\n4\n"),
+            ("eval 'echo a\nfi\necho b'; echo $?; false; eval ''; echo $?; false; eval '# nothing'; echo $?; false; eval 'echo $?\n\n'", 0, "a\n2\n0\n0\n1\nunexpected fi\n"),
+            ("printf 'echo a\\nreturn 4\\n)))' > s; . ./s; echo $?; printf 'x=1\\n)))\\nx=2' > s; . ./s; echo $? $x; sh s; echo $?", 0, "a\n4\n2 1\n2\nunexpected )\nunexpected )\n"),
+            ("for i in 1 2 3; do eval 'echo $i\n[ $i = 2 ] && break\ncontinue\n)))'; echo no; done", 0, "1\n2\n"),
+            ("exec 3> f\necho a >&3\ntrap 'echo end' EXIT\ncat f - <<X |\n$(echo b)\nX\n\nsed s/^/-/ &&\n  # no more\necho and; echo $LINENO\necho $LINENO; ((", 2, "-a\n-b\nand\n10\nend\nthe line is not complete\n"),
+            ("set -n\necho a\nfi", 2, "unexpected fi\n"),
+        ]);
+    }
+
+    /// Every line is read once, however many there are and whatever is around them.
+    #[test]
+    fn long_scripts() {
+        let mut shell = shell(&folder("long"));
+        let lines = "x=$((x + 1)); [ $x ]\n".repeat(20000);
+        let started = std::time::Instant::now();
+        for text in [format!("x=0\n{lines}echo $x\nfi"), format!("x=0; {{\n{lines}}}\necho $x\nfi")] {
+            assert_eq!(run_in(&mut shell, &text), (2, "20000\n".into(), "unexpected fi\n".into()));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
     #[test]
     fn arrays_with_names() {
         check("named", &[
@@ -1277,6 +1417,11 @@ mod tests {
             ("exec 9>&2 2> /dev/null; echo no >&2; exec 2>&9 9>&-; echo yes >&2", 0, "yes\n"),
             ("cat /dev/fd/0 - <<< a; cat 7<<< b /dev/fd/7; echo $(< /dev/fd/7) 7<<< c", 0, "a\nb\n\n/dev/fd/7: cannot be read\n"),
             ("echo a >&300", 2, "300: descriptors end at 255\n"),
+            ("exec 5> h; n=5; echo a >&$n; f() { echo b >&\"$1\"; }; f 5; exec 5>&-; cat h; ls", 0, "a\nb\nf\ng\nh\n"),
+            ("n=1; echo a 2>&$n; exec 7< h; n=7; cat <&$n 7<&-; n=-; exec 7<&$n; cat <&7", 1, "a\na\nb\n7: no such descriptor\n"),
+            ("n=i; { echo a; echo b >&2; } >&$n; cat i; echo c >&j; cat j; exec 4>&1 5>&4-; echo d >&5; echo e >&4", 1, "a\nb\nc\nd\n4: no such descriptor\n"),
+            ("n=i; echo a 2>&$n; echo a >&\"$NO\"; echo a <&i; echo $?; n=300; echo a >&$n", 1,
+                "1\n\"i\" is no descriptor\n\"\" is no descriptor\n\"i\" is no descriptor\n\"300\" is no descriptor\n"),
         ]);
     }
 
@@ -1308,7 +1453,7 @@ mod tests {
             ("printf 'echo $1 $-\\nfalse\\necho on' > s; sh -e s a; echo $?; sh -x +e -- s b; sh -lic 'echo $0 $1' me you; sh -euo pipefail -c 'false | true; echo no'; echo $?", 0,
                 "a ehB\n1\nb hxB\non\nme you\n1\n+ echo b hxB\n+ false\n+ echo on\n"),
             ("sh -O nullglob -O expand_aliases -c 'echo *.none'; sh -n -c 'echo no'; sh -nc 'fi'; sh no/file; echo $?; sh .; echo $?; printf 'a\\0b' > s; sh s", 126,
-                "\n127\n126\nunexpected fi\nno/file: No such file or directory\n.: Is a directory\ns: is no script\n"),
+                "\n127\n126\nunexpected fi\nno/file: No such file or directory\n.: Is a directory\ns: is not a script\n"),
             ("printf 'echo a; exit 3\\n\\0' > s; sh s", 3, "a\n"),
         ]);
     }

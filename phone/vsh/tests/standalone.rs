@@ -1,7 +1,9 @@
 //! The shell as a program, as other programs start it.
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
+use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -69,6 +71,22 @@ fn it_ends_when_nobody_reads_what_it_writes() {
     let mut child = shell(&["-c", "while true; do echo a; done"]).stdout(Stdio::piped()).spawn().unwrap();
     child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(141));
+}
+
+#[test]
+fn a_script_that_is_not_utf8() {
+    let file = std::env::temp_dir().join(format!("vsh-bytes-{}", std::process::id()));
+    let name = file.to_str().unwrap();
+    // As an installer has it: its payload is no script.
+    std::fs::write(&file, b"#!/bin/bash\n# Andr\xe9\necho \"\xe9$X$1\" | xxd\ntail -n +6 $0 | xxd\nexit 3\n\0\xff'`((\n").unwrap();
+    let output = shell(&[name]).arg(OsStr::from_bytes(b"\xe7")).env("X", OsStr::from_bytes(b"\xe8")).output().unwrap();
+    assert_eq!((output.status.code(), String::from_utf8_lossy(&output.stderr).as_ref()), (Some(3), ""));
+    let expected = "00000000: e9e8 e70a                                ....\n00000000: 00ff 2760 2828 0a                        ..'`((.\n";
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    assert_eq!(run(&["-c", &format!("sh {name} | head -n 1; echo $?")], "").1, "00000000: e90a                                     ..\n0\n");
+    std::fs::write(&file, b"\x7fELF\0\necho no\n").unwrap();
+    assert_eq!(run(&[name], ""), (126, String::new(), format!("{name}: is not a script\n")));
+    std::fs::remove_file(&file).unwrap();
 }
 
 #[test]

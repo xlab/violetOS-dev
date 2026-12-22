@@ -18,9 +18,11 @@ pub use regex::{Regex, literal};
 pub use script::ALWAYS;
 pub use test::{BINARY_TESTS, is_unary_test, test_word, test_words};
 
+use crate::bytes::encode;
 use crate::job::cancelled;
 use crate::shell::{Leave, Shell, why};
 use crate::streams::{Input, Reader, Streams, Writer};
+use std::fmt;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 
 pub struct Builtin {
@@ -58,8 +60,25 @@ pub struct Call<'a> {
     pub name: &'a str,
     pub args: &'a [String],
     pub io: &'a mut Streams,
-    pub out: BufWriter<Writer>,
+    pub out: Out,
     failed: bool,
+}
+
+/// Where it writes: bytes as they are, and what `write!` makes, which is text, as the bytes it stands for.
+pub struct Out(BufWriter<Writer>);
+
+impl Write for Out {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn write_fmt(&mut self, text: fmt::Arguments) -> io::Result<()> {
+        self.0.write_all(&encode(&text.to_string()))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 pub fn run(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &mut Streams) -> i32 {
@@ -72,7 +91,7 @@ pub fn run(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &
 }
 
 fn run_here(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &mut Streams) -> i32 {
-    let out = BufWriter::with_capacity(8192, Writer::new(io.out.clone(), &io.job));
+    let out = Out(BufWriter::with_capacity(8192, Writer::new(io.out.clone(), &io.job)));
     let mut call = Call { shell, name: &words[0], args: &words[1..], io, out, failed: false };
     let result = (builtin.run)(&mut call).and_then(|status| call.out.flush().map(|()| status));
     // The program of the same name may know what the one in the shell does not.
@@ -95,7 +114,7 @@ fn run_here(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: 
         }
     };
     // What a failed write left would be tried again.
-    drop(call.out.into_parts());
+    drop(call.out.0.into_parts());
     status
 }
 

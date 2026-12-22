@@ -13,7 +13,7 @@ use std::path::Path;
 pub const BINARY_TESTS: [&str; 15] = ["=", "==", "!=", "=~", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"];
 
 pub fn is_unary_test(operator: &str) -> bool {
-    operator.strip_prefix('-').is_some_and(|letter| letter.len() == 1 && "aefdshLrwxbcpStvznN".contains(letter))
+    operator.strip_prefix('-').is_some_and(|letter| letter.len() == 1 && "aefdshLrwxbcpStvznNoOGugk".contains(letter))
 }
 
 /// `-f NAME`
@@ -36,6 +36,12 @@ pub fn test_word(shell: &Shell, io: &Streams, operator: &str, word: &str) -> boo
         "-c" => kind(FileTypeExt::is_char_device),
         "-p" => kind(FileTypeExt::is_fifo),
         "-S" => kind(FileTypeExt::is_socket),
+        "-O" => about().is_some_and(|file| file.uid() == unsafe { libc::geteuid() }),
+        "-G" => about().is_some_and(|file| file.gid() == unsafe { libc::getegid() }),
+        "-u" => about().is_some_and(|file| file.mode() & 0o4000 != 0),
+        "-g" => about().is_some_and(|file| file.mode() & 0o2000 != 0),
+        "-k" => about().is_some_and(|file| file.mode() & 0o1000 != 0),
+        "-o" => shell.options.has(word),
         "-t" => match word {
             "0" => matches!(&io.input, Input::Tty(_)) || matches!(&io.input, Input::File(file) if is_terminal(file)),
             "1" => shows(&io.out),
@@ -117,6 +123,8 @@ fn evaluate(call: &mut Call, args: &[&str]) -> Result<bool, String> {
         [] => return Ok(false),
         [text] => return Ok(!text.is_empty()),
         [operator, word] if is_unary_test(operator) => return Ok(test_word(call.shell, call.io, operator, word)),
+        // `! -o NAME` is no `or`.
+        ["!", rest @ ..] if rest.len() < 4 => return Ok(!evaluate(call, rest)?),
         _ => {}
     }
     for (operator, any) in [("-o", true), ("-a", false)] {
