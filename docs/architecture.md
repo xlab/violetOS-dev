@@ -51,7 +51,8 @@ wall clock and all network sockets are rings and words at fixed physical address
 ## The shell
 
 VioletOS has no terminal and no shell. `phone/vsh`, one static Rust program, is both: line editing, completion, pipes, jobs
-and some sixty commands. It is added to the image as `/apps/vsh`. The page starts it, and it dials `shell.violet:7681`, a
+and some sixty commands. It is added to the image as `/apps/vsh/main`, and
+answers as `/bin/sh` and `/bin/bash` to programs that start one. The page starts it, and it dials `shell.violet:7681`, a
 name that only the page's relay answers. That one connection carries every pane.
 
 ## Storage

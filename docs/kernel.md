@@ -49,8 +49,8 @@ phone/vsh ──► make vsh ─────────────────
   is built once per change and pulled everywhere else, in CI and on a developer's machine.
 - **Build** (`scripts/build-image.sh`, `image/build.sh`): VioletOS's own `make qemu-image`, native on arm64. It stops when
   an app listed in `image/apps.txt` is missing.
-- **Pack** (`scripts/pack.mjs`): appends `/apps/vsh` and its permissions to the archive. The loader's signature does not
-  cover the archive, so nothing else changes.
+- **Pack** (`scripts/pack.mjs`): appends the shell, the tools ([tools.md](tools.md)) and their permissions to the archive.
+  The loader's signature does not cover the archive, so nothing else changes.
 - **Publish** (`scripts/publish-pack.mjs`): each file goes under its hash and is cached for good; the manifest goes last.
 
 ## Common changes
@@ -61,4 +61,5 @@ phone/vsh ──► make vsh ─────────────────
 | Change the kernel | In VioletOS (`kernel/sel4/aarch64`), then as above. `VIOLETOS_TREE=... make image` builds another checkout |
 | Change the emulator | In TinyARM, branch `f/jit`. `make tinyarm` builds it from `TINYARM_DIR` |
 | Change the shell | `phone/vsh`, then `make vsh pack` |
+| Add a program | A folder in `phone/tools`, then `make tools pack` ([tools.md](tools.md)) |
 | See the boot | `make native ARGS='--shot home.png'` runs it outside of the browser and keeps the logs |

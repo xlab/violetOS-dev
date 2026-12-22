@@ -1,0 +1,64 @@
+# Programs in the phone's image
+
+The phone runs programs built for Linux on AArch64. Its kernel is seL4, but the Open Runtime, a process of VioletOS,
+answers Linux's system calls, so no port is needed: a static program either finds the calls it makes or says what is
+missing. `phone/tools` holds the recipes of the programs that go into the image beside the shell.
+
+| Tool | What it is | Size (Brotli) |
+| --- | --- | --- |
+| `fx` | [A coding agent](https://github.com/vercel-labs/fx): files, search, shell, skills, web pages, subagents | 9.0 MB (5.3 MB) |
+| `toybox` | [Small commands](https://github.com/landley/toybox) the shell does not have itself: `awk`, `sed`, `bc`, `diff`, `tar` ... | 0.8 MB (0.5 MB) |
+
+## Add one
+
+Make a folder `phone/tools/NAME` with
+
+- `tool.json`: the version, the git repository, the commit, and the licence files to pass on,
+- `build.sh`: builds the sources in the current folder and copies the programs to `$OUT`,
+- `*.patch`, if the phone needs any,
+
+then `make tools pack test-shell`. The builder image has Zig 0.17.0 (`zig`) and 0.17.1 (`/opt/zig-0.17.1`), Rust with the
+musl target, clang, CMake and Ninja. `zig cc -target aarch64-linux-musl` is a C compiler for the phone.
+
+A program must be
+
+- static, or a static position-independent executable: the phone has no dynamic linker,
+- without memory that is both writable and executable, with code and data at least 64 KiB apart
+  (`-z max-page-size=65536`), and under 16 MB. `scripts/pack.mjs` checks this.
+
+The archive may grow to 96 MB. Every visitor downloads all of it, so the size with Brotli matters more.
+
+## What a program finds
+
+- **Shell**: `/bin/sh` and `/bin/bash` are the phone's own shell. It takes bash's options and most of its language.
+- **Commands**: `PATH` is `/bin:/apps/vsh`. The shell runs a command it does not have through `toybox`.
+- **Network**: programs in `/apps/vsh` have it, with TLS if they bring their own. Programs elsewhere, Python among
+  them, do not: VioletOS gives permissions to an app's folder. Names resolve to stand-ins in 198.18.0.0/15; the real
+  address is chosen beyond the phone ([network.md](network.md)).
+- **Files**: `/data/vsh` is home and stays. `/tmp` does not. Programs run from `/apps`, `/bin` and `/tmp`, not from `/data`.
+- **Processes**: twelve for the whole phone. A shell command of `fx` takes three: its supervisor, the shell and the
+  program. Apps that were only started in advance make room.
+- **No terminal device.** Programs see pipes, so full-screen programs do not start.
+
+## fx
+
+```sh
+export AI_GATEWAY_API_KEY=...      # or fx login vercel --api-key, or a provider of your own in ~/.fx/settings.json
+fx ask "What is in this folder?"
+```
+
+What it took to run, beyond building it:
+
+| fx does | The phone needed |
+| --- | --- |
+| Reads and writes files with `statx`, `preadv`, `pwritev`; replaces folders by renaming; insists on private modes | The calls, folder renames, and an app's own files shown as private: *VioletOS* |
+| Stops its threads with signals | A signal ends the call a thread waits in: *VioletOS* |
+| Starts itself again as the supervisor of a command | `/proc/self/exe`: *VioletOS* |
+| Finds and ends what a command started | Process groups, sessions, orphans, `/proc/PID` of its own tree: *VioletOS* |
+| Runs commands with the login shell, which must be bash, zsh or sh | `/etc/passwd`, `/bin/bash`, and a shell that speaks bash: *this repository* |
+| Refuses pages at addresses that are not public | One line less in its list, 198.18.0.0/15: `phone/tools/fx/stand-in-addresses.patch` |
+
+The changes to VioletOS are on its branch `open-runtime-linux-programs`, not yet in the commit this repository pins. With
+the pinned one `fx ask` answers, but its shell tool does not work.
+
+Not possible on the phone yet: the interactive `fx` (no terminal device), links (`ln`), and seeing other apps' processes.
