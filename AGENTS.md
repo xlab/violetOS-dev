@@ -5,7 +5,7 @@ VioletOS (seL4) booted by TinyARM in a web page that looks like Violet Agent for
 ## Rules
 
 1. `VioletOS/` and `vendor/*` are submodules: a change goes to their own repository first, then the pin moves here. TinyARM
-   changes go to its `f/virt` branch; `docs/VIRT.md` there describes the machine. WraithTerm is pinned to a release tag of the
+   changes go to its `f/jit` branch by pull request; `docs/VIRT.md` there describes the machine. WraithTerm is pinned to a release tag of the
    VibeDuo fork. VioletOS's `AGENTS.md` forbids editing the primary checkout: use a worktree.
 2. The phone's image stays unmodified except for `/apps/vsh`. Fix the host's half or TinyARM, not the image.
 3. A protocol's facts are in `docs/specs`. When the phone disagrees with a spec, the phone is right: fix the spec too.
@@ -19,5 +19,11 @@ VioletOS (seL4) booted by TinyARM in a web page that looks like Violet Agent for
 
 ## Checks
 
-`make test`. Single parts: `make typecheck test-web test-vsh test-pack test-shell`. After a change in `phone/vsh`: `make pack`.
-After a change in `vendor/tinyarm`: `make tinyarm`, and that repository's own tests.
+`make test`. Single parts: `make typecheck test-web test-vsh test-pack test-tunnel test-worker test-shell`.
+
+| After a change in | Run |
+| --- | --- |
+| `phone/vsh` | `make vsh pack` |
+| the `VioletOS` pin | `make image pack test-shell` |
+| `vendor/tinyarm` | `make tinyarm test-shell`, and that repository's own tests |
+| `tunnel`, `worker` | `make test-tunnel test-worker` |

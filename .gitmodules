@@ -1,7 +1,7 @@
 [submodule "vendor/tinyarm"]
 	path = vendor/tinyarm
 	url = https://trylle.com/xlab/tinyarm.git
-	branch = f/virt
+	branch = f/jit
 # v0.6.0-vibeduo
 [submodule "vendor/wraithterm"]
 	path = vendor/wraithterm

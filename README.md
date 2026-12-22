@@ -2,8 +2,9 @@
 
 VioletOS, the seL4 phone OS, booted in a browser tab. The page looks and works like Violet Agent for Mac: the phone
 sits on the right with its buttons, touch, sound and microphone, and the middle holds the chat and terminal panes that
-run a shell on the phone itself. Nothing runs on a server. The phone is a four-core AArch64 machine emulated by
-[TinyARM](https://trylle.com/xlab/tinyarm) in WebAssembly, in place of the QEMU the Mac app starts.
+run a shell on the phone itself. The phone is a four-core AArch64 machine emulated by
+[TinyARM](https://trylle.com/xlab/tinyarm) in WebAssembly, in place of the QEMU the Mac app starts. It runs in the page:
+servers only deliver files and forward its connections to the internet.
 
 ![The page: chat and terminal panes on the left, the phone on the right](docs/images/preview.webp)
 
@@ -40,7 +41,7 @@ that copy only while there is no `packs/source/built`.
 | `webapp/src/machine` | The machine as the page sees it (`types.ts`), its controller, sound output, the microphone, and a mock |
 | `webapp/src/machine/host` | The host's half of the phone's protocols: touch, commands, power, clock, sound, network, shell |
 | `webapp/src/vm`, `webapp/public/vm` | Starting TinyARM: the machine's config, the disk in OPFS, the VM worker |
-| `webapp/public/licenses.txt` | The licences of the other projects in the site and in the phone's image, served with the site |
+| `webapp/public/licenses.txt` | The licences of the other projects in the site. The phone's image brings its own |
 | `phone/vsh` | The shell that runs on the phone, `/apps/vsh`, in Rust |
 | `image` | Building the phone's image: the builder image with the tools, the build in it, the apps it must have |
 | `scripts/pack.mjs` | Puts the shell into the image and writes `packs/violetos` |
@@ -81,15 +82,20 @@ the phone's Recorder.
 
 ## Hosting
 
-`make build` writes a static site to `webapp/dist`. Serve `packs/violetos` beside it at `/packs/violetos/`. The page needs
-`SharedArrayBuffer`, so every response must carry
+`make build` writes a static site to `webapp/dist`. Serve `packs/violetos` beside it at `/packs/violetos/`, or elsewhere and
+build with `VITE_PACKS_BASE_URL`. The page shares memory between threads, so every response needs two headers:
+[docs/deploy-cloudflare.md](docs/deploy-cloudflare.md) has them, and how violetos.dev is deployed.
 
-```
-Cross-Origin-Opener-Policy: same-origin
-Cross-Origin-Embedder-Policy: require-corp
-```
+## Documentation
 
-`webapp/public/_headers` does that on hosts that read the file.
+| Document | About |
+| --- | --- |
+| [architecture.md](docs/architecture.md) | The parts and how they work together |
+| [kernel.md](docs/kernel.md) | seL4, VioletOS, the machine, and how the image is built |
+| [local-dev.md](docs/local-dev.md) | Building, running and testing here |
+| [network.md](docs/network.md) | How the phone reaches the internet, and its limits |
+| [deploy-cloudflare.md](docs/deploy-cloudflare.md) | The deployment and the CI workflows |
+| [specs](docs/specs) | Every protocol, down to the byte |
 
 ## Limits
 

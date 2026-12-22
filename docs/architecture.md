@@ -65,7 +65,7 @@ site's data erases the phone.
 | Path | Project | Pinned to |
 | --- | --- | --- |
 | `VioletOS` | [VioletOS](https://github.com/Immortal-Protocols/VioletOS), the operating system | a commit of `main` |
-| `vendor/tinyarm` | [TinyARM](https://trylle.com/xlab/tinyarm), the emulator, in Zig | branch `f/virt` |
+| `vendor/tinyarm` | [TinyARM](https://trylle.com/xlab/tinyarm), the emulator, in Zig | a commit of branch `f/jit` |
 | `vendor/wraithterm` | [WraithTerm](https://wraithterm.com), the terminal, on Ghostty's engine | a release tag of the VibeDuo fork |
 
 The page began as Microterm, which boots Linux with the same emulator and terminal.

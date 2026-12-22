@@ -38,8 +38,12 @@ its name, the zone and the pages it serves are in `worker/wrangler.jsonc`.
 | `CLOUDFLARE_ACCOUNT_ID` | The account |
 | `CLOUDFLARE_API_TOKEN` | An account token with: Pages write, Workers Scripts write, Containers write, Account Settings read; Workers Routes write and Zone read for the zone; object read and write for the one bucket |
 
-The builder image is pushed to `container.cloud` with the token that Trylle gives each job. Where the registry does not
-accept it, set `CONTAINER_CLOUD_BOT_TOKEN`.
+| `VIOLET_DEV_KEY_SEED` | Any long random text. The key that signs the phone's kernel is made from it, so the same sources give the same file and browsers keep it. Without it, every build has a new key |
+
+The builder image lives in `container.cloud`. No secret is needed for that: the jobs name a bot (`bot: violetos-ci`), and
+Trylle gives each of them a token of that bot that ends with the job. In another account, make a bot, install it and let
+it write to the registry (`try bot create`, or the account's settings), and change its name in the workflows and
+`IMAGE_REGISTRY`.
 
 ## Workflows
 

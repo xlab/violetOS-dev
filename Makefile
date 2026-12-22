@@ -31,7 +31,7 @@ init: ## Fetch the submodules that are missing, build WraithTerm, install packag
 	$(MAKE) wraithterm install
 
 wraithterm:  # `install` copies what this builds
-	@[ -f vendor/wraithterm/packages/wraith/dist/index.js ] || (cd vendor/wraithterm && npm ci --no-audit --no-fund && npm run build:sdk)
+	@[ -f vendor/wraithterm/packages/wraith/dist/index.js ] || (cd vendor/wraithterm && npm ci --ignore-scripts --no-audit --no-fund && npm run build:sdk)
 
 image: ## Build the phone's image from VIOLETOS_TREE in Docker: packs/source/built
 	scripts/build-image.sh
