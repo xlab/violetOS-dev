@@ -262,11 +262,12 @@ impl Shell {
         shell
     }
 
-    /// Absolute: the process has one working directory for every pane, so nothing relies on it. An empty name stays
-    /// empty, so that no file has it: `rm -r "$UNSET"` must not mean the current folder.
+    /// Absolute: the process has one working directory for every pane, so nothing relies on it. An empty name is
+    /// that of no file: `rm -r "$UNSET"` must not mean the current folder. The phone would take an empty path for the
+    /// folder the process is in, so it gets one that no system has and none can make.
     pub fn path(&self, name: &str) -> PathBuf {
         if name.is_empty() {
-            return PathBuf::new();
+            return PathBuf::from("/proc/none/none");
         }
         let mut path = PathBuf::from("/");
         for part in Path::new(&self.cwd).join(name).components() {

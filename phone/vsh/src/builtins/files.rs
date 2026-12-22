@@ -3,7 +3,7 @@
 use super::session::time_text;
 use super::{Builtin, Call, Options, human, usage};
 use crate::complete::columns;
-use crate::shell::why;
+use crate::shell::{Shell, why};
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -216,12 +216,11 @@ fn last(name: &str) -> &str {
 }
 
 /// Neither `.` nor `..`, and not everything: a variable without a value makes `/` of "$FOLDER/".
-fn protect(call: &Call, name: &str) -> io::Result<()> {
-    match last(name) {
-        "." | ".." => Err(usage("is not to be moved or removed")),
-        _ if call.shell.path(name) == Path::new("/") => Err(usage("is not to be moved or removed")),
-        _ => Ok(()),
+pub fn protect(shell: &Shell, name: &str) -> io::Result<()> {
+    if matches!(last(name), "." | "..") || shell.path(name) == Path::new("/") {
+        return Err(usage("is not to be moved or removed"));
     }
+    Ok(())
 }
 
 /// The last argument, and whether it is a folder that the others go into. `new/` can only become a folder.
@@ -283,7 +282,7 @@ fn mv(call: &mut Call) -> io::Result<i32> {
         let from = call.shell.path(name);
         let to = if inside { to.join(from.file_name().unwrap_or_default()) } else { to.clone() };
         // /tmp and /data are not one file system.
-        let result = protect(call, name).and_then(|()| fs::rename(&from, &to)).or_else(|error| match error.kind() {
+        let result = protect(call.shell, name).and_then(|()| fs::rename(&from, &to)).or_else(|error| match error.kind() {
             ErrorKind::CrossesDevices => copy(call, &from, &to).and_then(|()| remove(call, &from)),
             _ => Err(error),
         });
@@ -313,7 +312,7 @@ fn rm(call: &mut Call) -> io::Result<i32> {
         let result = if path.is_dir() && !options.has('r') && !options.has('R') {
             Err(usage("is a folder; -r removes it"))
         } else {
-            protect(call, name).and_then(|()| remove(call, &path))
+            protect(call.shell, name).and_then(|()| remove(call, &path))
         };
         match result {
             Err(error) if options.has('f') && error.kind() == ErrorKind::NotFound => {}
@@ -337,7 +336,7 @@ fn mkdir(call: &mut Call) -> io::Result<i32> {
 
 fn rmdir(call: &mut Call) -> io::Result<i32> {
     for name in call.args {
-        let result = protect(call, name).and_then(|()| fs::remove_dir(call.shell.path(name)));
+        let result = protect(call.shell, name).and_then(|()| fs::remove_dir(call.shell.path(name)));
         call.about(name, result)?;
     }
     Ok(0)
