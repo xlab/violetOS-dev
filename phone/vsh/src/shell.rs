@@ -18,7 +18,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Instant;
 use variables::{Elements, Key, SPACES, Variable};
@@ -38,12 +38,36 @@ pub enum Leave {
     Continue(usize),
 }
 
+/// The shells that a shell is a subshell of, and itself. A clone is one more.
+pub struct Family(Vec<Arc<()>>);
+
+impl Default for Family {
+    fn default() -> Family {
+        Family(vec![Arc::default()])
+    }
+}
+
+impl Clone for Family {
+    fn clone(&self) -> Family {
+        Family(self.0.iter().cloned().chain([Arc::default()]).collect())
+    }
+}
+
+impl Family {
+    /// How far this shell is from the one that started a job: 0 is itself.
+    fn distance(&self, owner: &Weak<()>) -> Option<usize> {
+        self.0.iter().rev().position(|shell| Arc::as_ptr(shell) == owner.as_ptr())
+    }
+}
+
+#[derive(Clone)]
 pub struct Background {
     pub number: usize,
+    /// The shell that started it.
+    owner: Weak<()>,
     pub source: String,
     pub job: Arc<Job>,
-    /// None while it runs.
-    pub status: Arc<Mutex<Option<i32>>>,
+    status: Arc<Mutex<Option<i32>>>,
 }
 
 impl Background {
@@ -54,6 +78,11 @@ impl Background {
 
     pub fn is(&self, name: &str) -> bool {
         name.strip_prefix('%').map_or(self.name() == name, |number| number.parse() == Ok(self.number))
+    }
+
+    /// What it ended with. None while it runs.
+    pub fn ended(&self) -> Option<i32> {
+        *self.status.lock().unwrap()
     }
 }
 
@@ -204,9 +233,11 @@ pub struct Shell {
     pub letter: usize,
     /// What `<(...)` wrote for the commands that run now.
     files: Vec<PathBuf>,
+    family: Family,
+    /// Of the whole pane: when it closes, all of them end.
     pub background: Arc<Mutex<Vec<Background>>>,
-    /// The number of the last `&`.
-    pub last_job: Option<usize>,
+    /// The last `&`.
+    pub last_job: Option<Background>,
     pub tty: Arc<Tty>,
     pub history: Arc<History>,
 }
@@ -235,6 +266,7 @@ impl Shell {
             started: Instant::now(),
             letter: 0,
             files: Vec::new(),
+            family: Family::default(),
             background: Arc::default(),
             last_job: None,
             tty,
@@ -377,14 +409,31 @@ impl Shell {
         1
     }
 
+    /// The jobs that `%N` and `jobs` mean: those of this shell come first, then those of the ones it is a subshell of.
+    pub fn jobs(&self) -> Vec<Background> {
+        let all = self.background.lock().unwrap();
+        let mut known: Vec<_> = all.iter().filter_map(|job| Some((self.family.distance(&job.owner)?, job.clone()))).collect();
+        known.sort_by_key(|(distance, _)| *distance);
+        known.into_iter().map(|(_, job)| job).collect()
+    }
+
+    /// The jobs that `wait` waits for: a subshell has none of its parent's, and may be one of them itself.
+    pub fn own_jobs(&self) -> Vec<Background> {
+        self.jobs().into_iter().chain(self.last_job.clone()).filter(|job| self.family.distance(&job.owner) == Some(0)).collect()
+    }
+
+    /// Its own jobs that ended, each only once.
+    pub fn take_ended(&self) -> Vec<Background> {
+        self.background.lock().unwrap().extract_if(.., |job| job.ended().is_some() && self.family.distance(&job.owner) == Some(0)).collect()
+    }
+
     fn start_background(&mut self, item: &Item, io: &Streams) -> i32 {
         if self.depth == DEEPEST {
             return self.too_deep(io);
         }
         let job = Job::new();
         let status = Arc::new(Mutex::new(None));
-        let mut jobs = self.background.lock().unwrap();
-        let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
+        let number = self.jobs().iter().map(|job| job.number).max().unwrap_or(0) + 1;
         let (mut shell, item_) = (self.apart(), Item { background: false, ..item.clone() });
         let mut streams = Streams { input: Input::Empty, job: job.clone(), ..io.clone() };
         let done = status.clone();
@@ -395,13 +444,15 @@ impl Shell {
             shell.tty.wake();
         });
         if started.is_err() {
-            drop(jobs);
             self.complain(io, "no room for another job");
             return 1;
         }
-        jobs.push(Background { number, source: item.source.clone(), job, status });
-        drop(jobs);
-        self.last_job = Some(number);
+        let background = Background { number, owner: Arc::downgrade(self.family.0.last().unwrap()), source: item.source.clone(), job, status };
+        self.last_job = Some(background.clone());
+        let mut jobs = self.background.lock().unwrap();
+        // Nobody can ask any more for one that ended when its shell has.
+        jobs.retain(|job| job.ended().is_none() || job.owner.strong_count() > 0);
+        jobs.push(background);
         0
     }
 
@@ -941,7 +992,7 @@ mod tests {
         run_in(&mut shell, "printf '. ./src' > src; printf 'sh ./scr' > scr; T='sh -c \"$T\"'; export T; E='eval \"$E\"'");
         for body in [
             "f", "x=$(f)", "eval f", "( f )", "f | cat", "true | f", "cat <(f)", "cat < <(f)", "echo ${x:-$(f)}", "[[ a == $(f) ]]", "((a[0$(f)]++))",
-            "while f; do break; done", ". ./src", "sh ./scr", "sh -c \"$T\"", "eval \"$E\"", "command eval f",
+            "while f; do break; done", ". ./src", "sh ./scr", "sh -c \"$T\"", "eval \"$E\"", "f & wait $!", "command eval f",
         ] {
             let (_, out, err) = run_in(&mut shell, &format!("( f() {{ {body}\n}}; f; ); echo; echo end"));
             assert!(out.ends_with("\nend\n") && err.contains("too many commands within commands\n"), "{body}: {err}");
@@ -1100,6 +1151,16 @@ mod tests {
             ("sleep 60 & /bin/sleep 60 & jobs | cut -d ' ' -f 1-4", 0, "[1] running  sleep\n[2] running  /bin/sleep\n"),
             ("kill %1 $!; wait %1 %2; echo $?; wait; echo $?; kill %1", 1, "143\n0\nkill: %1: no such job\n"),
             ("(exit 3) & wait %3; echo $?", 0, "3\n"),
+        ]);
+    }
+
+    #[test]
+    fn waiting_only_for_ones_own_jobs() {
+        check("own", &[
+            ("( sleep 0.1 & wait; echo in ) & wait; echo out", 0, "in\nout\n"),
+            ("f() { sleep 0.1 & wait; echo in; }; f & wait $!; (sleep 60 &); wait; echo out", 0, "in\nout\n"),
+            ("sleep 60 & sh -c 'sleep 0.1 & wait; echo built'; echo $(jobs | tail -n 1 | cut -d ' ' -f 1-5); kill $!", 0, "built\n[3] running sleep 60\n"),
+            ("(exit 3) & p=$!; (wait $p; echo $?); wait $p; echo $?", 0, "127\n3\nwait: %4 is no job of this shell\n"),
         ]);
     }
 

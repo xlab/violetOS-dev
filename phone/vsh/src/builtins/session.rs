@@ -323,8 +323,8 @@ fn id(call: &mut Call) -> io::Result<i32> {
 
 fn jobs(call: &mut Call) -> io::Result<i32> {
     let options = call.options("pl", "")?;
-    for background in call.shell.background.lock().unwrap().iter() {
-        let status = *background.status.lock().unwrap();
+    for background in call.shell.jobs() {
+        let status = background.ended();
         if options.has('p') {
             if status.is_none() {
                 writeln!(call.out, "{}", background.name())?;
@@ -341,21 +341,20 @@ fn jobs(call: &mut Call) -> io::Result<i32> {
 /// What each name stands for ends with; without a name all have to end, which is 0.
 fn wait(call: &mut Call) -> io::Result<i32> {
     if call.args.is_empty() {
-        while call.shell.background.lock().unwrap().iter().any(|background| background.status.lock().unwrap().is_none()) {
+        while call.shell.own_jobs().iter().any(|background| background.ended().is_none()) {
             pause(call, Duration::from_millis(20))?;
         }
         return Ok(0);
     }
     let mut last = 0;
     for name in call.args {
-        let status = call.shell.background.lock().unwrap().iter().find(|background| background.is(name)).map(|background| background.status.clone());
-        let Some(status) = status else {
+        let Some(background) = call.shell.own_jobs().into_iter().find(|background| background.is(name)) else {
             call.complain(&format!("{name} is no job of this shell"));
             last = 127;
             continue;
         };
         last = loop {
-            if let Some(status) = *status.lock().unwrap() {
+            if let Some(status) = background.ended() {
                 break status;
             }
             pause(call, Duration::from_millis(20))?;
@@ -392,10 +391,7 @@ fn kill(call: &mut Call) -> io::Result<i32> {
     }
     for target in targets {
         if target.starts_with('%') {
-            let background = call.shell.background.lock().unwrap();
-            let found = background.iter().find(|background| background.is(target) && background.status.lock().unwrap().is_none());
-            let Some(found) = found else {
-                drop(background);
+            let Some(found) = call.shell.jobs().into_iter().find(|background| background.is(target) && background.ended().is_none()) else {
                 call.complain(&format!("{target}: no such job"));
                 continue;
             };

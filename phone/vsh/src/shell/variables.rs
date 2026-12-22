@@ -223,10 +223,7 @@ impl Shell {
             "?" => self.status.to_string(),
             "$" => std::process::id().to_string(),
             "#" => (self.arguments.len() - 1).to_string(),
-            "!" => {
-                let jobs = self.background.lock().unwrap();
-                return jobs.iter().find(|background| Some(background.number) == self.last_job).map(Background::name);
-            }
+            "!" => return self.last_job.as_ref().map(Background::name),
             "-" => self.options.letters(!self.tty.unattended),
             "PPID" => unsafe { libc::getppid() }.to_string(),
             "UID" | "EUID" => unsafe { libc::getuid() }.to_string(),

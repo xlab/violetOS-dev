@@ -140,11 +140,9 @@ fn converse(shell: &mut Shell) -> i32 {
 
 /// Jobs that ended since the last prompt.
 fn report_background(shell: &Shell) {
-    shell.background.lock().unwrap().retain(|background| {
-        let Some(status) = *background.status.lock().unwrap() else { return true };
-        let _ = shell.tty.write(format!("[{}] {}  {}\n", background.number, ending(status), background.source).as_bytes(), None);
-        false
-    });
+    for job in shell.take_ended() {
+        let _ = shell.tty.write(format!("[{}] {}  {}\n", job.number, ending(job.ended().unwrap_or(0)), job.source).as_bytes(), None);
+    }
 }
 
 /// How a background job ended.
