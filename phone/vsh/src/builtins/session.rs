@@ -378,11 +378,8 @@ fn which(call: &mut Call) -> io::Result<i32> {
             writeln!(call.out, "{name}: alias for {alias}")?;
         } else if super::find(name).is_some() && call.tty_size().is_some() {
             writeln!(call.out, "{name}: in the shell")?;
-        } else if let Some(path) = call.shell.executable(name) {
+        } else if let Some(path) = super::program(call.shell, name) {
             writeln!(call.out, "{}", from_os(path))?;
-        } else if super::find(name).is_some() && !super::is_only_of_the_shell(name) {
-            // Who asks wants to run it, and by this name the shell does (`stands_in`).
-            writeln!(call.out, "/bin/{name}")?;
         } else {
             status = 1;
         }

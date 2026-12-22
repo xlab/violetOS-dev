@@ -83,7 +83,7 @@ fn options_of_the_programs() {
             "cdefb\nc\n1\n2\nabcd\n1\n2\n9\n"),
         ("echo a > in; uniq in out; cat out; printf 'b1\\na2\\n' | sort -k1.2; basename foo-a -a; basename a b c; cd / /; less f f", 1,
             "a\nb1\na2\nfoo\nbasename: needs -a for several paths\ncd: goes to one folder\nless: shows one file\n"),
-        ("chmod 755 f; mkdir d; ls -F; realpath -q no/file; echo $?; realpath d/new | grep -o d/new; type -a cat | wc -l | tr -d ' '", 0, "d/\nf*\ng\nin\nold\nout\n1\nd/new\n2\n"),
+        ("chmod 755 f; mkdir d; ls -F; realpath -q no/file; echo $?; realpath d/new | grep -o d/new; type -a cat | wc -l | tr -d ' '", 0, "d/\nf*\ng\nin\nold\nout\n1\nd/new\n1\n"),
         ("env -u HOME -u TERM env | grep -cE '^(HOME|TERM)='; shopt -p | grep -c nullglob; shopt -s", 1, "0\n1\nshopt: -s and -u need a NAME\n"),
     ]);
 }
@@ -229,7 +229,9 @@ fn reading_a_part() {
 #[test]
 fn as_bash_has_it() {
     check("bash", &[
-        ("echo '#!/bin/sh' > x; chmod +x x; which ./x; command -v ./x ./nosuch cat; type ./x; $(which echo) a", 0, "./x\n./x\ncat\n./x is ./x\na\n"),
+        ("echo '#!/bin/sh' > x; chmod +x x; which ./x; command -v ./x ./nosuch cat; type ./x; $(which echo) a", 0, "./x\n./x\n/bin/cat\n./x is ./x\na\n"),
+        ("[ -x \"$(command -v sort)\" ] && type -t sort echo cd env && type -P cat; command -V cat; (PATH=; command -v sort echo; which sort nosuch)", 1,
+            "file\nbuiltin\nbuiltin\nfile\n/bin/cat\ncat is /bin/cat\n/bin/sort\necho\n/bin/sort\n"),
         ("mkdir -p a b; cd a; pushd ../b; dirs -v; pushd +1; popd; pushd; popd -0; dirs; popd; dirs -c", 0,
             "~/b ~/a\n 0  ~/b\n 1  ~/a\n~/a ~/b\n~/b\n~/b\npushd: no other folder\npopd: no other folder\npopd: no other folder\n"),
         ("hash; hash cat eval; hash -r; hash nosuch", 1, "hash: nosuch: not found\n"),

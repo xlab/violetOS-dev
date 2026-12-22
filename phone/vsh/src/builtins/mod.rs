@@ -19,12 +19,13 @@ pub use script::ALWAYS;
 pub use session::signal_name;
 pub use test::{BINARY_TESTS, is_unary_test, test_word, test_words};
 
-use crate::bytes::encode;
+use crate::bytes::{encode, to_os};
 use crate::job::cancelled;
-use crate::shell::{Leave, Shell, why};
+use crate::shell::{Leave, Shell, stands_in, why};
 use crate::streams::{Input, Reader, Streams, Writer};
 use std::fmt;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 
 pub struct Builtin {
     pub name: &'static str,
@@ -58,6 +59,14 @@ fn is_of_the_shell(name: &str) -> bool {
 /// Whether no system has it as a program.
 fn is_only_of_the_shell(name: &str) -> bool {
     is_of_the_shell(name) && !["[", "echo", "false", "kill", "printf", "pwd", "test", "true"].contains(&name)
+}
+
+/// The file that runs when a name is taken for a program's. Of one that the shell stands in for, the phone may have no
+/// file, but by this path the shell runs it too.
+fn program(shell: &Shell, name: &str) -> Option<PathBuf> {
+    let base = stands_in(name);
+    let stands_in = || find(base).is_some() && !is_only_of_the_shell(base);
+    shell.executable(name).or_else(|| stands_in().then(|| Path::new("/bin").join(to_os(name))))
 }
 
 /// One run of a built-in.

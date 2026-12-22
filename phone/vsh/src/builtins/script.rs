@@ -461,8 +461,9 @@ fn look(call: &Call, name: &str) -> Vec<Found> {
     let mut found = Vec::from_iter(call.shell.known_aliases().get(name).map(|text| Found::Alias(text.clone())));
     found.extend(KEYWORDS.contains(&name).then_some(Found::Keyword));
     found.extend(call.shell.functions.contains_key(name).then_some(Found::Function));
-    found.extend(super::find(stands_in(name)).map(|_| Found::Builtin));
-    found.extend(call.shell.executable(name).map(Found::Program));
+    // Of the others here a script asks for the file: `[ -x "$(command -v sort)" ]`.
+    found.extend(super::is_of_the_shell(stands_in(name)).then_some(Found::Builtin));
+    found.extend(super::program(call.shell, name).map(Found::Program));
     found
 }
 
@@ -470,7 +471,7 @@ fn kind(call: &mut Call) -> io::Result<i32> {
     let options = call.options("tpPa", "")?;
     let mut status = 0;
     for name in &options.rest {
-        let mut found = if options.has('P') { Vec::from_iter(call.shell.executable(name).map(Found::Program)) } else { look(call, name) };
+        let mut found = if options.has('P') { Vec::from_iter(super::program(call.shell, name).map(Found::Program)) } else { look(call, name) };
         if found.is_empty() {
             status = 1;
             if options.flags.chars().all(|letter| letter == 'a') {
