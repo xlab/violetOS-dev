@@ -42,7 +42,8 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
   subshell and job by itself. The shell cannot know whether whoever ends it has told its programs too, as `^C` and fx do, or only
   the shell, as `Popen.terminate` does. So it passes a signal on to a program that still runs 0.3 s later, or 1 s if there is a
   trap: bash would leave it running. `^C` it never passes on. A program that takes longer to tidy up may get TERM twice.
-  `bash -c` gives its process to its last program, as bash does, so for `bash -c 'python3 x.py'` there is no shell in between.
+  `bash -c` gives its process to its last command if that is a program by itself, as bash does, so for `bash -c 'python3 x.py'`
+  there is no shell in between.
   With a trap `sleep` ends at once for TERM; for HUP and USR1 the trap runs and the rest of the time passes.
 - **Text**: the shell takes text as UTF-8, whatever `LC_ALL` says: a character is never a byte, as it is with `LC_ALL=C`. Scripts,
   names, variables and data may hold any other bytes and keep them. Each of these counts as one character, and is in no
@@ -65,7 +66,7 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
   a program has started ends when nothing but programs is left in its background; before that `(sleep 5; echo late) &`
   keeps it, where bash would leave a process behind. `umask` holds for all panes until the subshell or script that set it ends.
 - **Depth**: a function, script, `eval`, `( )` or `$(...)` within itself ends with `too many commands within commands` when 6
-  of the 8 MiB of a thread's stack are used, which is after 200 to 1000 levels. Pipelines, `<(...)` and background jobs
+  of the 8 MiB of a thread's stack are used, which is after 800 to 1800 levels. Pipelines, `<(...)` and background jobs
   within each other, each of which is a thread more, end after 120. Commands and words may be written 200 deep.
 - **No terminal device.** Programs see pipes, so full-screen programs do not start.
 
