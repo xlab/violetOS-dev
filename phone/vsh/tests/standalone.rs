@@ -1,6 +1,7 @@
 //! The shell as a program, as other programs start it.
 
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -36,20 +37,73 @@ fn a_script_from_a_file_or_from_the_input() {
     assert_eq!(run(&[file.to_str().unwrap(), "x"], "in "), (4, "in x\n".into(), String::new()));
     std::fs::remove_file(&file).unwrap();
     assert_eq!(run(&[], "echo a; cat; false"), (1, "a\n".into(), String::new()));
+    assert_eq!(run(&["-es", "x", "y"], "echo $1 $#\n/bin/cat\nin\n"), (0, "x 2\nin\n".into(), String::new()));
+    assert_eq!(run(&[], "/usr/bin/true\necho a\nexit 4\nfi"), (4, "a\n".into(), String::new()));
     assert_eq!(run(&["/no/file"], "").0, 127);
+}
+
+/// Its threads end with it, so it stays until its subshells are done, but not for programs.
+#[test]
+fn what_it_leaves_in_the_background() {
+    let file = std::env::temp_dir().join(format!("vsh-standalone-{}-left", std::process::id()));
+    let name = file.to_str().unwrap();
+    for line in ["/usr/bin/touch \"$1\" &", "/bin/sleep 0 && /usr/bin/touch \"$1\" &", "cat > \"$1\" <<< a & exit", "f() { sleep 0.1; > \"$1\"; }; f \"$1\" & exit 0"] {
+        assert_eq!(run(&["-c", line, "sh", name], ""), (0, String::new(), String::new()), "{line}");
+        let started = Instant::now();
+        while std::fs::remove_file(&file).is_err() {
+            assert!(started.elapsed() < Duration::from_secs(5), "{line}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(run(&["-c", "(sleep 0.2; echo late) & echo left; exit 3"], ""), (3, "left\nlate\n".into(), String::new()));
+    let started = Instant::now();
+    for line in ["cd / && /bin/sleep 60 > /dev/null 2>&1 & echo $!", "(cd /; X=$(/bin/echo) exec /bin/sleep 60) > /dev/null 2>&1 & echo $!; sleep 60 2> /dev/null > /dev/null &"] {
+        let (status, pid, _) = run(&["-c", line], "");
+        assert_eq!((status, unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGTERM) }), (0, 0), "{line}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn it_ends_when_nobody_reads_what_it_writes() {
+    let mut child = shell(&["-c", "while true; do echo a; done"]).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(141));
 }
 
 #[test]
 fn what_it_does_not_understand() {
     assert_eq!(run(&["-c"], "").0, 2);
     assert_eq!(run(&["--wrong"], "").0, 2);
+    assert_eq!(run(&["-O", "wrong", "-c", "echo no"], "").0, 2);
     assert_eq!(run(&["-o", "wrong", "-c", "echo no"], "").1, "");
 }
 
 #[test]
+fn it_ends_itself() {
+    assert_eq!(run(&["-c", "trap 'echo bye' EXIT; kill $$; echo no"], ""), (143, "bye\n".into(), String::new()));
+    // With all that it has started: `kill 0` is for its process group, so it gets one of its own.
+    let mut child = shell(&["-c", "/bin/sh -c 'sleep 61 & sleep 61' & sleep 0.2; kill 0; echo no"]).process_group(0).stdout(Stdio::piped()).spawn().unwrap();
+    let mut output = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut output).unwrap();
+    assert_eq!((child.wait().unwrap().code(), output.as_str()), (Some(143), ""));
+}
+
+/// It is one for the whole process, so whoever changes it for itself puts it back.
+#[test]
+fn a_umask_of_ones_own() {
+    let folder = std::env::temp_dir().join(format!("vsh-standalone-{}-umask", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let line = "cd \"$1\"; umask 022; (umask 077; > a); > b; sh -c 'umask 077; > c'; x=$(umask 077); > d; umask 077; > e; ls -l | grep -o '^-[rwx-]*'";
+    assert_eq!(run(&["-c", line, "sh", folder.to_str().unwrap()], "").1, "-rw-------\n-rw-r--r--\n-rw-------\n-rw-r--r--\n-rw-------\n");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
 fn ending_it_ends_what_it_runs() {
-    for line in ["sleep 61", "/bin/sleep 61", "/bin/sleep 61 | cat"] {
-        let mut child = shell(&["-c", &format!("echo; {line}; echo no")]).stdout(Stdio::piped()).spawn().unwrap();
+    for line in ["sleep 61", "/bin/sleep 61", "/bin/sleep 61 | cat", "cat", "read x"] {
+        // Its input stays open and says nothing.
+        let mut child = shell(&["-c", &format!("echo; {line}; echo no")]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let mut output = child.stdout.take().unwrap();
         output.read_exact(&mut [0]).unwrap();
         std::thread::sleep(Duration::from_millis(100));

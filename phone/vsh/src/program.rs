@@ -3,6 +3,7 @@
 
 use crate::job::Job;
 use crate::shell::{Shell, stands_in, why};
+use crate::standalone::Request;
 use crate::streams::{Input, Output, Streams, arrives, pipe};
 use crate::tty::Tty;
 use std::fs::File;
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,15 +24,25 @@ const NOT_RUNNABLE: i32 = 126;
 enum Found {
     /// A program, and arguments that go before the user's.
     Program(PathBuf, Vec<String>),
-    /// A shell script: this shell reads it. The phone has no /bin/sh.
-    Script(PathBuf),
+    /// A shell script: this shell reads it. The phone has no /bin/sh. With what its first line gives that.
+    Script(PathBuf, Vec<String>),
 }
 
 impl Shell {
     pub fn external(&mut self, words: &[String], io: &Streams) -> i32 {
         let name = &words[0];
         match self.find(name) {
-            Ok(Found::Script(path)) => self.script(&path, words, io),
+            Ok(Found::Script(path, options)) => {
+                // As written if that is where it is, so that `dirname "$0"` finds its folder.
+                let file = if self.path(name) == path { name.clone() } else { path.to_string_lossy().into_owned() };
+                match Request::read(&[&["sh".into()], &options[..], &[file], &words[1..]].concat()) {
+                    Ok(request) => self.fresh().run_apart(request, io),
+                    Err(what) => {
+                        self.complain(io, &format!("{name}: {what}"));
+                        NOT_RUNNABLE
+                    }
+                }
+            }
             Ok(Found::Program(path, before)) => {
                 let mut arguments = before;
                 arguments.extend_from_slice(&words[1..]);
@@ -54,21 +65,6 @@ impl Shell {
                 status
             }
         }
-    }
-
-    /// Runs a file of shell commands with its own arguments; variables stay in it.
-    pub fn script(&mut self, path: &Path, words: &[String], io: &Streams) -> i32 {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) => {
-                self.complain(io, &format!("{}: {}", words[0], why(&error)));
-                return NOT_RUNNABLE;
-            }
-        };
-        let mut shell = self.clone();
-        shell.arguments = words.to_vec();
-        let status = shell.run_text(&text, io);
-        if let Some(crate::shell::Leave::Exit(status)) = shell.leave { status } else { status }
     }
 
     /// Where a bare name is found, for `which` too.
@@ -103,15 +99,15 @@ impl Shell {
             };
         }
         let Some(line) = head.strip_prefix(b"#!") else {
-            return Ok(Found::Script(path));
+            return Ok(Found::Script(path, Vec::new()));
         };
         // The phone would read this line itself, but not for a file in /data, and it has neither sh nor env.
         let line = String::from_utf8_lossy(line.split(|&byte| byte == b'\n').next().unwrap_or(line)).into_owned();
-        let mut words = line.split_whitespace().skip_while(|word| word.ends_with("/env")).map(String::from);
+        let mut words = line.split_whitespace().skip_while(|word| word.ends_with("/env") || *word == "-S").map(String::from);
         let interpreter = words.next().unwrap_or_default();
         let base = interpreter.rsplit('/').next().unwrap_or_default();
         if matches!(base, "sh" | "bash" | "ash" | "dash" | "vsh") {
-            return Ok(Found::Script(path));
+            return Ok(Found::Script(path, words.collect()));
         }
         let Some(program) = Some(PathBuf::from(&interpreter)).filter(|path| path.is_file()).or_else(|| self.search(base)) else {
             return Err((NOT_RUNNABLE, format!("the phone has no {interpreter}")));
@@ -141,16 +137,32 @@ impl Shell {
         let (err, err_pipe) = if io.err.is(&io.out) { (out.try_clone()?, None) } else { sink(&io.err)? };
         command.stdout(out).stderr(err);
 
-        let mut child = spawn(&mut command, &self.cwd)?;
+        // Their threads come first: without room for one there is no program that nobody listens to.
+        let mut pumps = Vec::new();
+        for (pipe, to) in [(out_pipe, &io.out), (err_pipe, &io.err)] {
+            if let Some(pipe) = pipe {
+                pumps.push(Pump::start(pipe, to.clone(), io.job.clone())?);
+            }
+        }
+        let typing = typing.map(|(tty, reader, writer)| Typing::start(name, console, tty, &io.job, reader, writer)).transpose()?;
+        let child = spawn(&mut command, &self.cwd);
         // Our ends of the pipes go with it: the program's must be the last.
         drop(command);
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                typing.into_iter().for_each(Typing::stop);
+                return Err(error);
+            }
+        };
         let pid = child.id() as i32;
         io.job.add(pid);
-        let pumps: Vec<Pump> = [(out_pipe, &io.out), (err_pipe, &io.err)]
-            .into_iter()
-            .filter_map(|(pipe, to)| Some(Pump::start(pipe?, to.clone(), io.job.clone())))
-            .collect();
-        let typing = typing.map(|(tty, reader, writer)| Typing::start(name, console, tty, &io.job, reader, writer));
+        // From here on it needs this process no more, unless something comes after it.
+        let free = self.is_last().then(|| io.job.busy(-1));
+        match free {
+            Some(_) => io.job.is_program(Some(pid)),
+            None => self.is_more_than_a_program(io),
+        }
 
         let status = child.wait();
         io.job.remove(pid);
@@ -196,6 +208,11 @@ fn spawn(command: &mut Command, folder: &str) -> std::io::Result<Child> {
     child
 }
 
+/// A thread beside a program. The system's own error would read as one about the program.
+fn beside<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> std::io::Result<JoinHandle<T>> {
+    thread::Builder::new().spawn(run).map_err(|_| std::io::Error::other("no room for another thread"))
+}
+
 /// Copies a program's output to the pane.
 struct Pump {
     done: Receiver<()>,
@@ -205,25 +222,33 @@ struct Pump {
 }
 
 impl Pump {
-    fn start(pipe: File, to: Output, job: Arc<Job>) -> Pump {
+    fn start(pipe: File, to: Output, job: Arc<Job>) -> std::io::Result<Pump> {
         let (finished, done) = channel();
         let idle = Arc::new(AtomicBool::new(false));
         let pump = Pump { done, idle: idle.clone(), pipe: Arc::new(pipe) };
         let pipe = pump.pipe.clone();
-        thread::spawn(move || {
+        beside(move || {
+            // It may outlive the program, and `$(...)` waits for whoever can still write into it: this is not enough for that.
+            let text = if let Output::Text(text) = &to { Some(Arc::downgrade(text)) } else { None };
+            let to = if text.is_some() { None } else { Some(to) };
+            let write = |bytes: &[u8]| match (&to, text.as_ref().and_then(Weak::upgrade)) {
+                (Some(to), _) => to.write(bytes, None).is_ok(),
+                (None, Some(text)) => Output::Text(text).write(bytes, None).is_ok(),
+                (None, None) => false,
+            };
             let mut buffer = [0; 8192];
             loop {
                 idle.store(true, SeqCst);
                 let count = (&*pipe).read(&mut buffer).unwrap_or(0);
                 idle.store(false, SeqCst);
                 job.answer();
-                if count == 0 || to.write(&buffer[..count], None).is_err() {
+                if count == 0 || !write(&buffer[..count]) {
                     break;
                 }
             }
             let _ = finished.send(());
-        });
-        pump
+        })?;
+        Ok(pump)
     }
 
     /// The program ended: waits for the rest of its output. A process it left
@@ -270,19 +295,23 @@ struct StdinPipe {
 }
 
 impl Typing {
-    fn start(name: &str, console: bool, tty: Arc<Tty>, job: &Arc<Job>, reader: File, writer: File) -> Typing {
+    fn start(name: &str, console: bool, tty: Arc<Tty>, job: &Arc<Job>, reader: File, writer: File) -> std::io::Result<Typing> {
         // The reading end stays open here, so a full pipe would never fail.
         set_nonblocking(&writer);
         let pipe = Arc::new(StdinPipe { console, reader, writer: Mutex::new(Some(writer)), nudged: false.into(), ended: false.into() });
-        let feeder = thread::spawn({
+        let minder = beside({
+            let (tty, pipe, job, name) = (tty.clone(), pipe.clone(), job.clone(), name.to_string());
+            move || pipe.mind(&name, &tty, &job)
+        })?;
+        let feeder = beside({
             let (tty, pipe) = (tty.clone(), pipe.clone());
             move || pipe.feed(&tty)
         });
-        let minder = thread::spawn({
-            let (tty, pipe, job, name) = (tty.clone(), pipe.clone(), job.clone(), name.to_string());
-            move || pipe.mind(&name, &tty, &job)
-        });
-        Typing { tty, job: job.clone(), pipe, feeder, minder }
+        if feeder.is_err() {
+            pipe.ended.store(true, SeqCst);
+            job.wake();
+        }
+        Ok(Typing { tty, job: job.clone(), pipe, feeder: feeder?, minder })
     }
 
     fn stop(self) {

@@ -1,7 +1,7 @@
 //! A shell's variables, and the names that stand for something it knows itself.
 
 use crate::parse::is_name;
-use crate::shell::{Background, Shell};
+use crate::shell::Shell;
 use crate::shell::sum;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -223,14 +223,11 @@ impl Shell {
     fn own(&self, name: &str) -> Option<String> {
         Some(match name {
             "?" => self.status.to_string(),
-            "$" => std::process::id().to_string(),
+            "$" => self.process().to_string(),
             "#" => (self.arguments.len() - 1).to_string(),
-            "!" => {
-                let jobs = self.background.lock().unwrap();
-                return jobs.iter().find(|background| Some(background.number) == self.last_job).map(Background::name);
-            }
-            "-" => self.options.letters(!self.tty.unattended),
-            "PPID" => unsafe { libc::getppid() }.to_string(),
+            "!" => return self.last_job.as_ref().map(|job| job.process().to_string()),
+            "-" => self.options.letters(self.interactive),
+            "PPID" => self.processes.iter().nth_back(1).copied().unwrap_or_else(|| unsafe { libc::getppid() }).to_string(),
             "UID" | "EUID" => unsafe { libc::getuid() }.to_string(),
             "OSTYPE" => "linux".into(),
             "BASH" => "/bin/bash".into(),

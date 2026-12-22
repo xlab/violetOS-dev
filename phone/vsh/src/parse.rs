@@ -4,7 +4,8 @@ mod braces;
 pub mod escape;
 mod lex;
 
-use lex::{Lexer, Token, Tokens, unquoted};
+use crate::stack;
+use lex::{Lexer, Token, Tokens, ends_word, unquoted};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -206,19 +207,62 @@ pub enum Error {
 
 pub type Aliases = BTreeMap<String, String>;
 
-pub fn parse(text: &str, aliases: &Aliases) -> Result<List, Error> {
-    let text: Vec<char> = text.chars().collect();
-    parse_tokens(Lexer::new(&text).tokens()?, &text, aliases)
+/// Commands within commands, words within words: what is deeper could not be copied or thrown away either, which takes
+/// some of the stack for each.
+const DEEPEST: usize = 200;
+
+pub const TOO_DEEP: &str = "too many commands within commands";
+
+/// One more than `nested`, if there may be.
+fn deeper(nested: usize) -> Result<usize, Error> {
+    if nested < DEEPEST && stack::has_room() { Ok(nested + 1) } else { Err(Error::Syntax(TOO_DEEP.into())) }
 }
 
-/// `text`: what the tokens' places count in.
-pub fn parse_tokens(tokens: Tokens, text: &[char], aliases: &Aliases) -> Result<List, Error> {
-    let mut parser = Parser { tokens, at: 0, aliases, expanded: Vec::new(), text, line: (0, 1) };
-    let list = parser.list()?;
-    match parser.peek() {
-        Token::End => Ok(list),
-        other => Err(unexpected(other)),
+pub fn parse(text: &str, aliases: &Aliases) -> Result<List, Error> {
+    parse_nested(1, text, aliases).map(|(list, _)| list)
+}
+
+/// What a line must have in it to complete the text before it, as far as that is known.
+pub enum Missing {
+    Anything,
+    Word(&'static str),
+    /// The end mark of a here-document, before which there may be tabs or not.
+    Line(String, bool),
+}
+
+impl Missing {
+    pub fn is_in(&self, line: &str) -> bool {
+        match self {
+            Missing::Anything => true,
+            Missing::Word(")") => line.contains(')'),
+            Missing::Word(word) => line.split(ends_word).any(|found| found == *word),
+            Missing::Line(mark, strip) => mark == if *strip { line.trim_start_matches('\t') } else { line },
+        }
     }
+}
+
+/// The lines of a script from `line` on, which may not be complete.
+pub fn parse_begun(line: usize, text: &str, aliases: &Aliases) -> Result<List, (Error, Missing)> {
+    let text: Vec<char> = text.chars().collect();
+    let mut lexer = Lexer::new(&text);
+    lexer.line = line;
+    let tokens = lexer.tokens().map_err(|error| (error, lexer.missing.take().unwrap_or(Missing::Anything)))?;
+    let mut parser = Parser::new(tokens, (line, &text), aliases, lexer.nested);
+    parser.all().map_err(|error| (error, parser.closing.map_or(Missing::Anything, Missing::Word)))
+}
+
+/// With how deep it is nested.
+fn parse_nested(line: usize, text: &str, aliases: &Aliases) -> Result<(List, usize), Error> {
+    let text: Vec<char> = text.chars().collect();
+    let mut lexer = Lexer::new(&text);
+    lexer.line = line;
+    parse_tokens(lexer.tokens()?, (line, &text), aliases, lexer.nested)
+}
+
+/// `line`, `text`: what the tokens' places count in. `nested`: how deep their words are.
+fn parse_tokens(tokens: Tokens, (line, text): (usize, &[char]), aliases: &Aliases, nested: usize) -> Result<(List, usize), Error> {
+    let mut parser = Parser::new(tokens, (line, text), aliases, nested);
+    Ok((parser.all()?, parser.deepest))
 }
 
 fn unexpected(token: &Token) -> Error {
@@ -287,14 +331,34 @@ struct Parser<'a> {
     text: &'a [char],
     /// Where the lines were last counted: (place in the text, line)
     line: (usize, usize),
+    /// Commands around the one being read.
+    depth: usize,
+    /// How deep the words are nested, and with these the commands.
+    nested: usize,
+    deepest: usize,
+    /// What ends the outermost command, if that began with a word that needs another.
+    closing: Option<&'static str>,
 }
+
+/// Commands that go on up to a word.
+const CLOSED_BY: [(&str, &str); 6] = [("if", "fi"), ("while", "done"), ("until", "done"), ("for", "done"), ("case", "esac"), ("{", "}")];
 
 /// Words that end a list where a command could begin.
 const CLOSING: [&str; 8] = ["then", "elif", "else", "fi", "do", "done", "esac", "}"];
 /// Commands whose arguments are assignments, which are not split.
 const DECLARING: [&str; 5] = ["local", "declare", "typeset", "readonly", "export"];
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(tokens: Tokens, (line, text): (usize, &'a [char]), aliases: &'a Aliases, nested: usize) -> Parser<'a> {
+        Parser { tokens, at: 0, aliases, expanded: Vec::new(), text, line: (0, line), depth: 0, nested, deepest: 0, closing: None }
+    }
+
+    /// All there is.
+    fn all(&mut self) -> Result<List, Error> {
+        let list = self.list()?;
+        if *self.peek() == Token::End { Ok(list) } else { Err(unexpected(self.peek())) }
+    }
+
     fn peek(&self) -> &Token {
         &self.tokens[self.at].0
     }
@@ -406,11 +470,27 @@ impl Parser<'_> {
     }
 
     fn command(&mut self) -> Result<Command, Error> {
+        self.depth += 1;
+        self.holds(0)?;
+        let command = self.any_command();
+        self.depth -= 1;
+        command
+    }
+
+    fn any_command(&mut self) -> Result<Command, Error> {
         if let Some(function) = self.function()? {
             return Ok(Command { body: function, redirects: Vec::new() });
         }
         self.expanded.clear();
         self.replace_alias()?;
+        let outermost = self.closing.is_none();
+        if outermost {
+            self.closing = match self.peek() {
+                Token::Word(word) => CLOSED_BY.into_iter().find(|(first, _)| word.plain() == Some(first)).map(|(_, last)| last),
+                Token::Operator("(") => Some(")"),
+                _ => None,
+            };
+        }
         let body = if self.keyword("if") {
             let mut arms = Vec::new();
             let otherwise = loop {
@@ -443,10 +523,13 @@ impl Parser<'_> {
             Body::Condition(condition)
         } else if let Token::Sum(text) = self.peek().clone() {
             self.at += 1;
-            Body::Sum(unquoted(&text)?)
+            Body::Sum(self.unquoted(&text)?)
         } else {
             return self.simple();
         };
+        if outermost {
+            self.closing = None;
+        }
         let mut redirects = Vec::new();
         while let Token::Redirect(fd, to) = self.peek().clone() {
             self.at += 1;
@@ -478,11 +561,24 @@ impl Parser<'_> {
         Ok(Some(Body::Function { name, function: Arc::new(Function { body, text }) }))
     }
 
+    fn unquoted(&mut self, text: &str) -> Result<Word, Error> {
+        let (word, nested) = unquoted(text)?;
+        self.holds(nested)?;
+        Ok(word)
+    }
+
+    /// A word that is nested so deep.
+    fn holds(&mut self, nested: usize) -> Result<(), Error> {
+        self.nested = self.nested.max(nested);
+        self.deepest = self.deepest.max(deeper(self.depth - 1 + self.nested)?);
+        Ok(())
+    }
+
     fn for_loop(&mut self) -> Result<Body, Error> {
         let name = match self.next() {
             Token::Word(word) if word.plain().is_some_and(is_name) => word.plain().unwrap().to_string(),
             Token::Sum(text) => {
-                let parts = text.split(';').map(unquoted).collect::<Result<Vec<_>, _>>()?;
+                let parts = text.split(';').map(|part| self.unquoted(part)).collect::<Result<Vec<_>, _>>()?;
                 let Ok([start, mut test, step]) = <[Word; 3]>::try_from(parts) else {
                     return Err(Error::Syntax("for (( )) needs three parts".into()));
                 };
@@ -597,7 +693,10 @@ impl Parser<'_> {
             let Some(alias) = self.aliases.get(name) else { break };
             self.expanded.push(name.to_string());
             let start = *start;
-            let mut tokens = Lexer::new(&alias.chars().collect::<Vec<_>>()).tokens()?;
+            let alias: Vec<char> = alias.chars().collect();
+            let mut lexer = Lexer::new(&alias);
+            let mut tokens = lexer.tokens()?;
+            self.holds(lexer.nested)?;
             tokens.pop();
             tokens.iter_mut().for_each(|token| token.1 = start);
             self.tokens.splice(self.at..=self.at, tokens);

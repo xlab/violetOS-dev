@@ -1,13 +1,15 @@
 //! Where a command reads and writes.
 
 use crate::job::Job;
+use crate::parse::Redirect;
 use crate::tty::Tty;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub enum Input {
@@ -52,6 +54,15 @@ impl Streams {
             1 => Ok(End::Output(self.out.clone())),
             2 => Ok(End::Output(self.err.clone())),
             _ => self.more.get(&descriptor).cloned().ok_or_else(|| format!("{descriptor}: no such descriptor")),
+        }
+    }
+
+    /// Goes on with what a command left whose `redirects` were its own. Only these end with it: `exec` in it may have
+    /// changed others.
+    pub fn follow(&mut self, left: Streams, redirects: &[Redirect]) {
+        let before = std::mem::replace(self, left);
+        for Redirect { fd, .. } in redirects {
+            let _ = self.set(*fd, before.get(*fd).ok());
         }
     }
 
@@ -111,28 +122,80 @@ impl Output {
     }
 }
 
+/// How long the system waits for a pipe before the shell looks whether it still has to.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
+
 /// A built-in's input: reading ends with an error once the job is cancelled.
 pub struct Reader {
     pub from: Input,
     pub job: Arc<Job>,
     /// When to give up waiting, with an error.
     pub until: Option<Instant>,
+    /// Bytes that are there: reading them does not wait, so nothing has to be asked before.
+    there: usize,
 }
 
 impl Reader {
     pub fn new(from: Input, job: &Arc<Job>) -> Reader {
-        Reader { from, job: job.clone(), until: None }
+        Reader { from, job: job.clone(), until: None, there: 0 }
     }
 
     fn is_late(&self) -> bool {
         self.until.is_some_and(|until| Instant::now() >= until)
     }
+
+    /// Until a read returns at once, with bytes or the end.
+    fn wait(&mut self, file: &File) -> io::Result<()> {
+        while self.there == 0 {
+            let look = Instant::now() + LOOK_AGAIN;
+            if arrives(file, self.until.map_or(look, |until| until.min(look))) {
+                let mut count: libc::c_int = 0;
+                unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &mut count) };
+                self.there = count.max(0) as usize;
+                break;
+            }
+            self.job.check()?;
+            if self.is_late() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One line, with its end. What comes after it is still there for whoever reads next.
+pub fn read_line(input: &Input, job: &Arc<Job>) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    if let Input::File(file) = input
+        && file.metadata()?.is_file()
+    {
+        let mut block = [0; 4096];
+        while !line.ends_with(b"\n") {
+            let count = (&**file).read(&mut block)?;
+            let end = block[..count].iter().position(|&byte| byte == b'\n').map_or(count, |at| at + 1);
+            line.extend_from_slice(&block[..end]);
+            if count == 0 {
+                break;
+            }
+            (&**file).seek(SeekFrom::Current(end as i64 - count as i64))?;
+        }
+        return Ok(line);
+    }
+    let (mut reader, mut byte) = (Reader::new(input.clone(), job), [0]);
+    while !line.ends_with(b"\n") && reader.read(&mut byte)? > 0 {
+        line.push(byte[0]);
+    }
+    Ok(line)
 }
 
 /// Whether there is something to read, or an end, before `until`.
 pub fn arrives(file: &File, until: Instant) -> bool {
+    is_ready(file, libc::POLLIN, until)
+}
+
+fn is_ready(file: &File, events: libc::c_short, until: Instant) -> bool {
     let time = until.saturating_duration_since(Instant::now()).as_millis() as i32;
-    let mut wanted = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let mut wanted = libc::pollfd { fd: file.as_raw_fd(), events, revents: 0 };
     unsafe { libc::poll(&mut wanted, 1, time) > 0 }
 }
 
@@ -141,27 +204,56 @@ impl Read for Reader {
         self.job.check()?;
         match &self.from {
             Input::Empty => Ok(0),
+            Input::File(file) => {
+                let file = file.clone();
+                self.wait(&file)?;
+                let count = (&*file).read(buffer)?;
+                self.there = self.there.saturating_sub(count);
+                Ok(count)
+            }
             Input::Tty(tty) => match tty.read(buffer, || self.job.is_cancelled() || self.is_late()) {
                 Ok(0) if self.is_late() => Err(ErrorKind::TimedOut.into()),
                 result => result,
             },
-            Input::File(file) if self.until.is_some_and(|until| !arrives(file, until)) => Err(ErrorKind::TimedOut.into()),
-            Input::File(file) => (&**file).read(buffer),
         }
     }
 }
 
+/// What a pipe takes at once when it takes something.
+const PIECE: usize = 4096;
+
 /// A built-in's output, likewise.
 pub struct Writer {
-    pub to: Output,
-    pub job: Arc<Job>,
+    to: Output,
+    job: Arc<Job>,
+    /// It takes any number of bytes at once, as a file does. Asked only when there are more than a pipe takes.
+    whole: Option<bool>,
+}
+
+impl Writer {
+    pub fn new(to: Output, job: &Arc<Job>) -> Writer {
+        Writer { to, job: job.clone(), whole: None }
+    }
+
+    /// How many of `count` bytes can be written now without waiting for a reader.
+    fn wait(&mut self, count: usize) -> io::Result<usize> {
+        let Output::File(file) = &self.to else { return Ok(count) };
+        if count > PIECE && *self.whole.get_or_insert_with(|| file.metadata().is_ok_and(|about| !about.file_type().is_fifo() && !about.file_type().is_socket())) {
+            return Ok(count);
+        }
+        while !is_ready(file, libc::POLLOUT, Instant::now() + LOOK_AGAIN) {
+            self.job.check()?;
+        }
+        Ok(count.min(PIECE))
+    }
 }
 
 impl Write for Writer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.job.check()?;
-        self.to.write(bytes, Some(&self.job))?;
-        Ok(bytes.len())
+        let count = self.wait(bytes.len())?;
+        self.to.write(&bytes[..count], Some(&self.job))?;
+        Ok(count)
     }
 
     fn flush(&mut self) -> io::Result<()> {

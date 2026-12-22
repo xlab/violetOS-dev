@@ -8,24 +8,24 @@ use crate::builtins;
 use crate::parse::escape::quote;
 use crate::glob::{self, characters};
 use crate::history::History;
-use crate::job::Job;
-use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Next, Pipeline, Redirect, Simple, Target, Value, Word, parse};
-use crate::streams::{End, Input, Output, Streams, descriptor, pipe};
+use crate::job::{Job, Process, know};
+use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Simple, TOO_DEEP, Target, Value, Word, parse, parse_begun};
+use crate::stack;
+use crate::standalone::Request;
+use crate::streams::{End, Input, Output, Streams, descriptor, pipe, read_line};
 use crate::tty::Tty;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Instant;
 use variables::{Elements, Key, SPACES, Variable};
 
-/// Threads that run commands: a deep nest of `$(...)` and `( )` fits.
-const STACK: usize = 512 << 10;
-/// Commands within commands and calls within calls, before the thread's stack ends.
-const DEEPEST: usize = 200;
+/// Threads that a thread comes from: the phone has 250 of them for all panes, and `f() { f | cat; }` may not take all.
+const DEEPEST: usize = 120;
 
 /// Something that leaves the commands around it.
 #[derive(Clone, Copy, PartialEq)]
@@ -39,22 +39,56 @@ pub enum Leave {
     Continue(usize),
 }
 
+/// The shells that a shell is a subshell of, and itself. A clone is one more.
+pub struct Family(Vec<Arc<()>>);
+
+impl Default for Family {
+    fn default() -> Family {
+        Family(vec![Arc::default()])
+    }
+}
+
+impl Clone for Family {
+    fn clone(&self) -> Family {
+        Family(self.0.iter().cloned().chain([Arc::default()]).collect())
+    }
+}
+
+impl Family {
+    /// How far this shell is from the one that started a job: 0 is itself.
+    fn distance(&self, owner: &Weak<()>) -> Option<usize> {
+        self.0.iter().rev().position(|shell| Arc::as_ptr(shell) == owner.as_ptr())
+    }
+}
+
+#[derive(Clone)]
 pub struct Background {
     pub number: usize,
+    /// The shell that started it.
+    owner: Weak<()>,
+    /// The scripts that it belongs to.
+    pub processes: Vec<i32>,
     pub source: String,
     pub job: Arc<Job>,
-    /// None while it runs.
-    pub status: Arc<Mutex<Option<i32>>>,
+    status: Arc<Mutex<Option<i32>>>,
 }
 
 impl Background {
-    /// `$!`: the process it began with. A job inside the shell has none, and is `%1`.
-    pub fn name(&self) -> String {
-        self.job.first_pid().map_or(format!("%{}", self.number), |pid| pid.to_string())
+    /// `$!`: its PID when it is just a program. Otherwise a number that only this process understands.
+    pub fn process(&self) -> i32 {
+        self.job.program().unwrap_or(self.job.number)
     }
 
     pub fn is(&self, name: &str) -> bool {
-        name.strip_prefix('%').map_or(self.name() == name, |number| number.parse() == Ok(self.number))
+        match name.strip_prefix('%') {
+            Some(number) => number.parse() == Ok(self.number),
+            None => name.parse().is_ok_and(|number: i32| number == self.job.number || number == self.process()),
+        }
+    }
+
+    /// What it ended with. None while it runs.
+    pub fn ended(&self) -> Option<i32> {
+        *self.status.lock().unwrap()
     }
 }
 
@@ -144,6 +178,16 @@ impl Options {
     }
 }
 
+/// Whether a background job needs the shell after the command that runs now.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// The command is in no such job, or in a `$(...)`, which is only a part of a command.
+    Aside,
+    Before,
+    /// Nothing comes after it: once it is a program that runs, the job needs the shell no more.
+    Last,
+}
+
 /// Variables as they were, to be put back in the opposite order.
 type Hidden = Vec<(String, Option<Variable>)>;
 
@@ -155,16 +199,21 @@ pub struct Call {
     hidden: Hidden,
 }
 
-/// The commands of `trap`. A subshell has none of its parent's.
+/// The commands of `trap`, and what else is done at the end. A subshell has none of its parent's, but takes no notice
+/// of the same signals.
 #[derive(Default)]
 pub struct Traps {
     pub exit: Option<String>,
     pub error: Option<String>,
+    /// `trap '' PIPE`: writing where nobody reads any more is an error, not the end.
+    pub pipe: bool,
+    /// The mode of the whole process before this shell changed it, for when this one ends.
+    pub umask: Option<libc::mode_t>,
 }
 
 impl Clone for Traps {
     fn clone(&self) -> Traps {
-        Traps::default()
+        Traps { pipe: self.pipe, ..Traps::default() }
     }
 }
 
@@ -176,6 +225,8 @@ pub struct Shell {
     pub functions: BTreeMap<String, Arc<Function>>,
     pub aliases: Aliases,
     pub options: Options,
+    /// Somebody types the commands.
+    pub interactive: bool,
     pub traps: Traps,
     /// `$0`, `$1` ...
     pub arguments: Vec<String>,
@@ -193,6 +244,8 @@ pub struct Shell {
     pub loops: usize,
     /// Somebody looks at the status, as `if` does: a failure does not end the shell.
     guarded: bool,
+    place: Place,
+    /// The threads that this one comes from.
     depth: usize,
     /// Of the command that runs, in its script.
     pub line: usize,
@@ -202,9 +255,13 @@ pub struct Shell {
     pub started: Instant,
     /// What `<(...)` wrote for the commands that run now.
     files: Vec<PathBuf>,
+    family: Family,
+    /// `$$` last, before it `$PPID`: a script has a number of its own (job.rs).
+    pub processes: Vec<i32>,
+    /// Of the whole pane: when it closes, all of them end.
     pub background: Arc<Mutex<Vec<Background>>>,
-    /// The number of the last `&`.
-    pub last_job: Option<usize>,
+    /// The last `&`.
+    pub last_job: Option<Background>,
     pub tty: Arc<Tty>,
     pub history: Arc<History>,
 }
@@ -217,6 +274,7 @@ impl Shell {
             functions: BTreeMap::new(),
             aliases: Aliases::from([("ll".into(), "ls -l".into()), ("la".into(), "ls -la".into())]),
             options: Options::default(),
+            interactive: false,
             traps: Traps::default(),
             arguments: vec!["vsh".into()],
             status: 0,
@@ -227,11 +285,14 @@ impl Shell {
             sources: Vec::new(),
             loops: 0,
             guarded: false,
+            place: Place::Aside,
             depth: 0,
             line: 1,
             trapped: false,
             started: Instant::now(),
             files: Vec::new(),
+            family: Family::default(),
+            processes: vec![std::process::id() as i32],
             background: Arc::default(),
             last_job: None,
             tty,
@@ -255,8 +316,61 @@ impl Shell {
         if let Some(path) = self.variables.get("PATH") {
             shell.variables.insert("PATH".into(), path.clone());
         }
-        (shell.cwd, shell.depth, shell.background) = (self.cwd.clone(), self.depth, self.background.clone());
+        (shell.cwd, shell.depth, shell.background, shell.traps) = (self.cwd.clone(), self.depth, self.background.clone(), self.traps.clone());
+        (shell.place, shell.processes) = (self.place_of_a_subshell(), self.processes.clone());
         shell
+    }
+
+    /// `$$`: the script that this shell belongs to.
+    pub fn process(&self) -> i32 {
+        *self.processes.last().unwrap()
+    }
+
+    /// Runs a script in this fresh shell. `kill` takes it for a process.
+    pub fn run_apart(mut self, request: Request, io: &Streams) -> i32 {
+        let mut io = Streams { job: io.job.within(false), ..io.clone() };
+        let _known = io.job.known(&self.tty);
+        self.processes.push(io.job.number);
+        request.run(&mut self, &mut io)
+    }
+
+    pub fn subshell(&self) -> Shell {
+        Shell { place: self.place_of_a_subshell(), ..self.clone() }
+    }
+
+    /// A subshell for another thread.
+    fn apart(&self) -> Shell {
+        Shell { depth: self.depth + 1, ..self.subshell() }
+    }
+
+    /// A subshell for a part of a command.
+    pub fn aside(&self) -> Shell {
+        Shell { place: Place::Aside, ..self.clone() }
+    }
+
+    /// Whether a background job has nothing to do any more after the command that runs now.
+    pub fn is_last(&self) -> bool {
+        self.place == Place::Last && self.traps.exit.is_none() && self.traps.error.is_none() && self.files.is_empty()
+    }
+
+    fn place_of_a_subshell(&self) -> Place {
+        if self.place == Place::Last && !self.is_last() { Place::Before } else { self.place }
+    }
+
+    /// Runs something with or without more to come after it.
+    pub fn before<T>(&mut self, more: bool, run: impl FnOnce(&mut Shell) -> T) -> T {
+        let place = self.place;
+        if more && place == Place::Last {
+            self.place = Place::Before;
+        }
+        let result = run(self);
+        self.place = place;
+        result
+    }
+
+    /// The one that reads what is typed. What ends another shell ends only a line of it.
+    pub fn is_typed_into(&self) -> bool {
+        self.interactive && self.family.0.len() == 1
     }
 
     /// Absolute: the process has one working directory for every pane, so nothing relies on it. An empty name is
@@ -282,13 +396,13 @@ impl Shell {
     }
 
     /// Runs a script's text, or a line that is known to be whole, and ends the shell.
-    pub fn run_text(&mut self, text: &str, io: &Streams) -> i32 {
+    pub fn run_text(&mut self, text: &str, io: &mut Streams) -> i32 {
         self.include(text, io);
         self.finish(io)
     }
 
     /// Runs a script's text as part of this shell.
-    pub fn include(&mut self, text: &str, io: &Streams) -> i32 {
+    pub fn include(&mut self, text: &str, io: &mut Streams) -> i32 {
         let line = self.line;
         self.status = match parse(text, &self.aliases) {
             Ok(list) if list.0.is_empty() || self.options.noexec => 0,
@@ -302,11 +416,55 @@ impl Shell {
         self.status
     }
 
+    /// Runs the commands that the input holds, each line as soon as it is whole: what follows is for whoever reads next,
+    /// and that may be one of the commands.
+    pub fn run_input(&mut self, io: &mut Streams) -> i32 {
+        let (mut text, mut line, mut next) = (String::new(), 1, 1);
+        // Else a long function would be parsed again for each of its lines.
+        let mut missing = Missing::Anything;
+        while self.leave.is_none() && !io.job.is_cancelled() {
+            let read = match read_line(&io.input, &io.job) {
+                Ok(read) => read,
+                Err(error) => {
+                    self.complain(io, &why(&error));
+                    return 1;
+                }
+            };
+            if read.is_empty() && text.is_empty() {
+                break;
+            }
+            let read = String::from_utf8_lossy(&read);
+            let may_be_complete = read.is_empty() || text.ends_with("\\\n") || missing.is_in(read.trim_end_matches('\n'));
+            text += &read;
+            next += 1;
+            if !may_be_complete {
+                continue;
+            }
+            match parse_begun(line, text.strip_suffix('\n').unwrap_or(&text), &self.aliases) {
+                Ok(list) if !self.options.noexec => drop(self.before(true, |shell| shell.run_lines(&list, io))),
+                Ok(_) => {}
+                Err((Error::Incomplete, waits_for)) if !read.is_empty() => {
+                    missing = waits_for;
+                    continue;
+                }
+                Err((error, _)) => {
+                    self.complain(io, &describe(&error));
+                    self.status = 2;
+                    break;
+                }
+            }
+            text.clear();
+            missing = Missing::Anything;
+            line = next;
+        }
+        self.status
+    }
+
     /// An error in a word or a sum ends its line; the next one runs.
-    pub fn run_lines(&mut self, list: &List, io: &Streams) -> i32 {
-        let mut io = io.clone();
-        for line in list.0.split_inclusive(|item| item.ends_line) {
-            self.run(line, &mut io);
+    pub fn run_lines(&mut self, list: &List, io: &mut Streams) -> i32 {
+        let mut lines = list.0.split_inclusive(|item| item.ends_line).peekable();
+        while let Some(line) = lines.next() {
+            self.before(lines.peek().is_some(), |shell| shell.run(line, io));
             if self.leave == Some(Leave::Line) {
                 self.leave = None;
             }
@@ -316,11 +474,20 @@ impl Shell {
 
     /// The shell ends: `trap '...' EXIT` runs, and may say what the status is.
     pub fn finish(&mut self, io: &Streams) -> i32 {
-        let status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { self.status };
+        let mut status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { self.status };
         self.status = status;
-        if let Some(commands) = self.traps.exit.take() {
+        // Not after `kill -9 $$`, but when the pane closed.
+        let killed = io.job.cancelled_status() == Some(128 + libc::SIGKILL) && !io.job.root().is_cancelled();
+        if let Some(commands) = self.traps.exit.take().filter(|_| !killed) {
             // Also after ^C, which would end what it runs.
-            self.include(&commands, &Streams { job: Job::new(), ..io.clone() });
+            let job = io.job.within(true);
+            // For `trap 'kill 0' EXIT`
+            let _known = (self.family.0.len() == 1).then(|| know(self.process(), Process::Job(job.clone(), self.tty.clone())));
+            self.include(&commands, &mut Streams { job: job.clone(), ..io.clone() });
+            status = job.cancelled_status().unwrap_or(status);
+        }
+        if let Some(mode) = self.traps.umask.take() {
+            unsafe { libc::umask(mode) };
         }
         self.status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { status };
         self.status
@@ -328,14 +495,15 @@ impl Shell {
 
     /// `&mut`: `exec > file` changes where the commands after it write.
     pub fn run(&mut self, items: &[Item], io: &mut Streams) -> i32 {
-        for item in items {
+        for (i, item) in items.iter().enumerate() {
             if io.job.is_cancelled() || self.leave.is_some() {
                 break;
             }
             if !self.trapped {
                 self.line = item.line;
             }
-            self.status = if item.background { self.start_background(item, io) } else { self.chain(item, io) };
+            let more = i + 1 < items.len();
+            self.status = if item.background { self.start_background(item, io) } else { self.before(more, |shell| shell.chain(item, io)) };
         }
         self.status = io.job.cancelled_status().unwrap_or(self.status);
         self.status
@@ -345,7 +513,7 @@ impl Shell {
     fn guard<T>(&mut self, guarded: bool, run: impl FnOnce(&mut Shell) -> T) -> T {
         let before = self.guarded;
         self.guarded |= guarded;
-        let result = run(self);
+        let result = self.before(guarded, run);
         self.guarded = before;
         result
     }
@@ -364,37 +532,82 @@ impl Shell {
         status
     }
 
+    /// The streams for something that runs apart. Those it is run with are let go when nothing comes after it, so that
+    /// `$(program > file &)` waits for nobody.
+    fn last_streams(&self, io: &mut Streams) -> Streams {
+        let nowhere = || Streams::new(Input::Empty, Output::Text(Arc::default()), Output::Text(Arc::default()), io.job.clone());
+        if self.is_last() { std::mem::replace(io, nowhere()) } else { io.clone() }
+    }
+
+    /// `$!` is not the PID of a program that this job runs.
+    pub fn is_more_than_a_program(&self, io: &Streams) {
+        if self.place != Place::Aside {
+            io.job.is_program(None);
+        }
+    }
+
+    fn too_deep(&mut self, io: &Streams) -> i32 {
+        let what = self.fatal(TOO_DEEP.into());
+        self.complain(io, &what);
+        self.leave.get_or_insert(Leave::Line);
+        1
+    }
+
+    /// The jobs that `%N` and `jobs` mean: those of this shell come first, then those of the ones it is a subshell of.
+    pub fn jobs(&self) -> Vec<Background> {
+        let all = self.background.lock().unwrap();
+        let mut known: Vec<_> = all.iter().filter_map(|job| Some((self.family.distance(&job.owner)?, job.clone()))).collect();
+        known.sort_by_key(|(distance, _)| *distance);
+        known.into_iter().map(|(_, job)| job).collect()
+    }
+
+    /// The jobs that `wait` waits for: a subshell has none of its parent's, and may be one of them itself.
+    pub fn own_jobs(&self) -> Vec<Background> {
+        self.jobs().into_iter().chain(self.last_job.clone()).filter(|job| self.family.distance(&job.owner) == Some(0)).collect()
+    }
+
+    /// Its own jobs that ended, each only once.
+    pub fn take_ended(&self) -> Vec<Background> {
+        self.background.lock().unwrap().extract_if(.., |job| job.ended().is_some() && self.family.distance(&job.owner) == Some(0)).collect()
+    }
+
     fn start_background(&mut self, item: &Item, io: &Streams) -> i32 {
+        if self.depth == DEEPEST {
+            return self.too_deep(io);
+        }
         let job = Job::new();
         let status = Arc::new(Mutex::new(None));
-        let mut jobs = self.background.lock().unwrap();
-        let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
-        let (mut shell, item_) = (self.clone(), Item { background: false, ..item.clone() });
+        let number = self.jobs().iter().map(|job| job.number).max().unwrap_or(0) + 1;
+        let (mut shell, item_) = (Shell { place: Place::Last, ..self.apart() }, Item { background: false, ..item.clone() });
         let mut streams = Streams { input: Input::Empty, job: job.clone(), ..io.clone() };
         let done = status.clone();
-        let started = thread::Builder::new().stack_size(STACK).spawn(move || {
+        let (known, busy) = (job.known(&self.tty), job.busy(1));
+        let started = stack::spawn(move || {
             shell.run(&[item_], &mut streams);
             *done.lock().unwrap() = Some(shell.finish(&streams));
-            streams.job.begins_with(None);
+            streams.job.is_program(None);
+            drop((known, busy));
             shell.tty.wake();
         });
         if started.is_err() {
-            drop(jobs);
             self.complain(io, "no room for another job");
             return 1;
         }
-        jobs.push(Background { number, source: item.source.clone(), job, status });
-        drop(jobs);
-        self.last_job = Some(number);
+        let background = Background { number, owner: Arc::downgrade(self.family.0.last().unwrap()), processes: self.processes.clone(), source: item.source.clone(), job, status };
+        self.last_job = Some(background.clone());
+        let mut jobs = self.background.lock().unwrap();
+        // Nobody can ask any more for one that ended when its shell has.
+        jobs.retain(|job| job.ended().is_none() || job.owner.strong_count() > 0);
+        jobs.push(background);
         0
     }
 
     fn pipeline(&mut self, pipeline: &Pipeline, io: &mut Streams) -> i32 {
         let started = Instant::now();
-        let status = self.guard(pipeline.negate, |shell| match pipeline.stages.as_slice() {
+        let status = self.before(pipeline.timed, |shell| shell.guard(pipeline.negate, |shell| match pipeline.stages.as_slice() {
             [one] => shell.command(one, io),
             stages => shell.stages(stages, io),
-        });
+        }));
         if pipeline.stages.len() == 1 {
             self.statuses = vec![status];
         }
@@ -422,7 +635,12 @@ impl Shell {
     }
 
     /// Every stage is a subshell on a thread of its own.
-    fn stages(&mut self, stages: &[Command], io: &Streams) -> i32 {
+    fn stages(&mut self, stages: &[Command], io: &mut Streams) -> i32 {
+        if self.depth == DEEPEST {
+            return self.too_deep(io);
+        }
+        self.is_more_than_a_program(io);
+        let io = self.last_streams(io);
         let (last, others) = stages.split_last().unwrap();
         let run = |mut shell: Shell, stage: &Command, mut streams: Streams| {
             shell.status = shell.command(stage, &mut streams);
@@ -433,22 +651,26 @@ impl Shell {
             let mut running = Vec::new();
             for stage in others {
                 let Ok((reader, writer)) = pipe() else {
-                    self.complain(io, "no room for another pipe");
+                    self.complain(&io, "no room for another pipe");
                     return vec![1];
                 };
                 let input = std::mem::replace(&mut input, Input::File(Arc::new(reader)));
                 let streams = Streams { input, out: Output::File(Arc::new(writer)), ..io.clone() };
-                let shell = self.clone();
-                match thread::Builder::new().stack_size(STACK).spawn_scoped(scope, move || run(shell, stage, streams)) {
+                let (shell, busy) = (self.apart(), io.job.busy(1));
+                let run = move || {
+                    let _busy = busy;
+                    run(shell, stage, streams)
+                };
+                match stack::spawn_scoped(scope, run) {
                     Ok(thread) => running.push(thread),
                     Err(_) => {
-                        self.complain(io, "no room for another command");
+                        self.complain(&io, "no room for another command");
                         return vec![1];
                     }
                 }
             }
             // Its input goes with it, before the others are waited for: a stage that still writes must see that nobody reads.
-            let status = run(self.clone(), last, Streams { input, ..io.clone() });
+            let status = run(self.subshell(), last, Streams { input, ..io });
             running.into_iter().map(|thread| thread.join().unwrap_or(1)).chain([status]).collect()
         });
         self.statuses = statuses;
@@ -457,25 +679,29 @@ impl Shell {
     }
 
     fn command(&mut self, command: &Command, io: &mut Streams) -> i32 {
-        if self.depth == DEEPEST {
-            self.complain(io, "too many commands within commands");
-            self.leave = Some(Leave::Exit(1));
-            return 1;
+        if !stack::has_room() {
+            return self.too_deep(io);
         }
-        self.depth += 1;
         let files = self.files.len();
         let result = match &command.body {
             Body::Simple(simple) => self.simple(simple, &command.redirects, io),
             body if command.redirects.is_empty() => self.compound(body, io),
             body => match self.redirect(&command.redirects, io) {
-                Ok(mut streams) => self.compound(body, &mut streams),
+                Ok(streams) if self.is_last() => {
+                    *io = streams;
+                    self.compound(body, io)
+                }
+                Ok(mut streams) => {
+                    let result = self.compound(body, &mut streams);
+                    io.follow(streams, &command.redirects);
+                    result
+                }
                 Err(error) => {
                     self.complain(io, &error);
                     Ok(1)
                 }
             },
         };
-        self.depth -= 1;
         for file in self.files.drain(files..) {
             let _ = std::fs::remove_file(file);
         }
@@ -492,7 +718,7 @@ impl Shell {
             Body::Simple(_) => unreachable!(),
             Body::Group(list) => self.run(&list.0, io),
             Body::Subshell(list) => {
-                let (mut shell, mut io) = (self.clone(), io.clone());
+                let (mut shell, mut io) = (self.subshell(), self.last_streams(io));
                 shell.run(&list.0, &mut io);
                 shell.finish(&io)
             }
@@ -541,7 +767,12 @@ impl Shell {
         })
     }
 
-    fn repeat(&mut self, body: &List, io: &mut Streams, mut more: impl FnMut(&mut Shell, &mut Streams) -> Result<bool, String>) -> Result<i32, String> {
+    fn repeat(&mut self, body: &List, io: &mut Streams, more: impl FnMut(&mut Shell, &mut Streams) -> Result<bool, String>) -> Result<i32, String> {
+        self.is_more_than_a_program(io);
+        self.before(true, |shell| shell.rounds(body, io, more))
+    }
+
+    fn rounds(&mut self, body: &List, io: &mut Streams, mut more: impl FnMut(&mut Shell, &mut Streams) -> Result<bool, String>) -> Result<i32, String> {
         let mut status = 0;
         self.loops += 1;
         let mut go_on = more(self, io);
@@ -586,7 +817,8 @@ impl Shell {
         Ok(status)
     }
 
-    fn simple(&mut self, simple: &Simple, redirects: &[Redirect], io: &mut Streams) -> Result<i32, String> {
+    fn simple(&mut self, simple: &Simple, redirects: &[Redirect], outer: &mut Streams) -> Result<i32, String> {
+        let io = &mut *outer;
         self.substituted = 0;
         let words = self.words(&simple.words, io)?;
         if words.is_empty() {
@@ -603,23 +835,30 @@ impl Shell {
         for (name, values) in &simple.arrays {
             arrays.push((name, self.elements(values, io)?));
         }
-        let mut redirected;
-        let io = if redirects.is_empty() {
-            io
-        } else {
-            redirected = match self.redirect(redirects, io) {
+        // To where the shell writes, not the command: `$(command 2>&1)` is without it.
+        let trace = |shell: &Shell, io: &Streams| {
+            if shell.options.xtrace {
+                shell.complain(io, &format!("+ {}", words.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" ")));
+            }
+        };
+        let mut redirected = None;
+        if !redirects.is_empty() {
+            let streams = match self.redirect(redirects, io) {
                 Ok(streams) => streams,
                 Err(error) => {
+                    trace(self, io);
                     self.complain(io, &error);
                     return Ok(1);
                 }
             };
-            if words == ["exec"] {
-                *io = redirected;
+            // `command exec > file` too
+            if words.iter().skip_while(|word| *word == "command").eq(["exec"]) {
+                trace(self, io);
+                *io = streams;
                 return Ok(0);
             }
-            &mut redirected
-        };
+            redirected = Some(streams);
+        }
         // `NAME=value command`: for this command only.
         let mut hidden = Hidden::new();
         for assignment in &simple.assignments {
@@ -630,10 +869,15 @@ impl Shell {
             }
             self.variables.entry(assignment.name.clone()).and_modify(|variable| variable.exported = true);
         }
-        if self.options.xtrace {
-            self.complain(io, &format!("+ {}", words.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" ")));
+        trace(self, io);
+        if self.is_last() && let Some(streams) = redirected.take() {
+            *io = streams;
         }
+        let io = redirected.as_mut().unwrap_or(io);
         let status = io.job.cancelled_status().unwrap_or_else(|| self.invoke(&words, io));
+        if let Some(streams) = redirected {
+            outer.follow(streams, redirects);
+        }
         self.put_back(hidden);
         for (name, values) in arrays {
             self.set_elements(name, false, values)?;
@@ -710,12 +954,17 @@ impl Shell {
     pub fn invoke(&mut self, words: &[String], io: &mut Streams) -> i32 {
         match self.functions.get(&words[0]).cloned() {
             Some(function) => self.call(&function.body, words, io),
-            None => self.invoke_command(words, io),
+            None => self.invoke_own(words, io),
         }
     }
 
-    /// The same, but not a function.
+    /// The same, but not a function, and its redirects end with it.
     pub fn invoke_command(&mut self, words: &[String], io: &Streams) -> i32 {
+        self.invoke_own(words, &mut io.clone())
+    }
+
+    /// The same, but not a function.
+    pub fn invoke_own(&mut self, words: &[String], io: &mut Streams) -> i32 {
         match builtins::find(stands_in(&words[0])) {
             Some(builtin) => builtins::run(self, builtin, words, io),
             None => self.fresh().external(words, io),
@@ -767,6 +1016,9 @@ impl Shell {
 
     /// A file to read from, by its name.
     pub fn reads(&self, name: &str, io: &Streams) -> io::Result<Input> {
+        if self.is_own_terminal(name) {
+            return Ok(Input::Tty(self.tty.clone()));
+        }
         let Some(number) = descriptor(name) else { return Ok(Input::File(Arc::new(File::open(self.path(name))?))) };
         match io.get(number) {
             Ok(End::Input(input)) => Ok(input),
@@ -774,7 +1026,15 @@ impl Shell {
         }
     }
 
+    /// The phone has no terminals, a pane is one all the same: `exec > /dev/tty` undoes `exec > file`.
+    fn is_own_terminal(&self, name: &str) -> bool {
+        name == "/dev/tty" && !self.tty.unattended
+    }
+
     fn writes(&self, name: &str, append: bool, io: &Streams) -> io::Result<Output> {
+        if self.is_own_terminal(name) {
+            return Ok(Output::Tty(self.tty.clone()));
+        }
         let Some(number) = descriptor(name) else {
             let mut options = OpenOptions::new();
             if append { options.append(true) } else { options.write(true).truncate(true) };
@@ -792,7 +1052,7 @@ impl Shell {
         let path = std::env::temp_dir().join(format!("vsh-{}-{}", std::process::id(), NUMBER.fetch_add(1, Relaxed)));
         let file = File::create(&path).map_err(|error| format!("{}: {}", path.display(), why(&error)))?;
         self.files.push(path.clone());
-        let mut shell = self.clone();
+        let mut shell = self.aside();
         let mut streams = Streams { out: Output::File(Arc::new(file)), ..io.clone() };
         shell.run(&list.0, &mut streams);
         shell.finish(&streams);
@@ -803,20 +1063,28 @@ impl Shell {
     fn document(&mut self, word: &Word, io: &Streams) -> Result<File, String> {
         let text = self.text(word, io)?;
         let (reader, mut writer) = pipe().map_err(|error| why(&error))?;
-        thread::spawn(move || drop(writer.write_all(text.as_bytes())));
+        let busy = io.job.busy(1);
+        let write = move || {
+            let _ = writer.write_all(text.as_bytes());
+            drop(busy);
+        };
+        thread::Builder::new().spawn(write).map_err(|error| why(&error))?;
         Ok(reader)
     }
 
     /// `< <(...)`: a pipe that these commands write to.
-    fn output(&self, list: &List, io: &Streams) -> Result<File, String> {
+    fn output(&mut self, list: &List, io: &Streams) -> Result<File, String> {
+        if self.depth == DEEPEST {
+            return Err(self.fatal(TOO_DEEP.into()));
+        }
         let (reader, writer) = pipe().map_err(|error| why(&error))?;
-        let (mut shell, list) = (self.clone(), list.clone());
+        let (mut shell, list) = (Shell { place: Place::Aside, ..self.apart() }, list.clone());
         let mut streams = Streams { out: Output::File(Arc::new(writer)), ..io.clone() };
         let run = move || {
             shell.run(&list.0, &mut streams);
             shell.finish(&streams);
         };
-        thread::Builder::new().stack_size(STACK).spawn(run).map_err(|error| why(&error))?;
+        stack::spawn(run).map_err(|error| why(&error))?;
         Ok(reader)
     }
 }
@@ -886,6 +1154,52 @@ mod tests {
         ]);
     }
 
+    /// At the end of a thread's stack the app would be gone, with every pane.
+    #[test]
+    fn recursion_ends_in_an_error() {
+        let mut shell = shell(&folder("recursion"));
+        run_in(&mut shell, "printf '. ./src' > src; printf 'sh ./scr' > scr; T='sh -c \"$T\"'; export T; E='eval \"$E\"'");
+        for body in [
+            "f", "x=$(f)", "eval f", "( f )", "f | cat", "true | f", "cat <(f)", "cat < <(f)", "echo ${x:-$(f)}", "[[ a == $(f) ]]", "((a[0$(f)]++))",
+            "while f; do break; done", ". ./src", "sh ./scr", "sh -c \"$T\"", "eval \"$E\"", "f & wait $!", "command eval f",
+        ] {
+            let (_, out, err) = run_in(&mut shell, &format!("( f() {{ {body}\n}}; f; ); echo; echo end"));
+            assert!(out.ends_with("\nend\n") && err.contains("too many commands within commands\n"), "{body}: {err}");
+        }
+        for (before, open, inside, close, after, error) in [
+            ("echo ", "$(", "", ")", "", "commands"),
+            ("", "\"${x:-", "", "}\"", "", "commands"),
+            ("echo ", "$((", "1", "))", "", "commands"),
+            ("", "{ ", "a; ", "}; ", "", "commands"),
+            ("", "( ", "a", " )", "", "commands"),
+            ("", "if a; then ", "a; ", "fi; ", "", "commands"),
+            ("", "f() ", "{ a; }", "", "", "commands"),
+            ("", "a <(", "a", ")", "", "commands"),
+            ("[[ ", "( ", "a", " )", " ]]", "commands"),
+            ("[[ ", "! ", "a", "", " ]]", "commands"),
+            ("echo ", "{a,", "b", "}", "", "words"),
+            ("test ", "! ", "a", "", "", "tests"),
+        ] {
+            let levels = if error == "commands" { 300 } else { 9999 };
+            let text = format!("{before}{}{inside}{}{after}", open.repeat(levels), close.repeat(levels));
+            let (_, _, err) = run_in(&mut shell, &text);
+            assert!(err.contains(&format!("too many {error}")) && err.lines().count() == 1, "{open}: {err}");
+        }
+        let (_, out, err) = run_in(&mut shell, &format!("echo $(({}1{})); echo no", "-(".repeat(9999), ")".repeat(9999)));
+        assert!(out.is_empty() && err.contains("a sum too deep"), "{err}");
+    }
+
+    /// What a correct script may need.
+    #[test]
+    fn a_hundred_calls_deep() {
+        check("calls", &[
+            ("sum() { if [ $1 = 0 ]; then echo 0; else echo $(($1 + $(sum $(($1 - 1))))); fi; }; sum 100", 0, "5050\n"),
+            ("sum() { local n=$1 r; case $n in 0) r=0 ;; *) for r in $(sum $((n - 1))); do r=$((r + n)); done ;; esac; echo $r; }; sum 100", 0, "5050\n"),
+            ("down() { [ $1 = 0 ] || { echo $1 | cat; eval 'down $(($1 - 1))'; }; }; down 100 | wc -l | tr -d ' '", 0, "100\n"),
+            ("pass() { if [ $1 = 0 ]; then cat; else pass $(($1 - 1)) | cat; fi; }; echo through | pass 100", 0, "through\n"),
+        ]);
+    }
+
     #[test]
     fn pipelines_and_files() {
         check("pipelines", &[
@@ -897,6 +1211,19 @@ mod tests {
             ("cat <<E | tr a-z A-Z\nhi $(echo you)\nE", 0, "HI YOU\n"),
             ("echo x > no/where; echo $?", 0, "1\nno/where: No such file or directory\n"),
             ("nosuch; echo $?", 0, "127\nnosuch: not found\n"),
+        ]);
+    }
+
+    /// As by SIGPIPE: the shell that writes ends, but only that one, and not because of a program.
+    #[test]
+    fn writing_where_nobody_reads() {
+        check("pipe", &[
+            ("while true; do echo a; done | head -n 1; echo ${PIPESTATUS[0]}", 0, "a\n141\n"),
+            ("{ (while true; do printf a; done); echo in $? >&2; } | head -c 1; echo; echo out", 0, "a\nout\nin 141\n"),
+            ("{ trap 'echo end >&2' EXIT; while true; do echo a; done; } | true; echo out", 0, "out\nend\n"),
+            ("{ seq 100000; echo in $? >&2; } | true; { sleep 0.1; /bin/echo a; echo in >&2; } | true; echo out", 0, "out\nin 141\nin\n"),
+            ("{ trap '' PIPE; while echo a; do :; done; (echo a); echo in $? >&2; } | true; echo out", 0, "out\necho: Broken pipe\necho: Broken pipe\nin 1\n"),
+            ("{ sh -c 'while true; do echo a; done'; echo in $? >&2; } | true", 0, "in 141\n"),
         ]);
     }
 
@@ -953,6 +1280,64 @@ mod tests {
         ]);
     }
 
+    /// Wherever it is: only a subshell has descriptors of its own.
+    #[test]
+    fn exec_is_for_all_that_follows() {
+        check("exec", &[
+            ("open() { exec 3> f; }; open; echo a >&3; eval 'exec 3>> f'; echo b >&3; cat f", 0, "a\nb\n"),
+            ("{ exec 3> g; } 2> /dev/null; echo a >&3; eval 'exec 3>> g' 2> /dev/null; echo b >&3; ! command exec 3>> g; echo c >&3; cat g", 0, "a\nb\nc\n"),
+            ("echo 'exec 3> h' > s; . ./s; echo a >&3; . ./s 2> /dev/null; echo b >&3; cat h", 0, "b\n"),
+            ("{ exec 3> i 4> i4; } 3> j; echo a >&4; cat i4; echo b >&3", 1, "a\n3: no such descriptor\n"),
+            ("( exec 3> k ); echo a | exec 3> k; x=$(exec 3> k); echo b >&3", 1, "3: no such descriptor\n"),
+            ("printf '1\\n2\\n3\\n' > n; if true; then exec < n; fi; read a; read b; echo $b $a; cat", 0, "2 1\n3\n"),
+            ("while true; do exec > l; break; done 2> m; echo in; cat l >&2", 0, "in\n"),
+            ("trap 'cat o >&2' EXIT; f() { exec > o; }; f; echo in", 0, "in\n"),
+            ("sh -c 'exec > p; echo in'; echo out; cat p", 0, "out\nin\n"),
+        ]);
+    }
+
+    /// The options of a shell are the same for `sh` and on a script's first line.
+    #[test]
+    fn a_shell_of_ones_own() {
+        check("own", &[
+            ("printf '#!/bin/bash -e\\nfalse\\necho no\\n' > s; chmod +x s; ./s; echo $?; printf '#!/usr/bin/env -S sh -eu\\necho $1 $-\\n$nope\\necho no' > s; ./s a; echo $?", 0,
+                "1\na ehuB\n1\nnope: unbound variable\n"),
+            ("printf '#!/bin/sh -Z' > s; chmod +x s; ./s; echo $?; sh -Z; echo $?; sh -c; sh -o wrong -c 'echo no'; sh -O wrong -c 'echo no'", 2,
+                "126\n2\n./s: no option -Z\nsh: no option -Z\nsh: -c needs a command\nsh: no option wrong\nsh: no option wrong\n"),
+            ("mkdir b; echo 'echo ${0%/*} $1' > b/tool; chmod +x b/tool; PATH=$PWD/b:$PATH; [ \"$(tool x)\" = \"$PWD/b x\" ] && b/tool y; cd b; ./tool z", 0, "b y\n. z\n"),
+            ("printf 'echo $1 $-\\nfalse\\necho on' > s; sh -e s a; echo $?; sh -x +e -- s b; sh -lic 'echo $0 $1' me you; sh -euo pipefail -c 'false | true; echo no'; echo $?", 0,
+                "a ehB\n1\nb hxB\non\nme you\n1\n+ echo b hxB\n+ false\n+ echo on\n"),
+            ("sh -O nullglob -O expand_aliases -c 'echo *.none'; sh -n -c 'echo no'; sh -nc 'fi'; sh no/file; echo $?; sh .; echo $?; printf 'a\\0b' > s; sh s", 126,
+                "\n127\n126\nunexpected fi\nno/file: No such file or directory\n.: Is a directory\ns: is no script\n"),
+            ("printf 'echo a; exit 3\\n\\0' > s; sh s", 3, "a\n"),
+        ]);
+    }
+
+    /// What a command reads is no part of the script, and the script ends where the shell does.
+    #[test]
+    fn a_script_from_the_input() {
+        check("input", &[
+            ("echo 'echo $0 $# $1' | sh; echo 'echo $# $1' | sh -s -- -a b; echo 'echo $# $1' | sh -es - a b", 0, "sh 0\n2 -a\n2 a\n"),
+            ("printf 'read x\\na line\\necho $x; exec cat\\nthe\\nrest' | sh", 0, "a line\nthe\nrest"),
+            ("printf 'read x\\na line\\necho $x; read x\\nrest\\necho $LINENO; cat; exit 4\\nrest\\n' > s; sh < s; echo $?; { sh; echo $?; } < s", 0, "a line\n3\nrest\n4\na line\n3\nrest\n4\n"),
+            ("printf 'f() {\\n  x=\"}\\n\"; cat <<E\\n}\\nfi\\nE\\n  if read y; then echo $y; fi\\n}; f |\\n# more\\n\\nsed s/^/-/\\nin\\necho a \\\\\\nb; (exit 5)' | sh", 5, "-}\n-fi\n-in\na b\n"),
+            ("printf 'for i in 1 2; do\\ndone=1; echo $i\\ndone\\ncase a in\\na) read x; echo $x;; esac\\nb\\nwhile read x; do echo $x\\ndone\\nc\\nd' | sh", 0, "1\n2\nb\nc\n"),
+            ("printf 'echo a\\nif true; then\\necho b\\n' | sh; printf 'echo a\\nfi\\necho b\\n' | sh", 2, "a\na\nthe line is not complete\nunexpected fi\n"),
+            ("printf 'set -e\\ntrap \"echo end\" EXIT\\nfalse\\necho no\\n' | sh; echo $?; printf 'echo no' | sh -n; echo 'X=1; cd /' | sh; echo ${X-none}; true | sh", 0, "end\n1\nnone\n"),
+        ]);
+    }
+
+    /// `set -x` writes to where the shell does, not where the command does.
+    #[test]
+    fn traces() {
+        check("traces", &[
+            ("set -x; v=$(echo a 2>&1); echo $v b > f 2>&1; set +x; cat f", 0, "a b\n+ echo a\n+ v=a\n+ echo a b\n+ set +x\n"),
+            ("set -x; f() { echo in; }; f 2> /dev/null; x=1 echo c 2> /dev/null; echo > no/where; set +x", 0,
+             "in\nc\n+ f\n+ x=1\n+ echo c\n+ echo\nno/where: No such file or directory\n+ set +x\n"),
+            ("x=1; x=2 echo a > f$x; ls f?; x=$(echo err >&2) echo b 2> /dev/null", 0, "f1\nb\nerr\n"),
+        ]);
+    }
+
     #[test]
     fn files_from_commands() {
         check("substitution", &[
@@ -982,20 +1367,70 @@ mod tests {
         ]);
     }
 
+    /// `$!` is the whole job, and a PID when that is a program.
+    #[test]
+    fn stopping_jobs() {
+        check("stopping", &[
+            ("(/bin/sleep 0.2; echo no) & kill $!; wait $!; echo $?", 0, "143\n"),
+            ("(/bin/echo in; sleep 60; echo no) & p=$!; sleep 0.2; kill -0 $p; echo $?; kill $p; wait $p; echo $?; kill $p 2> /dev/null; echo $?", 0, "in\n0\n143\n1\n"),
+            ("f() { while true; do /bin/sleep 0.01; done; }; f & kill -9 $!; wait; f | cat & kill $!; wait $!; echo $?", 0, "143\n"),
+            ("/bin/sh -c 'trap \"exit 5\" HUP; echo on; while :; do sleep 0.01; done' & sleep 0.3; kill -HUP $!; wait $!; echo $?", 0, "on\n5\n"),
+            ("cd / && env X=1 /bin/sleep 60 & [ $! -lt 100000000 ] && /bin/kill $!; wait $!; echo $?; cd; /bin/sleep 60 & kill -9 $!; wait $!; echo $?", 0, "143\n137\n"),
+        ]);
+    }
+
+    /// A script is a process of its own to `kill`, though it runs in this one.
+    #[test]
+    fn scripts_that_end_themselves() {
+        check("themselves", &[
+            ("sh -c 'echo in; kill $$; echo no'; echo $?", 0, "in\n143\n"),
+            ("echo 'trap \"echo bye\" EXIT; (kill -HUP $$); echo no' > s; sh s; echo $?; chmod +x s; ./s; echo $?", 0, "bye\n129\nbye\n129\n"),
+            ("sh -c 'trap \"echo no\" EXIT; kill -s KILL $$'; echo $?; sh -c 'kill -0 -- $$ && echo there'", 0, "137\nthere\n"),
+            ("sh -c '(sleep 0.1; kill $$) & while true; do :; done; echo no'; sh -c '(sleep 0.1; kill $$) & /bin/sleep 60; echo no'; echo $? $((SECONDS < 9))", 0, "143 1\n"),
+            ("sh -c 'sh -c \"kill \\$PPID; echo no\"; echo no'; echo $?", 0, "143\n"),
+            ("p=$(sh -c 'trap \"kill 0\" EXIT; (/bin/sleep 60 > /dev/null & echo $!)'); echo $?; sleep 0.1; kill -0 $p 2> /dev/null; echo $?", 0, "143\n1\n"),
+            ("a=$(sh -c 'echo $$ $PPID'); b=$(sh -c 'echo $$ $PPID'); [ ${a% *} != ${b% *} ] && [ ${a#* } = $$ ] && [ $(echo $$) = $$ ] && echo own", 0, "own\n"),
+        ]);
+    }
+
+    /// `$(...)` waits for whoever can still write into it, and for nobody else.
+    #[test]
+    fn jobs_in_a_substitution() {
+        check("late", &[
+            ("x=$( (sleep 0.1; echo late) & ); echo $x; echo $(/bin/echo program & )", 0, "late\nprogram\n"),
+            ("for i in 1 2 3; do p=$(cd /; { sleep 60; /bin/sleep 60; } > /dev/null 2>&1 & echo $!); kill $p; done; echo $? $((SECONDS < 9))", 0, "0 1\n"),
+        ]);
+    }
+
+    #[test]
+    fn waiting_only_for_ones_own_jobs() {
+        check("own", &[
+            ("( sleep 0.1 & wait; echo in ) & wait; echo out", 0, "in\nout\n"),
+            ("f() { sleep 0.1 & wait; echo in; }; f & wait $!; (sleep 60 &); wait; echo out", 0, "in\nout\n"),
+            ("sleep 60 & sh -c 'sleep 0.1 & wait; echo built'; echo $(jobs | tail -n 1 | cut -d ' ' -f 1-5); kill $!", 0, "built\n[3] running sleep 60\n"),
+            ("(exit 3) & p=$!; (wait $p 2> /dev/null; echo $?); wait $p; echo $?", 0, "127\n3\n"),
+        ]);
+    }
+
     #[test]
     fn interrupting_a_line() {
         use crate::job::Job;
         use crate::streams::{Input, Output, Streams};
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
-        for line in ["sleep 60; echo no", "/bin/sleep 60; echo no", "while true; do true; done", "yes > /dev/null", "/bin/sleep 60 | cat", "yes | /bin/cat > /dev/null", "sleep 60 | wc", "for i in 1 2; do (/bin/sleep 60); done"] {
+        for line in [
+            "sleep 60; echo no", "/bin/sleep 60; echo no", "while true; do true; done", "yes > /dev/null", "/bin/sleep 60 | cat", "yes | /bin/cat > /dev/null", "sleep 60 | wc",
+            "for i in 1 2; do (/bin/sleep 60); done",
+            // Somebody in the background keeps a pipe open, and the shell waits for it: to read, or for room to write.
+            "{ /bin/sleep 5 & } | cat; echo no", "{ /bin/sleep 5 & } | read x; echo no", "yes | { exec 3<&0; /bin/sleep 5 <&3 & }; echo no",
+        ] {
             let mut shell = shell(&folder("interrupt"));
             let text = Arc::new(Mutex::new(Vec::new()));
             let job = Job::new();
-            let io = Streams::new(Input::Empty, Output::Text(text.clone()), Output::Text(text.clone()), job.clone());
+            let mut io = Streams::new(Input::Empty, Output::Text(text.clone()), Output::Text(text.clone()), job.clone());
             let started = Instant::now();
             let status = std::thread::scope(|scope| {
-                let run = scope.spawn(|| shell.run_text(line, &io));
+                let run = scope.spawn(|| shell.run_text(line, &mut io));
                 std::thread::sleep(Duration::from_millis(150));
                 job.interrupt();
                 run.join().unwrap()

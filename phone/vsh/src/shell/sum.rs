@@ -3,6 +3,7 @@
 use crate::parse::is_name;
 use crate::shell::Shell;
 use crate::shell::variables::Key;
+use crate::stack;
 
 /// A variable's value may be a sum itself: `x=x+1; echo $((x))` must end.
 const DEEPEST: usize = 32;
@@ -130,6 +131,10 @@ impl<'a> Sum<'a> {
     }
 
     fn unary(&mut self) -> Result<i64, String> {
+        // Whatever a sum holds, one of these is in it.
+        if !stack::has_room() {
+            return Err(self.error("a sum too deep"));
+        }
         for (operator, step) in [("++", 1), ("--", -1)] {
             let after = self.peek().strip_prefix(operator).map(str::trim_start);
             if after.is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')) {

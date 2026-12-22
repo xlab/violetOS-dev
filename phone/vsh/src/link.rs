@@ -265,6 +265,21 @@ mod tests {
     }
 
     #[test]
+    fn exec_is_for_the_lines_that_follow() {
+        let mut page = Page::new();
+        page.open(1, "");
+        page.until(1, PROMPT);
+        let file = std::env::temp_dir().join(format!("vsh-test-{}-kept", std::process::id()));
+        for (line, shows) in [(format!("exec 3>&1 > {}", file.display()), ""), ("echo a; echo b >&3".into(), "b\r\n"), ("exec > /dev/tty; echo c".into(), "c\r\n")] {
+            page.send(DATA, 1, format!("{line}\r").as_bytes());
+            let shown = page.until(1, PROMPT);
+            assert!(shown.contains(&format!("\x07{shows}\x1b]133;D;0")), "{shown:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\n");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
     fn one_command_line_shows_only_its_output() {
         let mut page = Page::new();
         page.open(1, "echo one; cat; exit 5");
@@ -291,6 +306,50 @@ mod tests {
         page.next(DATA, 1);
         page.send(CLOSE, 1, &[]);
         page.next(EXIT, 1);
+    }
+
+    #[test]
+    fn a_pane_that_ends_itself_ends_no_other() {
+        let mut page = Page::new();
+        for pane in [1, 2] {
+            page.open(pane, "");
+            page.until(pane, PROMPT);
+        }
+        for (line, shows) in [
+            ("kill $$; kill -INT $$; kill 0; echo $?", "0"),
+            ("sh 2> /dev/null; echo $?", "1"),
+            ("sh -c 'kill $$'; echo $?", "143"),
+            ("sh -c 'kill 0'; echo $?", "143"),
+            ("sh -c $'set -u\\necho $a\\necho no' 2> /dev/null; echo $?", "1"),
+        ] {
+            page.send(DATA, 1, format!("{line}\r").as_bytes());
+            let shown = page.until(1, PROMPT);
+            assert!(shown.contains(&format!("\x07{shows}\r\n")), "{shown:?}");
+        }
+        page.send(DATA, 1, b"kill -9 $$\r");
+        page.next(EXIT, 1);
+        page.send(DATA, 2, b"echo here\r");
+        assert!(page.until(2, PROMPT).contains("\x07here\r\n"));
+        page.open(3, "kill $$; echo no");
+        assert_eq!(page.rest(3), ("".into(), 143));
+    }
+
+    #[test]
+    fn closing_a_pane_that_waits_for_a_pipe() {
+        let mut page = Page::new();
+        page.open(1, "");
+        page.until(1, PROMPT);
+        page.send(DATA, 1, b"{ /bin/sleep 61 & echo $!; } | cat\r");
+        page.until(1, "\x07");
+        let shown = page.until(1, "\r\n");
+        let pid: i32 = shown.trim().parse().unwrap();
+        page.send(CLOSE, 1, &[]);
+        page.next(EXIT, 1);
+        let started = Instant::now();
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "its background program is still there");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

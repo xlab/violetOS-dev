@@ -290,8 +290,8 @@ impl Tty {
     }
 
     /// After a program of `job` that a signal ended: it had no chance to tidy up.
-    pub fn reset_modes(&self, job: &Arc<Job>) {
-        let in_front = self.lock().front.as_ref().is_some_and(|front| Arc::ptr_eq(front, job));
+    pub fn reset_modes(&self, job: &Job) {
+        let in_front = self.lock().front.as_ref().is_some_and(|front| std::ptr::eq(&**front, job.root()));
         if in_front && !self.unattended {
             let _ = self.write(RESET_MODES.as_bytes(), None);
         }

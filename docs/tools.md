@@ -44,6 +44,14 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
 - **Processes**: twelve for the whole phone, and VioletOS fills eleven with apps it starts in advance. These make room for
   a program that the shell starts. In the pinned VioletOS they do not for a program started by that one, which then gets
   `EAGAIN`; a branch changes this (below).
+- **Scripts, subshells and background jobs** are threads of the shell that runs them, not processes. `$$` of a script or
+  pane and `$!` of anything but a single program are therefore numbers from 1,000,000,000 on, which only `kill` and
+  `wait` of the same app know: the first stands for that script or pane alone, the second for the whole job. A shell that
+  a program has started ends when nothing but programs is left in its background; before that `(sleep 5; echo late) &`
+  keeps it, where bash would leave a process behind. `umask` holds for all panes until the subshell or script that set it ends.
+- **Depth**: a function, script, `eval`, `( )` or `$(...)` within itself ends with `too many commands within commands` when 6
+  of the 8 MiB of a thread's stack are used, which is after 200 to 1000 levels. Pipelines, `<(...)` and background jobs
+  within each other, each of which is a thread more, end after 120. Commands and words may be written 200 deep.
 - **No terminal device.** Programs see pipes, so full-screen programs do not start.
 
 ## fx

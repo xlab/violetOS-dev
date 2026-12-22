@@ -1,6 +1,7 @@
 //! `{a,b}` and `{1..9}`: one word as it is written becomes several.
 
 use crate::parse::{Error, Part, Word, push};
+use crate::stack;
 
 /// More words than this are a mistake that would take all memory.
 const MOST: usize = 1 << 18;
@@ -37,6 +38,9 @@ pub fn expand(word: Word) -> Result<Vec<Word>, Error> {
 }
 
 fn alternatives(pieces: &[Piece]) -> Result<Vec<Vec<Piece>>, Error> {
+    if !stack::has_room() {
+        return Err(too_many());
+    }
     let is = |at: usize, wanted: char| matches!(pieces[at], Piece::Character(c, false) if c == wanted);
     for open in (0..pieces.len()).filter(|&at| is(at, '{')) {
         let (mut depth, mut edges) = (0, vec![open]);

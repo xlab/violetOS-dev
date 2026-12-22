@@ -1,14 +1,16 @@
 //! From words as written to the strings a command gets.
 
 use crate::glob::{self, Pattern};
-use crate::parse::{Body, Change, Command, Index, List, Parameter, Part, Pipeline, Target, Word, is_name};
+use crate::parse::{Body, Change, Command, Index, List, Parameter, Part, Pipeline, TOO_DEEP, Target, Word, is_name};
 use crate::shell::{Leave, Shell, why};
+use crate::stack;
 use crate::streams::{Output, Reader, Streams};
 use crate::shell::sum;
 use crate::shell::variables::{Key, SPACES};
 use std::io;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// What `${...}` stands for.
 enum Found<'a> {
@@ -110,6 +112,9 @@ impl Shell {
     }
 
     fn parameter<'a>(&mut self, parameter: &'a Parameter, io: &Streams) -> Result<Found<'a>, String> {
+        if !stack::has_room() {
+            return Err(self.fatal(TOO_DEEP.into()));
+        }
         let Parameter { name, index, change } = parameter;
         let many = matches!(index, Some(Index::Each | Index::Joined));
         let key = if let Some(Index::At(word)) = index { Some(self.key_of(name, word, io)?) } else { None };
@@ -185,8 +190,8 @@ impl Shell {
     }
 
     /// An error that ends the shell; only the line where somebody types.
-    fn fatal(&mut self, what: String) -> String {
-        if self.tty.unattended {
+    pub fn fatal(&mut self, what: String) -> String {
+        if !self.is_typed_into() {
             self.leave = Some(Leave::Exit(1));
         }
         what
@@ -203,10 +208,15 @@ impl Shell {
                 self.complain(io, &format!("{name}: {}", why(&error)));
             }
         } else {
-            let mut shell = self.clone();
+            let mut shell = self.aside();
             shell.options.errexit &= shell.options.inherit_errexit;
             shell.run(&list.0, &mut streams);
             self.substituted = shell.finish(&streams);
+            // What it left in the background may write more, as in `$( (sleep 1; echo late) & )`.
+            drop(streams);
+            while Arc::strong_count(&output) > 1 && !io.job.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         let output = std::mem::take(&mut *output.lock().unwrap());
         Ok(String::from_utf8_lossy(&output).trim_end_matches('\n').replace('\0', ""))

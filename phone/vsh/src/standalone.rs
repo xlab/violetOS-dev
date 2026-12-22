@@ -2,19 +2,21 @@
 //! input, for programs that start one. /bin/sh and /bin/bash are scripts whose
 //! interpreter is this program (scripts/pack.mjs), so their name comes first.
 
+use crate::builtins::ALWAYS;
 use crate::history::History;
-use crate::job::Job;
+use crate::job::{Job, Process, know};
 use crate::link::Outbox;
 use crate::phone;
-use crate::shell::{Leave, Options, Shell, why};
+use crate::shell::{Options, Shell, why};
 use crate::streams::{Input, Output, Streams, pipe};
 use crate::tty::Tty;
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 pub fn run(arguments: Vec<String>) -> i32 {
     let request = match Request::read(&arguments) {
@@ -34,44 +36,31 @@ pub fn run(arguments: Vec<String>) -> i32 {
         shell.cwd = folder.to_string_lossy().into_owned();
         shell.export("PWD", shell.cwd.clone());
     }
-    shell.options = request.options;
-    shell.arguments = request.arguments;
-
     let job = Job::new();
     pass_signals_on(&job);
+    // `kill $$` ends the shell now, not when the signal comes.
+    let _known = know(shell.process(), Process::Job(job.clone(), shell.tty.clone()));
     let file = |fd| Arc::new(File::from(unsafe { OwnedFd::from_raw_fd(fd) }));
-    let mut io = Streams::new(Input::File(file(0)), Output::File(file(1)), Output::File(file(2)), job);
-    let text = match request.from {
-        Source::Command(text) => text,
-        Source::File(name) => match std::fs::read_to_string(shell.path(&name)) {
-            Ok(text) => text,
-            Err(error) => {
-                shell.complain(&io, &format!("{name}: {}", why(&error)));
-                return if error.kind() == ErrorKind::NotFound { 127 } else { 126 };
-            }
-        },
-        Source::Input => {
-            // All of it is the script, so its commands find their input empty.
-            let mut text = Vec::new();
-            if let Input::File(file) = std::mem::replace(&mut io.input, Input::Empty) {
-                let _ = (&*file).read_to_end(&mut text);
-            }
-            String::from_utf8_lossy(&text).into_owned()
-        }
-    };
-    let status = shell.run_text(&text, &io);
-    if let Some(Leave::Exit(status)) = shell.leave { status } else { status }
+    let mut io = Streams::new(Input::File(file(0)), Output::File(file(1)), Output::File(file(2)), job.clone());
+    let status = request.run(&mut shell, &mut io);
+    // What it left in the background goes on without it, as far as that is programs. The rest needs this process.
+    drop(io);
+    while !job.is_cancelled() && shell.background.lock().unwrap().iter().any(|background| background.job.is_busy()) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    status
 }
 
 /// Where the commands are.
-enum Source {
+pub enum Source {
     Command(String),
     File(String),
     Input,
 }
 
-struct Request {
-    from: Source,
+/// What a shell is asked for: by a program, by a script's first line, or as `sh`.
+pub struct Request {
+    pub from: Source,
     /// `$0`, `$1` ...
     arguments: Vec<String>,
     options: Options,
@@ -80,31 +69,40 @@ struct Request {
 impl Request {
     /// What bash is asked. What only matters to a terminal, or names files that
     /// the phone does not have, is accepted and does nothing.
-    fn read(arguments: &[String]) -> Result<Request, String> {
+    pub fn read(arguments: &[String]) -> Result<Request, String> {
         let (name, mut rest) = arguments.split_first().ok_or("started without a name")?;
         let mut options = Options::default();
-        let mut command = false;
+        let (mut command, mut input) = (false, false);
         while let Some((word, after)) = rest.split_first() {
             if matches!(word.as_str(), "--login" | "--noprofile" | "--norc" | "--posix" | "--noediting") {
                 rest = after;
                 continue;
             }
+            if matches!(word.as_str(), "--rcfile" | "--init-file") {
+                rest = after.get(1..).ok_or(format!("{word} needs a file"))?;
+                continue;
+            }
             let on = word.starts_with('-');
-            let Some(letters) = word.strip_prefix(['-', '+']).filter(|letters| !letters.is_empty()) else { break };
+            let Some(letters) = word.strip_prefix(['-', '+']) else { break };
             rest = after;
-            if letters == "-" {
+            if matches!(letters, "-" | "") {
                 break;
             }
             for letter in letters.chars() {
                 match letter {
-                    'c' if on => command = true,
-                    'l' | 'i' | 's' if on => {}
+                    'c' => command = true,
+                    's' => input = true,
+                    'l' | 'i' => {}
                     // Of `shopt` and `set -o`: the name is the next word.
                     'O' | 'o' => {
                         let (named, after) = rest.split_first().ok_or(format!("{word} needs a name"))?;
                         rest = after;
                         if letter == 'o' {
                             options.name(named, on)?;
+                        } else if let Some(option) = options.extra(named) {
+                            *option = on;
+                        } else if !ALWAYS.contains(&named.as_str()) {
+                            return Err(format!("no option {named}"));
                         }
                     }
                     letter => options.letter(letter, on)?,
@@ -117,10 +115,34 @@ impl Request {
                 Source::Command(text.clone())
             }
             None if command => return Err("-c needs a command".into()),
-            Some((file, _)) => Source::File(file.clone()),
-            None => Source::Input,
+            Some((file, _)) if !input => Source::File(file.clone()),
+            _ => Source::Input,
         };
-        Ok(Request { from, arguments: if rest.is_empty() { vec![name.clone()] } else { rest.to_vec() }, options })
+        let mut arguments = rest.to_vec();
+        // Otherwise `$0` is among them.
+        if arguments.is_empty() || matches!(from, Source::Input) {
+            arguments.insert(0, name.clone());
+        }
+        Ok(Request { from, arguments, options })
+    }
+
+    /// Runs it in a shell that then ends.
+    pub fn run(self, shell: &mut Shell, io: &mut Streams) -> i32 {
+        (shell.arguments, shell.options) = (self.arguments, self.options);
+        match self.from {
+            Source::Command(text) => shell.include(&text, io),
+            Source::Input => shell.run_input(io),
+            Source::File(name) => match std::fs::read(shell.path(&name)) {
+                // Of a script it is the first line that has no such byte. More may follow it than commands.
+                Ok(text) if !text.split(|&byte| byte == b'\n').next().unwrap_or_default().contains(&0) => shell.include(&String::from_utf8_lossy(&text), io),
+                result => {
+                    let what = result.map_or_else(|error| why(&error), |_| "is no script".into());
+                    shell.complain(io, &format!("{name}: {what}"));
+                    return if shell.path(&name).exists() { 126 } else { 127 };
+                }
+            },
+        };
+        shell.finish(io)
     }
 }
 

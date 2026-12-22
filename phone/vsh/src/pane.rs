@@ -4,19 +4,18 @@ use crate::complete;
 use crate::editor::{Editor, Step};
 use crate::frame::{EXIT, OPENED, Open};
 use crate::history::History;
-use crate::job::Job;
+use crate::job::{Job, Process, know};
 use crate::link::{Outbox, Panes};
 use crate::parse::{Error, List, parse};
 use crate::phone;
 use crate::shell::{Leave, Shell, describe};
+use crate::stack;
 use crate::streams::{Input, Output, Streams};
 use crate::tty::{Keys, Tty};
 use crate::width;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::thread;
 
-const STACK: usize = 512 << 10;
 const CONTINUED: &str = "> ";
 /// The terminal says where a paste begins and ends, so that its lines do not run one by one.
 const PASTE_ON: &str = "\x1b[?2004h";
@@ -43,7 +42,7 @@ pub fn start(number: u16, open: Open, outbox: &Arc<Outbox>, panes: &Panes) {
             outbox.send(EXIT, number, &status.to_le_bytes());
         }
     };
-    if thread::Builder::new().stack_size(STACK).spawn(run).is_err() {
+    if stack::spawn(run).is_err() {
         panes.lock().unwrap().remove(&number);
         outbox.send(OPENED, number, &(libc::EAGAIN as u32).to_le_bytes());
     }
@@ -96,19 +95,25 @@ fn run_one(shell: &mut Shell, line: &str) -> i32 {
     let job = Job::new();
     shell.tty.begin(&job);
     set_zone(shell);
-    let io = streams(shell, Input::Empty, &job);
-    shell.run_text(line, &io)
+    let _known = job.known(&shell.tty);
+    shell.processes.push(job.number);
+    let mut io = streams(shell, Input::Empty, &job);
+    shell.run_text(line, &mut io)
 }
 
 fn converse(shell: &mut Shell) -> i32 {
+    shell.interactive = true;
     let tty = shell.tty.clone();
     let print = |text: &str| tty.write(text.as_bytes(), None);
     let _ = print("The shell of this phone. \x1b[1mhelp\x1b[0m lists its commands.\n");
+    // Kept from line to line: `exec > file` is for all that follow.
+    let mut io = streams(shell, Input::Tty(tty.clone()), &Job::new());
+    let _known = know(io.job.number, Process::Pane(tty.clone()));
+    shell.processes.push(io.job.number);
     loop {
         report_background(shell);
         let Some((text, list)) = read_command(shell) else {
-            let io = streams(shell, Input::Empty, &Job::new());
-            return shell.finish(&io);
+            return shell.finish(&Streams { input: Input::Empty, ..io });
         };
         shell.history.add(&text);
         let list = match list {
@@ -123,11 +128,10 @@ fn converse(shell: &mut Shell) -> i32 {
             continue;
         }
         let _ = print(&format!("\x1b]133;C;cmdline_url={}\x07", percent(&text)));
-        let job = Job::new();
-        let io = streams(shell, Input::Tty(tty.clone()), &job);
-        tty.begin(&job);
+        io.job = Job::new();
+        tty.begin(&io.job);
         set_zone(shell);
-        shell.run_lines(&list, &io);
+        shell.run_lines(&list, &mut io);
         tty.end();
         let edge = if tty.at_line_start() { "" } else { "\n" };
         if print(&format!("{edge}\x1b]133;D;{}\x07", shell.status)).is_err() {
@@ -141,11 +145,9 @@ fn converse(shell: &mut Shell) -> i32 {
 
 /// Jobs that ended since the last prompt.
 fn report_background(shell: &Shell) {
-    shell.background.lock().unwrap().retain(|background| {
-        let Some(status) = *background.status.lock().unwrap() else { return true };
-        let _ = shell.tty.write(format!("[{}] {}  {}\n", background.number, ending(status), background.source).as_bytes(), None);
-        false
-    });
+    for job in shell.take_ended() {
+        let _ = shell.tty.write(format!("[{}] {}  {}\n", job.number, ending(job.ended().unwrap_or(0)), job.source).as_bytes(), None);
+    }
 }
 
 /// How a background job ended.
@@ -264,6 +266,7 @@ fn percent(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     #[test]

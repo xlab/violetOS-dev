@@ -76,12 +76,13 @@ fn set(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
+/// How it is here anyway, or about what a phone does not have.
+pub const ALWAYS: [&str; 12] = [
+    "expand_aliases", "extquote", "checkwinsize", "histappend", "cmdhist", "lithist", "interactive_comments", "promptvars", "progcomp",
+    "sourcepath", "huponexit", "globasciiranges",
+];
+
 fn shopt(call: &mut Call) -> io::Result<i32> {
-    // How it is here anyway, or about what a phone does not have.
-    const ALWAYS: [&str; 12] = [
-        "expand_aliases", "extquote", "checkwinsize", "histappend", "cmdhist", "lithist", "interactive_comments", "promptvars", "progcomp",
-        "sourcepath", "huponexit", "globasciiranges",
-    ];
     let options = call.options("suqp", "")?;
     if options.rest.is_empty() && (options.has('s') || options.has('u')) {
         return Err(usage("-s and -u need a NAME"));
@@ -328,7 +329,7 @@ fn exec(call: &mut Call) -> io::Result<i32> {
     if call.args.is_empty() {
         return Ok(0);
     }
-    let status = call.shell.invoke_command(call.args, call.io);
+    let status = call.shell.invoke_own(call.args, call.io);
     call.shell.leave = Some(Leave::Exit(status));
     Ok(status)
 }
@@ -338,13 +339,13 @@ fn builtin(call: &mut Call) -> io::Result<i32> {
     if super::find(name).is_none() {
         return Err(usage(&format!("{name} is not in the shell")));
     }
-    Ok(call.shell.invoke_command(call.args, call.io))
+    Ok(call.shell.invoke_own(call.args, call.io))
 }
 
 fn command(call: &mut Call) -> io::Result<i32> {
     let options = call.leading_options("pvV", "")?;
     if !options.has('v') && !options.has('V') {
-        return if options.rest.is_empty() { Ok(0) } else { Ok(call.shell.invoke_command(&options.rest, call.io)) };
+        return if options.rest.is_empty() { Ok(0) } else { Ok(call.shell.invoke_own(&options.rest, call.io)) };
     }
     let mut status = 1;
     for name in &options.rest {
@@ -455,8 +456,9 @@ fn trap(call: &mut Call) -> io::Result<i32> {
         match name.trim_start_matches("SIG") {
             "EXIT" | "0" => call.shell.traps.exit = commands.clone(),
             "ERR" => call.shell.traps.error = commands.clone(),
+            "PIPE" => call.shell.traps.pipe = commands.is_some(),
             // The phone gives a program no signal that a script could wait for.
-            signal if super::session::signal_number(signal).is_some() || matches!(signal, "PIPE" | "WINCH" | "TSTP" | "CONT") => {}
+            signal if super::session::signal_number(signal).is_some() || matches!(signal, "WINCH" | "TSTP" | "CONT") => {}
             "DEBUG" | "RETURN" if commands.is_none() => {}
             _ => return Err(usage(&format!("no signal {name}"))),
         }
