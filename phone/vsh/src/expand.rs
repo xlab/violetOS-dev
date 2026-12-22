@@ -252,6 +252,7 @@ impl Shell {
                 self.complain(io, &format!("{name}: {}", why(&error)));
             }
         } else {
+            self.substitutes(io);
             let mut shell = self.aside();
             shell.options.errexit &= shell.options.inherit_errexit;
             let mut streams = shell.inside(streams);

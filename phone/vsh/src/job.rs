@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 const PATIENCE: Duration = Duration::from_millis(500);
 /// How long a job may take to come to a program, as `cd folder && program` does.
 const STARTING: Duration = Duration::from_secs(2);
+/// And how long from its first `$(...)` on, which may take any time.
+const SUBSTITUTING: Duration = Duration::from_millis(200);
 
 pub struct Job {
     /// What `$!` calls it when it is more than a program, `$$` when it is a script and `$BASHPID` when it is a subshell.
@@ -71,6 +73,8 @@ struct State {
     inner: Vec<Weak<Job>>,
     /// The program that is all there is to it, or None: it is more than that.
     program: Option<Option<i32>>,
+    /// When it is taken for more than that at the latest.
+    more_from: Option<Instant>,
     /// `kill` was told to end its program, which says nothing about this shell.
     killed: bool,
     /// The first ^C since a program last wrote something.
@@ -326,8 +330,21 @@ impl Job {
 
     /// The program that is all there is to it, if it is one. It may have ended.
     pub fn program(&self) -> Option<i32> {
-        let state = self.state.lock().unwrap();
-        *self.changed.wait_timeout_while(state, STARTING, |state| state.program.is_none()).unwrap().0.program.get_or_insert(None)
+        let (mut state, until) = (self.state.lock().unwrap(), Instant::now() + STARTING);
+        loop {
+            let left = state.more_from.unwrap_or(until).min(until).saturating_duration_since(Instant::now());
+            if state.program.is_some() || left.is_zero() {
+                return *state.program.get_or_insert(None);
+            }
+            state = self.changed.wait_timeout(state, left).unwrap().0;
+        }
+    }
+
+    /// It runs a `$(...)`. Whoever waits for its program does not wait for all that one may do.
+    pub fn substitutes(&self) {
+        let root = self.root();
+        root.state.lock().unwrap().more_from.get_or_insert_with(|| Instant::now() + SUBSTITUTING);
+        root.changed.notify_all();
     }
 
     pub fn add(&self, pid: i32) {

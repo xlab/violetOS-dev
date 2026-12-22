@@ -724,6 +724,13 @@ impl Shell {
         }
     }
 
+    /// Nor does it become one soon: a `$(...)` runs first, and that may take any time.
+    pub fn substitutes(&self, io: &Streams) {
+        if self.place != Place::Aside {
+            io.job.substitutes();
+        }
+    }
+
     fn too_deep(&mut self, io: &Streams) -> i32 {
         let what = self.fatal(TOO_DEEP.into());
         self.complain(io, &what);
@@ -1744,6 +1751,7 @@ mod tests {
             ("f() { while true; do /bin/sleep 0.01; done; }; f & kill -9 $!; wait; f | cat & kill $!; wait $!; echo $?", 0, "143\n"),
             ("/bin/sh -c 'trap \"exit 5\" HUP; echo on; while :; do sleep 0.01; done' & sleep 0.3; kill -HUP $!; wait $!; echo $?", 0, "on\n5\n"),
             ("(echo $BASHPID; trap 'echo bye; exit 3' TERM; sleep 60) > f & sleep 0.1; [ $(head -n 1 f) = $! ] && kill $!; wait $!; echo $?; tail -n 1 f; (kill $BASHPID; echo no); echo $?", 0, "3\nbye\n143\n"),
+            ("s=$SECONDS; { x=$(sleep 60); echo no; } & kill $!; wait $!; echo $? $((SECONDS - s < 2))", 0, "143 1\n"),
             ("cd / && env X=1 /bin/sleep 60 & [ $! -lt 100000000 ] && /bin/kill $!; wait $!; echo $?; cd; /bin/sleep 60 & kill -9 $!; wait $!; echo $?", 0, "143\n137\n"),
         ]);
     }
