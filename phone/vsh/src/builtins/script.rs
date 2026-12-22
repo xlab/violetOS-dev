@@ -29,7 +29,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "command", usage: "[-v|-V] NAME..  not a function; -v tells what it is", run: command },
     Builtin { name: "builtin", usage: "NAME..  the command in the shell", run: builtin },
     Builtin { name: "type", usage: "[-a] [-t|-p|-P] NAME..  what a name is", run: kind },
-    Builtin { name: "trap", usage: "[-p] COMMANDS EXIT|ERR|SIGNAL..  when the shell ends, a command fails or a signal comes", run: trap },
+    Builtin { name: "trap", usage: "[-p] COMMANDS EXIT|ERR|RETURN|DEBUG|SIGNAL..  when the shell ends, a command fails, a function returns, before each command, or for a signal", run: trap },
     Builtin { name: "hash", usage: "[-r] [NAME]..  whether there is such a command", run: hash },
     Builtin { name: "compgen", usage: "[-abckv] [-A KIND] [-W WORDS] [START]  names there are", run: compgen },
     Builtin { name: "getopts", usage: "LETTERS NAME [ARGUMENT]..", run: getopts },
@@ -503,9 +503,10 @@ fn trap(call: &mut Call) -> io::Result<i32> {
         match name.to_ascii_uppercase().trim_start_matches("SIG") {
             "EXIT" | "0" => call.shell.traps.exit = commands.clone(),
             "ERR" => call.shell.traps.error = commands.clone(),
-            "DEBUG" | "RETURN" if commands.is_none() => {}
+            "RETURN" => call.shell.traps.returned = commands.clone(),
+            "DEBUG" => call.shell.traps.debug = commands.clone(),
             signal => match signal_number(signal) {
-                None => return Err(usage(&format!("no signal {name}"))),
+                None => call.complain(&format!("no signal {name}")),
                 // Nobody can take the first two, and a shell without groups of processes has no use for the others.
                 Some(libc::SIGKILL | libc::SIGSTOP | libc::SIGTSTP | libc::SIGCONT | libc::SIGCHLD | libc::SIGWINCH) => {}
                 Some(signal) => trap_signal(call.shell, signal, commands.clone()),

@@ -366,6 +366,7 @@ fn source(call: &mut Call) -> io::Result<i32> {
     call.shell.sources.push(file.clone());
     let status = call.shell.include(&text, call.io);
     call.shell.sources.pop();
+    call.shell.run_return_trap(status, call.io);
     if let Some(before) = before {
         call.shell.arguments = before;
     }

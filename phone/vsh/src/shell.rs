@@ -121,8 +121,10 @@ pub struct Options {
     pub noexec: bool,
     /// `-a`: every variable that is set is for programs too.
     pub allexport: bool,
-    /// `-E`: `trap ... ERR` is for functions too.
+    /// `-E`: `trap ... ERR` is for functions and subshells too.
     pub errtrace: bool,
+    /// `-T`: and so are `trap ... RETURN` and `DEBUG`.
+    pub functrace: bool,
     /// `-C`: `>` leaves a file that is there alone.
     pub noclobber: bool,
     /// A pattern that matches nothing is no word.
@@ -147,9 +149,10 @@ impl Options {
             'n' => self.noexec = on,
             'a' => self.allexport = on,
             'E' => self.errtrace = on,
+            'T' => self.functrace = on,
             'C' => self.noclobber = on,
             // How it is here anyway, or about what a phone does not have.
-            'b' | 'h' | 'm' | 'p' | 'v' | 'B' | 'H' | 'P' | 'T' => {}
+            'b' | 'h' | 'm' | 'p' | 'v' | 'B' | 'H' | 'P' => {}
             _ => return Err(format!("no option -{letter}")),
         }
         Ok(())
@@ -169,8 +172,9 @@ impl Options {
             "noexec" => 'n',
             "allexport" => 'a',
             "errtrace" => 'E',
+            "functrace" => 'T',
             "noclobber" => 'C',
-            "braceexpand" | "emacs" | "functrace" | "hashall" | "histexpand" | "history" | "interactive-comments" | "monitor" | "notify" | "physical"
+            "braceexpand" | "emacs" | "hashall" | "histexpand" | "history" | "interactive-comments" | "monitor" | "notify" | "physical"
             | "posix" | "verbose" | "vi" => 'h',
             _ => return Err(format!("no option {name}")),
         };
@@ -194,6 +198,7 @@ impl Options {
             "noexec" => self.noexec,
             "allexport" => self.allexport,
             "errtrace" => self.errtrace,
+            "functrace" => self.functrace,
             "noclobber" => self.noclobber,
             "braceexpand" | "hashall" | "interactive-comments" => true,
             _ => false,
@@ -215,7 +220,7 @@ impl Options {
     /// `$-`
     pub fn letters(&self, interactive: bool) -> String {
         let all = [('a', self.allexport), ('e', self.errexit), ('f', self.noglob), ('h', true), ('i', interactive), ('n', self.noexec)];
-        let more = [('u', self.nounset), ('x', self.xtrace), ('B', true), ('C', self.noclobber), ('E', self.errtrace)];
+        let more = [('u', self.nounset), ('x', self.xtrace), ('B', true), ('C', self.noclobber), ('E', self.errtrace), ('T', self.functrace)];
         all.into_iter().chain(more).filter(|(_, on)| *on).map(|(letter, _)| letter).collect()
     }
 }
@@ -255,6 +260,8 @@ impl Call {
 pub struct Traps {
     pub exit: Option<String>,
     pub error: Option<String>,
+    pub returned: Option<String>,
+    pub debug: Option<String>,
     /// By number. No commands: nothing takes any notice of the signal.
     pub signals: BTreeMap<i32, String>,
     /// Those whose commands run now. They do not come again meanwhile: `trap 'kill 0' TERM`
@@ -280,12 +287,18 @@ impl Traps {
         }
         let some = |name: &str, commands: &Option<String>| commands.as_ref().map(|commands| (name.to_string(), commands.clone()));
         let signals = self.signals.iter().map(|(signal, commands)| (format!("SIG{}", builtins::signal_name(*signal)), commands.clone()));
-        some("EXIT", &self.exit).into_iter().chain(signals).chain(some("ERR", &self.error)).collect()
+        some("EXIT", &self.exit).into_iter().chain(signals).chain(some("DEBUG", &self.debug)).chain(some("ERR", &self.error)).chain(some("RETURN", &self.returned)).collect()
+    }
+
+    /// Those that a function or a subshell begins with, which these are without a `set -E` or `-T`.
+    fn inherited(&self, options: &Options) -> Traps {
+        let (error, both) = (self.error.clone().filter(|_| options.errtrace), |commands: &Option<String>| commands.clone().filter(|_| options.functrace));
+        Traps { error, returned: both(&self.returned), debug: both(&self.debug), ..Traps::default() }
     }
 
     /// Whether they need the shell after its last command.
     fn need_the_shell(&self) -> bool {
-        self.exit.is_some() || self.error.is_some() || self.signals.values().any(|commands| !commands.is_empty())
+        self.exit.is_some() || self.error.is_some() || self.returned.is_some() || self.signals.values().any(|commands| !commands.is_empty())
     }
 
     fn trapped(&self) -> Trapped {
@@ -428,7 +441,8 @@ impl Shell {
     }
 
     pub fn subshell(&self) -> Shell {
-        Shell { place: self.place_of_a_subshell(), ..self.clone() }
+        let Traps { error, returned, debug, .. } = self.traps.inherited(&self.options);
+        Shell { place: self.place_of_a_subshell(), traps: Traps { error, returned, debug, ..self.traps.clone() }, ..self.clone() }
     }
 
     /// The streams for this subshell, with a job of its own in that of the shell it comes from.
@@ -504,7 +518,7 @@ impl Shell {
     }
 
     /// Runs the commands of a trap, after which `$?` is what it was, and `exit` or `return` goes on.
-    fn run_trap(&mut self, commands: &str, status: i32, io: &mut Streams) {
+    pub fn run_trap(&mut self, commands: &str, status: i32, io: &mut Streams) {
         let (before, leave, statuses) = (self.trapped.replace(status), self.leave.take(), self.statuses.clone());
         self.status = status;
         self.before(true, |shell| shell.include(commands, io));
@@ -826,7 +840,7 @@ impl Shell {
         if status == 0 || self.guarded || self.leave.is_some() || is_ending || matches!(pipeline.stages.as_slice(), [one] if looked_at(&one.body)) {
             return status;
         }
-        if let Some(commands) = self.traps.error.clone().filter(|_| self.calls.is_empty() || self.options.errtrace) {
+        if let Some(commands) = self.traps.error.clone() {
             self.guard(true, |shell| shell.run_trap(&commands, status, io));
         }
         if self.options.errexit && self.leave.is_none() {
@@ -841,6 +855,10 @@ impl Shell {
             return self.too_deep(io);
         }
         self.is_more_than_a_program(io);
+        // The stages have none of their own.
+        for stage in if self.options.functrace { &[] } else { stages } {
+            self.run_debug_trap(stage, io);
+        }
         let io = self.last_streams(io);
         let (last, others) = stages.split_last().unwrap();
         let run = |mut shell: Shell, stage: &Command, streams: Streams| {
@@ -884,6 +902,7 @@ impl Shell {
         if !stack::has_room() {
             return self.too_deep(io);
         }
+        self.run_debug_trap(command, io);
         let files = self.files.len();
         let result = match &command.body {
             Body::Simple(simple) => self.simple(simple, &command.redirects, io),
@@ -1180,13 +1199,41 @@ impl Shell {
         let arguments = std::mem::replace(&mut self.arguments, arguments);
         let (line, loops) = (self.line, std::mem::take(&mut self.loops));
         self.calls.push(Call { name: words[0].clone(), hidden: Hidden::new(), options: None });
+        let Traps { error, returned, debug, .. } = self.traps.inherited(&self.options);
+        let traps = [(&mut self.traps.error, error), (&mut self.traps.returned, returned), (&mut self.traps.debug, debug)].map(|(trap, now)| std::mem::replace(trap, now));
         let status = self.command(body, io);
+        self.status = status;
+        // Traps run where the locals still are.
+        if self.is_ended(io) && !self.is_typed_into() || matches!(self.leave, Some(Leave::Exit(_))) {
+            self.run_exit_trap(io);
+        } else {
+            self.run_return_trap(status, io);
+        }
+        // What it has set itself stays.
+        let [error, returned, debug] = traps;
+        for (trap, before) in [(&mut self.traps.error, error), (&mut self.traps.returned, returned), (&mut self.traps.debug, debug)] {
+            *trap = trap.take().or(before);
+        }
         if let Some(call) = self.calls.pop() {
             self.put_back(call.hidden);
             self.options = call.options.unwrap_or(std::mem::take(&mut self.options));
         }
         (self.arguments, self.line, self.loops) = (arguments, line, loops);
         self.returned(status)
+    }
+
+    fn run_debug_trap(&mut self, command: &Command, io: &mut Streams) {
+        if let Some(commands) = self.traps.debug.clone().filter(|_| self.trapped.is_none())
+            && matches!(command.body, Body::Simple(_) | Body::Condition(_) | Body::Sum(_))
+        {
+            self.run_trap(&commands, self.status, io);
+        }
+    }
+
+    pub fn run_return_trap(&mut self, status: i32, io: &mut Streams) {
+        if let Some(commands) = self.traps.returned.clone() {
+            self.run_trap(&commands, status, io);
+        }
     }
 
     /// After a function or a sourced file: `return` got here.
@@ -1659,7 +1706,8 @@ mod tests {
             ("sh -c 'trap \"echo cleaned; exit\" TERM; while :; do sleep 60; done' & sleep 0.1; kill $!; wait $!; echo $?", 0, "cleaned\n143\n"),
             ("sh -c 'trap \"echo end\" EXIT; trap \"echo x\" INT; (trap \"echo y\" QUIT; trap); echo $(trap -p EXIT 2); trap -p TERM'", 0,
                 "trap -- 'echo y' SIGQUIT\ntrap -- 'echo end' EXIT trap -- 'echo x' SIGINT\nend\n"),
-            ("sh -c 'trap \"echo end\" EXIT; exec true'; sh -c 'trap \"echo end\" EXIT; exec nosuch'; echo $?; trap x NOSUCH 99", 1, "end\n127\nnosuch: not found\ntrap: no signal NOSUCH\n"),
+            ("sh -c 'trap \"echo end\" EXIT; exec true'; sh -c 'trap \"echo end\" EXIT; exec nosuch'; echo $?; sh -c 'trap \"echo end\" NOSUCH 99 ILL EXIT; echo $?'", 0,
+                "end\n127\n1\nend\nnosuch: not found\ntrap: no signal NOSUCH\ntrap: no signal 99\n"),
             // Each shell has its own traps, and none is lost.
             ("sh -c 'trap \"echo outer; exit 4\" TERM; (trap \"echo inner; exit 3\" TERM; kill 0; echo no); echo no'; echo $?", 0, "inner\nouter\n4\n"),
             ("sh -c 'trap \"echo a\" USR1; trap \"echo b\" USR2; { kill -USR1 $$; kill -USR2 $$; } & wait; wait; echo c' | sort", 0, "a\nb\nc\n"),
@@ -1672,6 +1720,17 @@ mod tests {
         ]);
         check("exit", &[("trap 'false; exit' EXIT; (exit 3)", 3, "")]);
         check("exit", &[("trap 'true; f() { return; }; f; echo $?' EXIT; exit 4", 4, "0\n")]);
+    }
+
+    #[test]
+    fn traps_of_functions() {
+        check("functions", &[
+            ("(f() { local a=1; trap 'echo \"[$a] $1\"' EXIT; exit 3; }; f x); echo $?", 0, "[1] x\n3\n"),
+            ("(f() { local a=1; trap 'echo \"[$a]\"; exit 4' TERM; kill $BASHPID; }; f); echo $?", 0, "[1]\n4\n"),
+            ("f() { trap 'echo cleanup; return 9' RETURN; echo work; return 3; }; f; echo $?; g() { echo g; }; g; trap 'echo c' RETURN; . /dev/null; trap - RETURN", 0, "work\ncleanup\n9\ng\nc\n"),
+            ("trap 'echo d; false' DEBUG; echo a | cat; f() { :; echo in; }; f; trap - DEBUG", 0, "d\nd\na\nd\nin\nd\n"),
+            ("(set -ET; trap 'echo err' ERR; trap 'echo ret' RETURN; f() { false; :; }; f; x=$(false; :); echo \"$x\"; (false; :))", 0, "err\nret\nerr\nerr\n"),
+        ]);
     }
 
     #[test]
