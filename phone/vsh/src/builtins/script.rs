@@ -118,20 +118,20 @@ fn getopts(call: &mut Call) -> io::Result<i32> {
     let mut at: usize = call.shell.get("OPTIND").and_then(|text| text.parse().ok()).unwrap_or(1).max(1);
     let quiet = letters.starts_with(':');
     let set = |call: &mut Call, name: &str, value: String| call.shell.assign(name, None, value).map_err(wrong);
+    // The status stays 0, so that the loop comes to its `?`.
+    let complain = |call: &Call, what: &str| call.shell.complain(call.io, &format!("getopts: {what}"));
     let word = args.get(at - 1).filter(|word| word.starts_with('-') && *word != "-");
     let Some(word) = word.filter(|word| *word != "--") else {
         set(call, "OPTIND", (at + word.is_some() as usize).to_string())?;
         set(call, name, "?".into())?;
-        call.shell.letter = 0;
         return Ok(1);
     };
-    // OPTIND=1 starts again, whatever was read before.
-    let place = call.shell.letter.max(1);
+    let place = call.shell.variables.get("OPTIND").map_or(0, |variable| variable.letter).max(1);
     let letter = word.chars().nth(place).unwrap_or('?');
     let after: String = word.chars().skip(place + 1).collect();
-    call.shell.letter = place + 1;
+    let mut next = place + 1;
     if after.is_empty() {
-        (at, call.shell.letter) = (at + 1, 0);
+        (at, next) = (at + 1, 0);
     }
     let known = letters.trim_start_matches(':').split_once(letter).filter(|_| letter != ':');
     let (mut found, mut value) = (letter, None);
@@ -140,22 +140,24 @@ fn getopts(call: &mut Call) -> io::Result<i32> {
         if quiet {
             value = Some(letter.to_string());
         } else {
-            call.complain(&format!("no option -{letter}"));
+            complain(call, &format!("no option -{letter}"));
         }
     } else if known.is_some_and(|(_, after)| after.starts_with(':')) {
         value = if after.is_empty() { args.get(at - 1).cloned() } else { Some(after) };
-        at += 1;
-        call.shell.letter = 0;
+        (at, next) = (at + 1, 0);
         if value.is_none() {
             found = if quiet { ':' } else { '?' };
             if quiet {
                 value = Some(letter.to_string());
             } else {
-                call.complain(&format!("-{letter} needs a value"));
+                complain(call, &format!("-{letter} needs a value"));
             }
         }
     }
     set(call, "OPTIND", at.min(args.len() + 1).to_string())?;
+    if let Some(variable) = call.shell.variables.get_mut("OPTIND") {
+        variable.letter = next;
+    }
     set(call, name, found.to_string())?;
     match value {
         Some(value) => set(call, "OPTARG", value)?,

@@ -148,3 +148,13 @@ fn session() {
         ("help cut", 0, "cut -d CHARACTER -f LIST | -c LIST  [FILE]..\n"),
     ]);
 }
+
+#[test]
+fn letters_of_arguments() {
+    check("getopts", &[
+        ("n() { local OPTIND=1 o; while getopts n: o; do echo n=$OPTARG; done; }; while getopts vf o -vf; do echo $o; n -n 5; done", 0, "v\nn=5\nf\nn=5\n"),
+        ("f() { while getopts ab o; do echo $o; break; done; }; OPTIND=1; f -ab; OPTIND=1; f -ab; f -ab", 0, "a\na\nb\n"),
+        ("f() { local OPTIND o; while getopts ab o; do echo $o; return; done; }; f -ab; f -ab", 0, "a\na\n"),
+        ("OPTIND=1; while getopts ab: o -xab c -b; do echo $o $OPTARG; done; echo $OPTIND", 0, "?\na\nb c\n?\n4\ngetopts: no option -x\ngetopts: -b needs a value\n"),
+    ]);
+}

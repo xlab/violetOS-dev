@@ -45,6 +45,8 @@ pub struct Variable {
     pub readonly: bool,
     /// `declare -i`: what is assigned is a sum.
     pub integer: bool,
+    /// Of `OPTIND`: how far `getopts` is in an argument that holds several letters. Any new value starts again.
+    pub letter: usize,
 }
 
 /// What `IFS` is at first: the characters that split `$name`.
@@ -63,7 +65,7 @@ impl Shell {
     pub fn set(&mut self, name: &str, value: String) {
         let variable = self.variables.entry(name.into()).or_default();
         variable.value = value;
-        (variable.array, variable.named) = (None, false);
+        (variable.array, variable.named, variable.letter) = (None, false, 0);
         variable.exported |= self.options.allexport;
     }
 
