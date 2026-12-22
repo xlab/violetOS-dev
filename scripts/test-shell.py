@@ -129,6 +129,11 @@ def scripts(machine):
     equal(run(machine, "set -euo pipefail; f() { local x=${1^^}; echo $x; }; f a | cat; false | true; echo no"), (1, "A\n"))
     equal(run(machine, "exec 3>&1; for i in {1..3}; do [[ $i == 2 ]] || echo $i >&3; done; cat <(echo a) - <<< b"), (0, "1\n3\na\nb\n"))
     equal(run(machine, "f() { f; }; f"), (1, "too many commands within commands\n"))
+    # Signals: to a script, to the shell as a process of its own, and to a program.
+    equal(run(machine, "sh -c 'trap \"echo ended; exit 3\" TERM; (sleep 0.3; kill $$) & sleep 60; echo no'"), (3, "ended\n"))
+    equal(from_python(machine, "trap \\\"echo again\\\" USR1; kill -USR1 $$; echo on; exit 6"), (6, "again\non\n"))
+    equal(run(machine, "python3 -c 'import time; time.sleep(60)' & sleep 0.5; kill $!; wait $!; echo $?"), (0, "143\n"))
+    equal(run(machine, "[[ é =~ ^.$ ]] && echo aéb | sed 's/a.b/one/' | grep -E '^[[:alpha:]]{3}$'; cd /tmp; mkdir -p d; touch d d/ && rmdir d"), (0, "one\n"))
 
 
 @step
