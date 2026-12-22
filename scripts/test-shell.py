@@ -107,11 +107,22 @@ def programs(machine):
     contains(output, "no programs from /data")
 
 
+def from_python(machine, command):
+    """What python3 gets from a command that it starts. VioletOS up to v1-3ffe268b closes an app in the background to
+    make room for a program of the shell, but not for a program of that: three at once leave some."""
+    for _ in range(4):
+        status, output = run(machine, f"python3 -c 'import os; os._exit(os.system(\"{command}\") >> 8)'")
+        if output:
+            break
+        run(machine, "python3 -c 1 | python3 -c 1 | python3 -c 1")
+    return status, output
+
+
 @step
 def scripts(machine):
     """The shell as programs find it, and the language they expect."""
     equal(run(machine, "/bin/bash --noprofile --norc -c 'echo $0 $1; exit 3' name one"), (3, "name one\n"))
-    equal(run(machine, "python3 -c 'import os; os.system(\"set -u; declare -A m=([a]=1); echo ${m[a]} $((6 * 7))\")'"), (0, "1 42\n"))
+    equal(from_python(machine, "set -u; declare -A m=([a]=1); echo ${m[a]} $((6 * 7)); exit 5"), (5, "1 42\n"))
     equal(run(machine, "set -euo pipefail; f() { local x=${1^^}; echo $x; }; f a | cat; false | true; echo no"), (1, "A\n"))
     equal(run(machine, "exec 3>&1; for i in {1..3}; do [[ $i == 2 ]] || echo $i >&3; done; cat <(echo a) - <<< b"), (0, "1\n3\na\nb\n"))
     equal(run(machine, "f() { f; }; f"), (1, "too many commands within commands\n"))
@@ -123,7 +134,8 @@ def tools(machine):
     if run(machine, "which toybox")[0] == 0:
         equal(run(machine, "echo a:b | awk -F: '{print $2}' | sed s/b/c/; seq 2 | xargs -I{} echo n{}"), (0, "c\nn1\nn2\n"))
         # Another program finds them, and an option that the shell's own command does not know goes there.
-        equal(run(machine, "python3 -c 'import os; os.system(\"ls /apps/vsh/toybox\")'; date -u -d @0 +%Y"), (0, "/apps/vsh/toybox\n1970\n"))
+        equal(from_python(machine, "env ls /apps/vsh/toybox"), (0, "/apps/vsh/toybox\n"))
+        equal(run(machine, "date -u -d @0 +%Y"), (0, "1970\n"))
     if run(machine, "which fx")[0] == 0:
         contains(run(machine, "fx --version")[1], "0.")
 
