@@ -410,7 +410,8 @@ impl<'a> Lexer<'a> {
     /// After `${`, with its `}`.
     fn braced(&mut self, quoted: bool) -> Result<Parameter, Error> {
         let start = self.at;
-        let before = self.peek(0).filter(|c| "#!".contains(*c) && self.peek(1).is_some_and(|c| c.is_ascii_alphanumeric() || "_@*".contains(c)));
+        let named = self.peek(1).is_some_and(|c| c.is_ascii_alphanumeric() || "_@*".contains(c)) || self.starts("!#}");
+        let before = self.peek(0).filter(|c| "#!".contains(*c) && named);
         self.at += before.is_some() as usize;
         let mut name = self.name().unwrap_or_default();
         while name.starts_with(|c: char| c.is_ascii_digit()) && let Some(digit) = self.peek(0).filter(char::is_ascii_digit) {
@@ -427,10 +428,19 @@ impl<'a> Lexer<'a> {
                 Index::At(self.index()?)
             });
         }
+        let is_list = is_name(&parameter.name) && matches!(parameter.index, Some(Index::Each | Index::Joined));
         parameter.change = match before {
             Some('#') => Some(Change::Length),
-            Some(_) => Some(Change::Named),
-            None => self.change(quoted)?,
+            Some(_) if is_list => Some(Change::Keys),
+            Some(_) if is_name(&parameter.name) && (self.starts("@}") || self.starts("*}")) => {
+                parameter.index = Some(if self.eat("@") { Index::Each } else { Index::Joined });
+                self.eat("*");
+                Some(Change::Names)
+            }
+            _ => {
+                parameter.through = before.is_some();
+                self.change(quoted)?
+            }
         };
         if self.eat("}") && !parameter.name.is_empty() {
             return Ok(parameter);

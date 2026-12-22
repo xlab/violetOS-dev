@@ -4,7 +4,8 @@ mod braces;
 pub mod escape;
 mod lex;
 
-use lex::{Lexer, Token, Tokens, unquoted};
+pub use lex::unquoted;
+use lex::{Lexer, Token, Tokens};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -27,7 +28,11 @@ pub enum Part {
 pub struct Parameter {
     pub name: String,
     pub index: Option<Index>,
+    /// `${!name...}`: the change is of the variable that this one names.
+    pub through: bool,
     pub change: Option<Change>,
+    /// In what is assigned: one word, whatever it stands for.
+    pub whole: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,8 +48,10 @@ pub enum Index {
 pub enum Change {
     /// `${#name}`
     Length,
-    /// `${!name}`: the variable that it names. `${!name[@]}`: the indexes.
-    Named,
+    /// `${!name[@]}`: the indexes.
+    Keys,
+    /// `${!name@}`: the names of variables that begin so.
+    Names,
     /// `${name:-word}`; `or_empty` is the colon.
     Default { operator: char, or_empty: bool, word: Word },
     Trim { from_end: bool, most: bool, pattern: Word },
@@ -61,7 +68,7 @@ impl Parameter {
             "*" => Some(Index::Joined),
             _ => None,
         };
-        Parameter { name, index, change: None }
+        Parameter { name, index, through: false, change: None, whole: false }
     }
 }
 
@@ -689,10 +696,7 @@ fn quote(word: &mut Word) {
         match part {
             Part::Text { quoted, .. } | Part::Command { quoted, .. } | Part::Sum { quoted, .. } => *quoted = true,
             Part::Variable { parameter, quoted } => {
-                *quoted = true;
-                if parameter.index == Some(Index::Each) {
-                    parameter.index = Some(Index::Joined);
-                }
+                (*quoted, parameter.whole) = (true, true);
                 if let Some(Change::Default { word, .. }) = &mut parameter.change {
                     quote(word);
                 }
@@ -862,7 +866,7 @@ mod tests {
             ("a > >(b)", ">( )"),
             ("a >(b)", ">( )"),
             ("echo ${x@Q}", "${x@Q}"),
-            ("echo ${!x*}", "${!x*}"),
+            ("echo ${!x@Q}", "${!x@Q}"),
             ("echo ${x^^a}", "${x^^a}"),
             ("ls *.+(a|b)", "a pattern with ( )"),
             ("[[ a == @(a|b) ]]", "a pattern with ( )"),

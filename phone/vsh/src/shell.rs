@@ -924,6 +924,18 @@ mod tests {
     }
 
     #[test]
+    fn names_in_variables() {
+        check("indirect", &[
+            ("f() { for ((i = 1; i <= $#; i++)); do echo \"${!i}\"; done; echo ${!#} ${!1:-c}; }; f p 'q r'", 0, "p\nq r\nq r c\n"),
+            ("n=v; v='a  b'; echo \"${!n:-no}\" ${!n%b} ${!n:0:1} ${!n+set}; n=w; echo ${!n:-c d} \"${!n-e  f}\" ${!n:=g}$w", 0, "a  b a a set\nc d e  f gg\n"),
+            ("a=(1 '2 3'); r='a[@]'; for n in \"${!r}\"; do echo $n.; done; r='a[1]'; echo ${!r}; i=0 r='a[$i]'; echo ${!r}; r='a[@]'; export x=${!r}; echo \"$x\"", 0, "1.\n2 3.\n2 3\n1\n1 2 3\n"),
+            ("A_1=x; A_2=y; echo ${!A_*}; for n in \"${!A_@}\"; do echo ${!n}; done; echo \"[${!NONE@}]\"; a=(v w); echo ${!a[1]} ${!a[@]}", 0, "A_1 A_2\nx\ny\n[]\ng 0 1\n"),
+            ("n='x y'; echo ${!n:-no}; echo not", 1, "${!n}: \"x y\" is not a name\n"),
+            ("echo ${!nothing}", 1, "${!nothing}: \"\" is not a name\n"),
+        ]);
+    }
+
+    #[test]
     fn owners_modes_and_options() {
         check("owners", &[
             ("touch f g; chgrp $(/usr/bin/id -g) f; chmod 6755 f; mkdir t; chmod 1777 t; [[ -O f && -G f && -u f && -g f && ! -k f && -k t ]] && echo is; for t in O G u g k; do [ -$t no ] || printf $t; done; [ -u g ]", 1, "is\nOGugk"),

@@ -1,11 +1,12 @@
 //! From words as written to the strings a command gets.
 
 use crate::glob::{self, Pattern};
-use crate::parse::{Body, Change, Command, Index, List, Parameter, Part, Pipeline, Target, Word, is_name};
-use crate::shell::{Leave, Shell, why};
+use crate::parse::{Body, Change, Command, Index, List, Parameter, Part, Pipeline, Target, Word, is_name, unquoted};
+use crate::shell::{Leave, Shell, describe, why};
 use crate::streams::{Output, Reader, Streams};
 use crate::shell::sum;
 use crate::shell::variables::{Key, SPACES};
+use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -62,10 +63,13 @@ impl Shell {
         for part in &word.0 {
             match part {
                 Part::Text { text, quoted } => add(text, *quoted),
-                Part::Variable { parameter, quoted } => match self.parameter(parameter, io)? {
-                    Found::Values(values) => add(&self.join(parameter, &values), *quoted),
-                    Found::Word(word) => self.pieces(word, io, add)?,
-                },
+                Part::Variable { parameter, quoted } => {
+                    let parameter = self.target(parameter, io)?;
+                    match self.parameter(&parameter, io)? {
+                        Found::Values(values) => add(&self.join(&parameter, &values), *quoted),
+                        Found::Word(word) => self.pieces(word, io, add)?,
+                    }
+                }
                 Part::Command { list, quoted } => add(&self.substitute(list, io)?, *quoted),
                 Part::Sum { expression, quoted } => add(&self.sum(expression, io)?.to_string(), *quoted),
                 Part::File(list) => add(&self.file(list, io)?, true),
@@ -81,19 +85,23 @@ impl Shell {
                 Part::Text { text, quoted: false } if inside => fields.split(text),
                 Part::Text { text, quoted } if *quoted || !text.is_empty() => fields.add(text, *quoted),
                 Part::Text { .. } => {}
-                Part::Variable { parameter, quoted } => match self.parameter(parameter, io)? {
-                    Found::Word(word) if *quoted && word.0.is_empty() => fields.add("", true),
-                    Found::Word(word) => self.fields(word, true, fields, io)?,
-                    Found::Values(values) if *quoted && parameter.index != Some(Index::Each) => fields.add(&self.join(parameter, &values), true),
-                    Found::Values(values) => {
-                        for (i, value) in values.iter().enumerate() {
-                            if i > 0 {
-                                fields.close();
+                Part::Variable { parameter, quoted } => {
+                    let parameter = self.target(parameter, io)?;
+                    let whole = *quoted && (parameter.whole || parameter.index != Some(Index::Each));
+                    match self.parameter(&parameter, io)? {
+                        Found::Word(word) if *quoted && word.0.is_empty() => fields.add("", true),
+                        Found::Word(word) => self.fields(word, true, fields, io)?,
+                        Found::Values(values) if whole => fields.add(&self.join(&parameter, &values), true),
+                        Found::Values(values) => {
+                            for (i, value) in values.iter().enumerate() {
+                                if i > 0 {
+                                    fields.close();
+                                }
+                                if *quoted { fields.add(value, true) } else { fields.split(value) }
                             }
-                            if *quoted { fields.add(value, true) } else { fields.split(value) }
                         }
                     }
-                },
+                }
                 Part::Command { list, quoted: true } => fields.add(&self.substitute(list, io)?, true),
                 Part::Command { list, .. } => fields.split(&self.substitute(list, io)?),
                 Part::Sum { expression, quoted } => fields.add(&self.sum(expression, io)?.to_string(), *quoted),
@@ -111,12 +119,41 @@ impl Shell {
         }
     }
 
+    /// `${!name...}`: the same of what this one names: a variable, an argument, `array[index]`.
+    fn target<'a>(&mut self, parameter: &'a Parameter, io: &Streams) -> Result<Cow<'a, Parameter>, String> {
+        if !parameter.through {
+            return Ok(Cow::Borrowed(parameter));
+        }
+        let asked = Parameter { through: false, change: None, ..parameter.clone() };
+        let Found::Values(values) = self.parameter(&asked, io)? else { unreachable!() };
+        let text = self.join(&asked, &values);
+        let mut target = match text.strip_suffix(']').and_then(|text| text.split_once('[')) {
+            Some((name, index)) if is_name(name) => Parameter {
+                index: Some(match index {
+                    "@" => Index::Each,
+                    "*" => Index::Joined,
+                    index => Index::At(unquoted(index).map_err(|error| describe(&error))?),
+                }),
+                ..Parameter::named(name.into())
+            },
+            _ => Parameter::named(text.clone()),
+        };
+        let name = &target.name;
+        let is_argument = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
+        if !is_name(name) && !is_argument && !["@", "*", "#", "?", "-", "$", "!"].contains(&name.as_str()) {
+            return Err(format!("${{!{}}}: \"{text}\" is not a name", parameter.name));
+        }
+        (target.change, target.whole) = (parameter.change.clone(), parameter.whole);
+        Ok(Cow::Owned(target))
+    }
+
     fn parameter<'a>(&mut self, parameter: &'a Parameter, io: &Streams) -> Result<Found<'a>, String> {
-        let Parameter { name, index, change } = parameter;
+        let Parameter { name, index, change, .. } = parameter;
         let many = matches!(index, Some(Index::Each | Index::Joined));
         let key = if let Some(Index::At(word)) = index { Some(self.key_of(name, word, io)?) } else { None };
         let mut values: Vec<String> = match (many, change) {
-            (true, Some(Change::Named)) => self.array(name).iter().flat_map(|array| array.keys()).map(Key::to_string).collect(),
+            (true, Some(Change::Keys)) => self.array(name).iter().flat_map(|array| array.keys()).map(Key::to_string).collect(),
+            (true, Some(Change::Names)) => self.variables.keys().filter(|known| known.starts_with(name.as_str())).cloned().collect(),
             (true, _) => self.array(name).iter().flat_map(|array| array.values()).cloned().collect(),
             _ => self.element(name, key.as_ref()).into_iter().collect(),
         };
@@ -141,15 +178,7 @@ impl Shell {
             return Err(self.unbound(name));
         }
         match change {
-            None | Some(Change::Default { .. }) => {}
-            Some(Change::Named) if many => {}
-            Some(Change::Named) => {
-                let target = values.pop().unwrap_or_default();
-                if !is_name(&target) {
-                    return Err(format!("${{!{name}}}: \"{target}\" is not a name"));
-                }
-                values.extend(self.element(&target, None));
-            }
+            None | Some(Change::Default { .. } | Change::Keys | Change::Names) => {}
             Some(Change::Length) => values = vec![if many { values.len() } else { values.concat().chars().count() }.to_string()],
             Some(Change::Trim { from_end, most, pattern }) => {
                 let pattern = self.pattern(pattern, io)?;
