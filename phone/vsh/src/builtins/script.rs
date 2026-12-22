@@ -245,7 +245,7 @@ fn declare(call: &mut Call) -> io::Result<i32> {
         return Ok(0);
     }
     if flags.contains(['f', 'F']) {
-        return functions(call, args.collect(), flags.contains('F'));
+        return functions(call, &args.cloned().collect::<Vec<_>>(), &flags, &off);
     }
     if flags.contains('p') || args.peek().is_none() {
         // `declare -x` shows what programs get, and `readonly` what cannot be changed.
@@ -311,15 +311,27 @@ fn declare(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
-/// `declare -f` and `-F`: functions as they were written, or their names.
-fn functions(call: &mut Call, names: Vec<&String>, only_names: bool) -> io::Result<i32> {
+/// `declare -f` and `-F`: functions as they were written, or their names. With names and `x`, which may be among the
+/// letters that are taken `off`, programs get them or not.
+pub fn functions(call: &mut Call, names: &[String], flags: &str, off: &str) -> io::Result<i32> {
     let mut status = 0;
-    let all: Vec<String> = if names.is_empty() { call.shell.functions.keys().cloned().collect() } else { names.iter().map(|name| (*name).clone()).collect() };
-    for name in &all {
-        match call.shell.functions.get(name) {
-            Some(_) if only_names && names.is_empty() => writeln!(call.out, "declare -f {name}")?,
-            Some(_) if only_names => writeln!(call.out, "{name}")?,
+    if names.is_empty() {
+        for (name, defined) in call.shell.functions.iter().filter(|(_, defined)| defined.exported || !flags.contains('x')) {
+            if !flags.contains('F') {
+                writeln!(call.out, "{}", defined.function.text)?;
+            }
+            if flags.contains('F') || defined.exported {
+                writeln!(call.out, "declare -f{} {name}", if defined.exported { "x" } else { "" })?;
+            }
+        }
+    }
+    for name in names {
+        let changes = flags.contains('x') || off.contains('x');
+        match call.shell.functions.get_mut(name) {
+            Some(defined) if changes => defined.exported = flags.contains('x'),
+            Some(_) if flags.contains('F') => writeln!(call.out, "{name}")?,
             Some(defined) => writeln!(call.out, "{}", defined.function.text)?,
+            None if changes => call.complain(&format!("{name}: no such function")),
             None => status = 1,
         }
     }

@@ -1,7 +1,7 @@
 //! The shell itself: folders, variables, jobs, time.
 
 use super::printf::{echo, printf};
-use super::script::declaration;
+use super::script::{declaration, functions};
 use super::{Builtin, Call, help, number, pause, unknown, usage};
 use crate::bytes::{self, decode, encode, from_os};
 use crate::phone;
@@ -13,7 +13,6 @@ use crate::shell::{Frame, Leave, Shell, why};
 use crate::standalone::{Request, Source};
 use crate::streams::Input;
 use crate::tty::RESET_MODES;
-use crate::shell::variables::Variable;
 use std::ffi::CString;
 use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,7 +27,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "echo", usage: "[-n] [-e] [TEXT]..", run: echo },
     Builtin { name: "printf", usage: "[-v NAME] FORMAT [VALUE]..  %s %b %q %c %d %x %o %f %e %g %%", run: printf },
     Builtin { name: "env", usage: "[-i] [-u NAME] [-0] [NAME=VALUE].. [COMMAND]", run: env },
-    Builtin { name: "export", usage: "[-n] [-p] [NAME[=VALUE]]..  give a variable to programs", run: export },
+    Builtin { name: "export", usage: "[-n] [-p] [-f] [NAME[=VALUE]]..  give a variable to programs, or with -f a function", run: export },
     Builtin { name: "unset", usage: "[-f] NAME..", run: unset },
     Builtin { name: "umask", usage: "[-S] [MODE]  what new files do not allow", run: umask },
     Builtin { name: "alias", usage: "[-p] [NAME='COMMAND']..", run: alias },
@@ -187,7 +186,10 @@ fn env(call: &mut Call) -> io::Result<i32> {
         args = rest;
         match arg.as_str() {
             "-0" | "--null" => end = '\0',
-            "-" | "-i" | "--ignore-environment" => shell.variables.values_mut().for_each(|variable| variable.exported = false),
+            "-" | "-i" | "--ignore-environment" => {
+                shell.variables.values_mut().for_each(|variable| variable.exported = false);
+                shell.functions.clear();
+            }
             "-u" => {
                 let (name, rest) = rest.split_first().ok_or_else(|| usage("-u needs a name"))?;
                 shell.variables.remove(name);
@@ -208,14 +210,17 @@ fn env(call: &mut Call) -> io::Result<i32> {
 }
 
 fn show_exported(shell: &Shell, end: char, out: &mut impl Write) -> io::Result<i32> {
-    for (name, Variable { value, .. }) in shell.variables.iter().filter(|(_, variable)| variable.exported) {
+    for (name, value) in shell.environment() {
         write!(out, "{name}={value}{end}")?;
     }
     Ok(0)
 }
 
 fn export(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("np", "")?;
+    let options = call.options("npf", "")?;
+    if options.has('f') {
+        return functions(call, &options.rest, if options.has('n') { "" } else { "x" }, if options.has('n') { "x" } else { "" });
+    }
     for arg in &options.rest {
         let (name, value) = arg.split_once('=').map_or((arg.as_str(), None), |(name, value)| (name, Some(value.to_string())));
         let (name, append) = name.strip_suffix('+').map_or((name, false), |name| (name, true));

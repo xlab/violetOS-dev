@@ -157,3 +157,10 @@ fn traps_for_signals_from_outside() {
     let line = "trap '' HUP TERM; /bin/sh -c 'kill -HUP $$; kill -TERM $$; echo on'; kill -TERM $$; echo $?; trap - HUP; kill -HUP $$; echo no";
     assert_eq!(run(&["-c", line], ""), (129, "on\n0\n".into(), String::new()));
 }
+
+/// As from another shell, or from itself: `export -f f; xargs bash -c 'f'`.
+#[test]
+fn functions_from_the_environment() {
+    let output = shell(&["-c", "f; g; /usr/bin/env | grep ^BASH_FUNC"]).env("BASH_FUNC_f%%", "() {  echo in $1\n}").env("BASH_FUNC_g%%", "() { :; }; echo no").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "in\nBASH_FUNC_f%%=() {  echo in $1\n");
+}

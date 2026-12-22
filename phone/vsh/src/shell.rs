@@ -230,6 +230,8 @@ pub struct Defined {
     pub function: Arc<Function>,
     /// The file it is from.
     source: Arc<str>,
+    /// `export -f`: programs get it too.
+    pub exported: bool,
 }
 
 /// What `BASH_SOURCE` and its like tell: a function that runs, a file that `source` reads, or the script itself.
@@ -403,7 +405,13 @@ impl Shell {
         };
         // `_` says how whoever started this was called.
         for (name, value) in environment.into_iter().filter(|(name, _)| name != "_") {
-            shell.export(&name, value);
+            match name.strip_prefix("BASH_FUNC_").and_then(|name| name.strip_suffix("%%")) {
+                Some(name) => {
+                    let defined = |function| (name.into(), Defined { function, source: "environment".into(), exported: true });
+                    shell.functions.extend(Function::imported(name, &value).map(defined));
+                }
+                None => shell.export(&name, value),
+            }
         }
         shell.export("HOME", home.into());
         shell.export("TERM", shell.tty.term.clone());
@@ -412,10 +420,22 @@ impl Shell {
         shell
     }
 
+    fn exported_variables(&self) -> impl Iterator<Item = (String, String)> {
+        self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (name.clone(), variable.value.clone()))
+    }
+
+    /// What programs are given.
+    pub fn environment(&self) -> impl Iterator<Item = (String, String)> {
+        let functions = self.functions.iter().filter(|(_, defined)| defined.exported);
+        self.exported_variables().chain(functions.map(|(name, defined)| (format!("BASH_FUNC_{name}%%"), defined.function.exported())))
+    }
+
     /// The shell that a program or a script starts in: of this one, only what is exported.
     pub fn fresh(&self) -> Shell {
-        let environment = self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (name.clone(), variable.value.clone()));
-        let mut shell = Shell::new(self.tty.clone(), self.history.clone(), self.get("HOME").unwrap_or("/"), environment);
+        let mut shell = Shell::new(self.tty.clone(), self.history.clone(), self.get("HOME").unwrap_or("/"), self.exported_variables());
+        // Not as text, which would be parsed again for each program.
+        let functions = self.functions.iter().filter(|(_, defined)| defined.exported);
+        shell.functions.extend(functions.map(|(name, defined)| (name.clone(), Defined { source: "environment".into(), ..defined.clone() })));
         // Programs are looked for where this shell would, exported or not.
         if let Some(path) = self.variables.get("PATH") {
             shell.variables.insert("PATH".into(), path.clone());
@@ -1181,7 +1201,8 @@ impl Shell {
 
     fn define(&mut self, name: &str, function: Arc<Function>) {
         let source = self.frames.last().map_or_else(|| self.arguments[0].as_str().into(), |frame| frame.source.clone());
-        self.functions.insert(name.into(), Defined { function, source });
+        let exported = self.functions.get(name).is_some_and(|before| before.exported);
+        self.functions.insert(name.into(), Defined { function, source, exported });
     }
 
     fn call(&mut self, defined: &Defined, words: &[String], io: &mut Streams) -> i32 {
@@ -1572,6 +1593,17 @@ mod tests {
                 "./lib/l:5 log source main\ns:3 log main main\n6 s\n6 main s\ntop\ns none\n0 NULL\n"),
             ("echo 'set -Eeuo pipefail\ntrap \"echo \\\"\\$BASH_COMMAND, line \\$LINENO\\\"\" ERR\nf() {\n  true; echo $BASH_SUBSHELL $(echo $BASH_SUBSHELL)\n  true | [[ a = $1 ]] # not\n}\nf b' > s; sh s", 1,
                 "0 1\n[[ a = $1 ]], line 5\n"),
+        ]);
+    }
+
+    #[test]
+    fn functions_for_programs() {
+        check("functions", &[
+            ("f() { echo f $1 $FUNCNAME; }; g() ( cat <<X; )\nx $1\nX\nexport -f f g; sh -c 'f 1; g 2; sh -c \"g 3\"'; env | grep -c '^BASH_FUNC_[fg]%%=() {'; env -i sh -c f; export -nf f; declare -F; sh -c f", 127,
+                "f 1 f\nx 2\nx 3\n2\ndeclare -f f\ndeclare -fx g\nf: not found\nf: not found\n"),
+            // What is no function does not run.
+            ("unset -f f g; env 'BASH_FUNC_h-i%%=() { echo hi; }' 'BASH_FUNC_j%%=() { :; }; echo no' 'BASH_FUNC_k%%=echo no' sh -c 'h-i; declare -F'; export -f nosuch", 1,
+                "hi\ndeclare -fx h-i\nexport: nosuch: no such function\n"),
         ]);
     }
 

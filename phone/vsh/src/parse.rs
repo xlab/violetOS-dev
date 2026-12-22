@@ -134,6 +134,24 @@ pub struct Function {
     pub start: usize,
 }
 
+impl Function {
+    /// How programs are given it, in a variable: without its name, and with `{ }` in any case.
+    pub fn exported(&self) -> String {
+        let body = self.text[self.start..].trim_start();
+        if body.starts_with('{') { format!("() {body}") } else { format!("() {{ {body}\n}}") }
+    }
+
+    /// And back. A variable that holds anything else is none, so that nothing in it runs.
+    pub fn imported(name: &str, text: &str) -> Option<Arc<Function>> {
+        let list = parse(&format!("{name} {text}"), &Aliases::new()).ok().filter(|_| text.starts_with("() {"))?;
+        let [Item { first: Pipeline { stages, .. }, rest, .. }] = list.0.as_slice() else { return None };
+        match stages.as_slice() {
+            [Command { body: Body::Function { name: found, function }, .. }] if found == name && rest.is_empty() => Some(function.clone()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Simple {
     pub assignments: Vec<Assignment>,
