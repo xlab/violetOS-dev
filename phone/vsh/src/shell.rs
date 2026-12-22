@@ -39,12 +39,50 @@ pub struct Background {
     pub status: Arc<Mutex<Option<i32>>>,
 }
 
+/// What `set` turns on and off.
+#[derive(Clone, Default)]
+pub struct Options {
+    /// `-e`: the first command that fails ends the shell.
+    pub errexit: bool,
+    /// `-u`: a variable that is not set is an error.
+    pub nounset: bool,
+    /// `-x`: every command is shown before it runs.
+    pub xtrace: bool,
+    /// `-o pipefail`: a pipeline fails when any part of it does.
+    pub pipefail: bool,
+}
+
+impl Options {
+    pub fn letter(&mut self, letter: char, on: bool) -> Result<(), String> {
+        match letter {
+            'e' => self.errexit = on,
+            'u' => self.nounset = on,
+            'x' => self.xtrace = on,
+            _ => return Err(format!("no option -{letter}")),
+        }
+        Ok(())
+    }
+
+    /// `-o NAME`
+    pub fn name(&mut self, name: &str, on: bool) -> Result<(), String> {
+        match name {
+            "errexit" => self.errexit = on,
+            "nounset" => self.nounset = on,
+            "xtrace" => self.xtrace = on,
+            "pipefail" => self.pipefail = on,
+            _ => return Err(format!("no option {name}")),
+        }
+        Ok(())
+    }
+}
+
 /// A clone is a subshell: changes to it stay in it.
 #[derive(Clone)]
 pub struct Shell {
     pub cwd: String,
     pub variables: BTreeMap<String, Variable>,
     pub aliases: Aliases,
+    pub options: Options,
     /// `$0`, `$1` ...
     pub arguments: Vec<String>,
     pub status: i32,
@@ -62,6 +100,7 @@ impl Shell {
             cwd: if Path::new(home).is_dir() { home.into() } else { "/".into() },
             variables: BTreeMap::new(),
             aliases: Aliases::from([("ll".into(), "ls -l".into()), ("la".into(), "ls -la".into())]),
+            options: Options::default(),
             arguments: vec!["vsh".into()],
             status: 0,
             substituted: 0,

@@ -1,5 +1,6 @@
 //! The shell on the phone. It has no screen: it dials the page around the
-//! emulator, and each terminal there is a pane of this one process.
+//! emulator, and each terminal there is a pane of this one process. Started
+//! with arguments, it is a shell for the program that started it instead.
 
 mod builtins;
 mod complete;
@@ -15,6 +16,7 @@ mod parse;
 mod phone;
 mod program;
 mod shell;
+mod standalone;
 mod streams;
 #[cfg(test)]
 mod testing;
@@ -28,6 +30,10 @@ use std::time::Duration;
 const RETRY: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8)];
 
 fn main() {
+    let arguments: Vec<String> = std::env::args_os().skip(1).map(|word| word.to_string_lossy().into_owned()).collect();
+    if !arguments.is_empty() {
+        std::process::exit(standalone::run(arguments));
+    }
     let host = if phone::is_phone() {
         phone::keep_alive();
         "shell.violet"

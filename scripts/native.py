@@ -126,7 +126,8 @@ def start_relay(ram: Path, hosts):
     spec.loader.exec_module(module)
     # It would send the phone's traffic through a Violet Agent running on this Mac.
     module.local_companion = lambda: None
-    os.environ["VIOLET_NET_HOSTS"] = json.dumps(hosts)
+    # The caller's own names stay: a stand-in for some server, for one.
+    os.environ["VIOLET_NET_HOSTS"] = json.dumps({**json.loads(os.environ.get("VIOLET_NET_HOSTS") or "{}"), **hosts})
 
     class Relay(module.Relay):
         def put(self, slot, i, value):
