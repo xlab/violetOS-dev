@@ -114,10 +114,11 @@ pub enum Body {
     Simple(Simple),
     If { arms: Vec<(List, List)>, otherwise: Option<List> },
     Loop { until: bool, test: List, body: List },
-    For { name: String, words: Vec<Word>, body: List },
+    /// With the text up to the first `;`, which `set -x` shows.
+    For { name: String, words: Vec<Word>, body: List, head: String },
     /// `for ((start; test; step))`
     Count { start: Word, test: Word, step: Word, body: List },
-    Case { word: Word, arms: Vec<Arm> },
+    Case { word: Word, arms: Vec<Arm>, head: String },
     Group(List),
     Subshell(List),
     Condition(Condition),
@@ -734,6 +735,7 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn for_loop(&mut self) -> Result<Body, Error> {
+        let start = self.tokens[self.at - 1].1;
         let name = match self.next() {
             Token::Word(word) if word.plain().is_some_and(is_name) => word.plain().unwrap().to_string(),
             Token::Sum(text) => {
@@ -751,12 +753,13 @@ impl<'a> Parser<'a, '_> {
             _ => return Err(Error::Syntax("for needs a name".into())),
         };
         self.skip_newlines();
-        let mut words = Vec::new();
+        let (mut words, mut head) = (Vec::new(), format!("for {name} in \"$@\""));
         if self.keyword("in") {
             while let Token::Word(word) = self.peek().clone() {
                 self.at += 1;
                 words.extend(braces::expand(argument(word))?);
             }
+            head = self.written(start);
             if !self.eat(";") && *self.peek() != Token::Newline {
                 return Err(unexpected(self.peek()));
             }
@@ -764,7 +767,7 @@ impl<'a> Parser<'a, '_> {
             self.eat(";");
             words.push(Word(vec![Part::Variable { parameter: Box::new(Parameter::named("@".into())), quoted: true }]));
         }
-        Ok(Body::For { name, words, body: self.for_body()? })
+        Ok(Body::For { name, words, body: self.for_body()?, head })
     }
 
     fn for_body(&mut self) -> Result<List, Error> {
@@ -774,15 +777,17 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn case(&mut self) -> Result<Body, Error> {
+        let start = self.tokens[self.at - 1].1;
         let Token::Word(word) = self.peek().clone() else { return Err(unexpected(self.peek())) };
         self.at += 1;
         self.skip_newlines();
+        let head = self.written(start) + " in";
         self.expect("in")?;
         let mut arms = Vec::new();
         loop {
             self.skip_newlines();
             if self.keyword("esac") {
-                return Ok(Body::Case { word, arms });
+                return Ok(Body::Case { word, arms, head });
             }
             self.eat("(");
             let mut patterns = Vec::new();
@@ -802,7 +807,7 @@ impl<'a> Parser<'a, '_> {
             arms.push(Arm { patterns, body, next: next.map_or(Next::Leave, |(_, next)| next) });
             if next.is_none() {
                 self.expect("esac")?;
-                return Ok(Body::Case { word, arms });
+                return Ok(Body::Case { word, arms, head });
             }
         }
     }

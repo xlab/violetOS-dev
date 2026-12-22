@@ -7,11 +7,12 @@ pub mod variables;
 
 use crate::builtins;
 use crate::bytes::{decode, encode, from_os, to_os};
-use crate::parse::escape::quote;
+use crate::parse::escape::quoted_if_needed;
+use crate::glob::{self, characters};
 use crate::history::History;
 use crate::phone;
 use crate::job::{Job, Process, Trapped, know, new_number};
-use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Script, Simple, TOO_DEEP, Target, Value, Word, parse_begun};
+use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Script, Simple, TOO_DEEP, Target, Value, Word, parse_begun, unquoted};
 use crate::stack;
 use crate::standalone::Request;
 use crate::streams::{End, Input, Output, Streams, descriptor, pipe, read_line};
@@ -409,6 +410,8 @@ pub struct Shell {
     pub born: SystemTime,
     /// `exec -a`: what the program that starts next is told that it is called.
     pub called: Option<String>,
+    /// Texts and `$(...)` that run within one another: `eval`, a file, a trap. `set -x` shows how many.
+    pub nested: usize,
     /// What `<(...)` wrote for the commands that run now.
     files: Vec<PathBuf>,
     family: Family,
@@ -454,6 +457,7 @@ impl Shell {
             started: Instant::now(),
             born: SystemTime::now(),
             called: None,
+            nested: 0,
             files: Vec::new(),
             family: Family::default(),
             processes: vec![std::process::id() as i32],
@@ -545,7 +549,7 @@ impl Shell {
 
     /// A subshell for a part of a command.
     pub fn aside(&self) -> Shell {
-        Shell { place: Place::Aside, ..self.clone() }
+        Shell { place: Place::Aside, nested: self.nested + 1, ..self.clone() }
     }
 
     /// Whether a background job has nothing to do any more after the command that runs now.
@@ -659,6 +663,22 @@ impl Shell {
         let _ = io.err.write(&encode(&format!("{text}\n")), None);
     }
 
+    /// `set -x`: what runs now, after `$PS4`, whose first character stands there once for each text around it.
+    pub fn trace(&mut self, text: &str, io: &Streams) {
+        let mut start = self.get("PS4").unwrap_or_default().to_string();
+        if start.contains(['$', '`']) && let Ok((word, _)) = unquoted(&start) {
+            // On a copy, that is not traced itself and changes nothing here.
+            let mut shell = self.aside();
+            shell.options.xtrace = false;
+            start = shell.text(&word, io).unwrap_or(start);
+        }
+        let first = start.chars().next().map_or(String::new(), |c| c.to_string());
+        let line = format!("{}{start}{text}\n", first.repeat(self.nested.saturating_sub(1)));
+        let other = self.get("BASH_XTRACEFD").and_then(|fd| io.get(fd.parse().ok()?).ok());
+        let to = if let Some(End::Output(output)) = &other { output } else { &io.err };
+        let _ = to.write(&encode(&line), None);
+    }
+
     /// Runs a script's text, or a line that is known to be whole, and ends the shell.
     pub fn run_text(&mut self, text: &str, io: &mut Streams) -> i32 {
         self.include(text, io);
@@ -668,6 +688,7 @@ impl Shell {
     /// Runs a script's text as part of this shell, each line before the next one is read.
     pub fn include(&mut self, text: &str, io: &mut Streams) -> i32 {
         let line = self.line;
+        self.nested += 1;
         let text: Vec<char> = text.chars().collect();
         let mut script = Script::new(&text);
         let mut status = 0;
@@ -687,6 +708,7 @@ impl Shell {
                 }
             }
         }
+        self.nested -= 1;
         (self.line, self.status) = (line, io.job.cancelled_status().unwrap_or(status));
         self.status
     }
@@ -694,6 +716,7 @@ impl Shell {
     /// Runs the commands that the input holds, each line as soon as it is whole: what follows is for whoever reads next,
     /// and that may be one of the commands.
     pub fn run_input(&mut self, io: &mut Streams) -> i32 {
+        self.nested = 1;
         let (mut text, mut line, mut next) = (String::new(), 1, 1);
         // Else a long function would be parsed again for each of its lines.
         let mut missing = Missing::Anything;
@@ -1036,23 +1059,34 @@ impl Shell {
                 self.repeat(body, io, |shell, io| Ok((shell.guard(true, |shell| shell.run(&test.0, io)) == 0) != *until))?
             }
             // A reference goes from one variable to the next.
-            Body::For { name, words, body } => {
+            Body::For { name, words, body, head } => {
                 let mut values = self.words(words, io)?.into_iter();
-                self.repeat(body, io, |shell, _| values.next().map(|value| shell.assign(name, None, value)).transpose().map(|next| next.is_some()))?
+                self.repeat(body, io, |shell, io| {
+                    let Some(value) = values.next() else { return Ok(false) };
+                    if shell.options.xtrace {
+                        shell.trace(head, io);
+                    }
+                    shell.assign(name, None, value).map(|()| true)
+                })?
             }
             Body::Count { start, test, step, body } => {
-                self.sum(start, io)?;
+                self.command_sum(start, io)?;
                 let mut first = true;
                 self.repeat(body, io, |shell, io| {
                     if !std::mem::take(&mut first) {
-                        shell.sum(step, io)?;
+                        shell.command_sum(step, io)?;
                     }
-                    Ok(shell.sum(test, io)? != 0)
+                    Ok(shell.command_sum(test, io)? != 0)
                 })?
             }
-            Body::Case { word, arms } => self.case(word, arms, io)?,
+            Body::Case { word, arms, head } => {
+                if self.options.xtrace {
+                    self.trace(head, io);
+                }
+                self.case(word, arms, io)?
+            }
             Body::Condition(condition) => self.condition(condition, io)?,
-            Body::Sum(expression) => match self.sum(expression, io) {
+            Body::Sum(expression) => match self.command_sum(expression, io) {
                 Ok(value) => (value == 0) as i32,
                 Err(error) => {
                     self.complain(io, &error);
@@ -1064,6 +1098,15 @@ impl Shell {
                 0
             }
         })
+    }
+
+    /// The sum of a `(( ))`.
+    fn command_sum(&mut self, expression: &Word, io: &Streams) -> Result<i64, String> {
+        let text = self.text(expression, io)?;
+        if self.options.xtrace && !text.is_empty() {
+            self.trace(&format!("(( {} ))", text.trim()), io);
+        }
+        sum::evaluate(&text, self)
     }
 
     fn repeat(&mut self, body: &List, io: &mut Streams, more: impl FnMut(&mut Shell, &mut Streams) -> Result<bool, String>) -> Result<i32, String> {
@@ -1100,11 +1143,11 @@ impl Shell {
     }
 
     fn case(&mut self, word: &Word, arms: &[Arm], io: &mut Streams) -> Result<i32, String> {
-        let text = self.text(word, io)?;
+        let text = characters(&self.text(word, io)?);
         let (mut status, mut run) = (0, false);
         for arm in arms {
             for pattern in &arm.patterns {
-                run = run || self.fits(pattern, &text, io)?;
+                run = run || glob::matches_as(&self.pattern(pattern, io)?, &text, self.options.nocasematch);
             }
             if run {
                 status = self.run(&arm.body.0, io);
@@ -1147,9 +1190,9 @@ impl Shell {
             arrays.push((name, self.elements(values, named, io)?));
         }
         // To where the shell writes, not the command: `$(command 2>&1)` is without it.
-        let trace = |shell: &Shell, io: &Streams| {
+        let trace = |shell: &mut Shell, io: &Streams| {
             if shell.options.xtrace {
-                shell.complain(io, &format!("+ {}", words.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" ")));
+                shell.trace(&words.iter().map(|word| quoted_if_needed(word)).collect::<Vec<_>>().join(" "), io);
             }
         };
         let mut redirected = None;
@@ -1193,6 +1236,9 @@ impl Shell {
         self.put_back(hidden);
         for (name, values) in arrays {
             let (name, _) = self.meant(name)?;
+            if self.options.xtrace {
+                self.trace(&format!("{name}={}", written(&values)), outer);
+            }
             self.set_elements(&name, false, values)?;
         }
         Ok(status)
@@ -1201,20 +1247,26 @@ impl Shell {
     fn give(&mut self, assignment: &Assignment, io: &Streams) -> Result<(), String> {
         let Assignment { name, index, append, value } = assignment;
         let (name, element) = self.meant(name)?;
+        let equals = if *append { "+=" } else { "=" };
         let key = index.as_ref().map(|index| self.key_of(&name, index, io)).transpose()?.or(element);
         match value {
             Value::Array(words) => {
                 let elements = self.elements(words, self.is_named(&name), io)?;
+                if self.options.xtrace {
+                    self.trace(&format!("{name}{equals}{}", written(&elements)), io);
+                }
                 self.check(&name)?;
                 self.set_elements(&name, *append, elements)
             }
             Value::Text(word) => {
                 let mut value = self.text(word, io)?;
+                if self.options.xtrace {
+                    let index = key.as_ref().map_or(String::new(), |key| format!("[{key}]"));
+                    let value = if value.is_empty() { String::new() } else { quoted_if_needed(&value) };
+                    self.trace(&format!("{name}{index}{equals}{value}"), io);
+                }
                 if *append {
                     value = self.appended(&name, key.as_ref(), value);
-                }
-                if self.options.xtrace {
-                    self.complain(io, &format!("+ {name}={}", quote(&value)));
                 }
                 self.assign(&name, key, value)
             }
@@ -1466,7 +1518,7 @@ impl Shell {
             return Err(self.fatal(TOO_DEEP.into()));
         }
         let (reader, writer) = pipe().map_err(|error| why(&error))?;
-        let (mut shell, list) = (Shell { place: Place::Aside, ..self.apart() }, list.clone());
+        let (mut shell, list) = (Shell { depth: self.depth + 1, ..self.aside() }, list.clone());
         let mut streams = Streams { out: Output::File(Arc::new(writer)), ..io.clone() };
         let run = move || {
             shell.run(&list.0, &mut streams);
@@ -1475,6 +1527,15 @@ impl Shell {
         stack::spawn(run).map_err(|error| why(&error))?;
         Ok(reader)
     }
+}
+
+/// `( )` with what an array is given.
+fn written(elements: &Elements) -> String {
+    let word = |(index, value): &(Option<String>, String)| {
+        let index = index.as_ref().map_or(String::new(), |index| format!("[{}]=", quoted_if_needed(index)));
+        index + &quoted_if_needed(value)
+    };
+    format!("({})", elements.iter().map(word).collect::<Vec<_>>().join(" "))
 }
 
 /// The command that a program's path stands for: `/usr/bin/env` is `env`. The phone keeps no such files.
@@ -1897,9 +1958,13 @@ mod tests {
     #[test]
     fn traces() {
         check("traces", &[
-            ("set -x; v=$(echo a 2>&1); echo $v b > f 2>&1; set +x; cat f", 0, "a b\n+ echo a\n+ v=a\n+ echo a b\n+ set +x\n"),
+            ("set -x; v=$(echo a 2>&1); echo $v b > f 2>&1; set +x; cat f", 0, "a b\n++ echo a\n+ v=a\n+ echo a b\n+ set +x\n"),
             ("set -x; f() { echo in; }; f 2> /dev/null; x=1 echo c 2> /dev/null; echo > no/where; set +x", 0,
              "in\nc\n+ f\n+ x=1\n+ echo c\n+ echo\nno/where: No such file or directory\n+ set +x\n"),
+            ("v='a b'; set -x; for i in $v ''; do :; done; case $v in x) ;; esac; [[ ! $v == 'a*' && -z '' ]]; ((v = 1 + 1)); for ((; v < 3; v++)); do break; done; { set +x; } 2> /dev/null", 0,
+                "+ for i in $v ''\n+ :\n+ for i in $v ''\n+ :\n+ for i in $v ''\n+ :\n+ case $v in\n+ [[ ! a b == a\\* ]]\n+ [[ -z '' ]]\n+ (( v = 1 + 1 ))\n+ (( v < 3 ))\n+ break\n"),
+            ("exec 5> f; (BASH_XTRACEFD=5 PS4='>$(echo l) $v: ' v='1 2'; set -x; eval 'eval :' a; a=(x $v); a[0]+=\"it's\"; w= y=a,b); cat f", 0,
+                ">l 1 2: eval 'eval :' a\n>>l 1 2: eval : a\n>>>l 1 2: : a\n>l 1 2: a=(x 1 2)\n>l 1 2: a[0]+='it'\\''s'\n>l 1 2: w=\n>l 1 2: y=a,b\n"),
             ("x=1; x=2 echo a > f$x; ls f?; x=$(echo err >&2) echo b 2> /dev/null", 0, "f1\nb\nerr\n"),
         ]);
     }

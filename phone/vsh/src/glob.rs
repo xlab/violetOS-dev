@@ -17,6 +17,11 @@ pub fn plain(text: &str) -> Pattern {
     text.chars().map(|c| (c, false)).collect()
 }
 
+/// As text, with a `\` before what is quoted and would mean something else.
+pub fn written(pattern: &[(char, bool)]) -> String {
+    pattern.iter().flat_map(|&(c, quoted)| (quoted && "*?[]\\".contains(c)).then_some('\\').into_iter().chain([c])).collect()
+}
+
 /// `[[:space:]]` in a pattern, `[:space:]` for `tr`.
 #[allow(clippy::type_complexity)]
 pub const CLASSES: [(&str, fn(&char) -> bool); 12] = [

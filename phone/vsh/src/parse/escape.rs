@@ -107,6 +107,12 @@ pub fn always_quoted(text: &str) -> String {
     if text.chars().any(|c| c.is_control()) { quote(text) } else { in_quotes(text) }
 }
 
+/// The same only where quotes are needed, as `set -x` shows it.
+pub fn quoted_if_needed(text: &str) -> String {
+    let plain = text.replace(',', "");
+    if !plain.is_empty() && quote(&plain) == plain { text.into() } else { always_quoted(text) }
+}
+
 /// The same in `' '`, which reads better.
 pub fn in_quotes(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
