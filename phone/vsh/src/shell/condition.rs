@@ -10,11 +10,18 @@ use crate::shell::sum;
 use std::ffi::CString;
 
 impl Shell {
-    pub fn condition(&mut self, condition: &Condition, io: &Streams) -> Result<bool, String> {
-        Ok(match condition {
-            Condition::Not(inner) => !self.condition(inner, io)?,
-            Condition::Both(left, right) => self.condition(left, io)? && self.condition(right, io)?,
-            Condition::Either(left, right) => self.condition(left, io)? || self.condition(right, io)?,
+    /// 0 for yes, 1 for no. A mistake in a number or a regular expression is no, one in a word is an error.
+    pub fn condition(&mut self, condition: &Condition, io: &Streams) -> Result<i32, String> {
+        let yes = match condition {
+            Condition::Not(inner) => self.condition(inner, io)? != 0,
+            Condition::Both(left, right) => match self.condition(left, io)? {
+                0 => return self.condition(right, io),
+                no => return Ok(no),
+            },
+            Condition::Either(left, right) => match self.condition(left, io)? {
+                0 => true,
+                _ => return self.condition(right, io),
+            },
             Condition::Word(operator, word) => {
                 let text = self.text(word, io)?;
                 test_word(self, io, operator, &text)
@@ -22,28 +29,43 @@ impl Shell {
             Condition::Words(left, operator, right) => {
                 let left = self.text(left, io)?;
                 match operator.as_str() {
-                    "=~" => self.matches_regex(&left, right, io)?,
+                    "=~" => return self.matches_regex(&left, right, io),
                     "=" | "==" => glob::matches(&self.pattern(right, io)?, &characters(&left)),
                     "!=" => !glob::matches(&self.pattern(right, io)?, &characters(&left)),
                     _ => {
                         let right = self.text(right, io)?;
-                        test_words(self, &left, operator, &right, sum::evaluate)?
+                        match test_words(self, &left, operator, &right, sum::evaluate) {
+                            Ok(yes) => yes,
+                            // `set -u` ends the shell.
+                            Err(what) if self.leave.is_some() => return Err(what),
+                            Err(what) => {
+                                self.complain(io, &what);
+                                false
+                            }
+                        }
                     }
                 }
             }
-        })
+        };
+        Ok(!yes as i32)
     }
 
-    /// Quoted text stands for itself. `BASH_REMATCH` gets the match and its groups.
-    fn matches_regex(&mut self, text: &str, pattern: &Word, io: &Streams) -> Result<bool, String> {
+    /// Quoted text stands for itself. `BASH_REMATCH` gets the match and its groups. 2: it is no regular expression.
+    fn matches_regex(&mut self, text: &str, pattern: &Word, io: &Streams) -> Result<i32, String> {
         let mut regex = String::new();
         self.pieces(pattern, io, &mut |text, quoted| regex += &if quoted { literal(text) } else { text.into() })?;
-        let regex = Regex::new(&regex, true, false).map_err(|error| error.to_string())?;
+        let regex = match Regex::new(&regex, true, false) {
+            Ok(regex) => regex,
+            Err(error) => {
+                self.complain(io, &error.to_string());
+                return Ok(2);
+            }
+        };
         let text = CString::new(encode(&text.replace('\0', ""))).unwrap();
         let groups = regex.groups(&text);
         let group = |group: Option<(usize, usize)>| group.map_or(String::new(), |(start, end)| decode(&text.as_bytes()[start..end]));
         let found = !groups.is_empty();
         self.set_array("BASH_REMATCH", groups.into_iter().map(group).collect());
-        Ok(found)
+        Ok(!found as i32)
     }
 }

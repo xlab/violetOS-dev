@@ -312,6 +312,8 @@ pub struct Shell {
     pub loops: usize,
     /// Somebody looks at the status, as `if` does: a failure does not end the shell.
     guarded: bool,
+    /// A redirect of a loop, `if` or `{ }` failed, so that nothing in it has run.
+    unopened: bool,
     place: Place,
     /// The threads that this one comes from.
     depth: usize,
@@ -358,6 +360,7 @@ impl Shell {
             sources: Vec::new(),
             loops: 0,
             guarded: false,
+            unopened: false,
             place: Place::Aside,
             depth: 0,
             line: 1,
@@ -767,15 +770,16 @@ impl Shell {
         if pipeline.stages.len() == 1 {
             self.statuses = vec![status];
         }
-        self.status = status;
+        self.status = if pipeline.negate { (status == 0) as i32 } else { status };
         if pipeline.timed {
             self.complain(io, &format!("{:.3} s", started.elapsed().as_secs_f64()));
         }
+        let unopened = std::mem::take(&mut self.unopened);
         if pipeline.negate {
-            return (status == 0) as i32;
+            return self.status;
         }
         // What failed inside these was looked at there already.
-        let looked_at = |body: &Body| !matches!(body, Body::Simple(_) | Body::Subshell(_) | Body::Condition(_) | Body::Sum(_));
+        let looked_at = |body: &Body| !unopened && !matches!(body, Body::Simple(_) | Body::Subshell(_) | Body::Condition(_) | Body::Sum(_));
         if status == 0 || self.guarded || self.leave.is_some() || io.job.is_cancelled() || matches!(pipeline.stages.as_slice(), [one] if looked_at(&one.body)) {
             return status;
         }
@@ -852,6 +856,7 @@ impl Shell {
                 }
                 Err(error) => {
                     self.complain(io, &error);
+                    self.unopened = true;
                     Ok(1)
                 }
             },
@@ -906,7 +911,7 @@ impl Shell {
                 })?
             }
             Body::Case { word, arms } => self.case(word, arms, io)?,
-            Body::Condition(condition) => !self.condition(condition, io)? as i32,
+            Body::Condition(condition) => self.condition(condition, io)?,
             Body::Sum(expression) => match self.sum(expression, io) {
                 Ok(value) => (value == 0) as i32,
                 Err(error) => {
@@ -1384,7 +1389,7 @@ mod tests {
     #[test]
     fn control() {
         check("control", &[
-            ("true && echo a || echo b; false && echo c || echo d; ! true || echo e", 0, "a\nd\ne\n"),
+            ("true && echo a || echo b; false && echo c || echo d; ! true || echo e $?; ! false && echo f $?", 0, "a\nd\ne 1\nf 0\n"),
             ("if false; then echo 1; elif true; then echo 2; else echo 3; fi", 0, "2\n"),
             ("for i in 1 2 3 4; do [ $i = 2 ] && continue; [ $i = 4 ] && break; echo $i; done; echo end", 0, "1\n3\nend\n"),
             ("for i in a b; do for j in 1 2; do echo $i$j; break 2; done; done; echo $i", 0, "a1\na\n"),
@@ -1394,6 +1399,27 @@ mod tests {
             ("(exit 3); echo $?; (exit 4) || echo no", 0, "3\nno\n"),
             ("f() { f; }; f", 1, "too many commands within commands\n"),
             ("exit 5; echo not reached", 5, ""),
+        ]);
+    }
+
+    /// A mistake in a test is no answer but no; a mistake in a word ends the line.
+    #[test]
+    fn mistakes_in_tests() {
+        check("mistakes", &[
+            ("n=$'0\\n0'; if [[ $n -gt 0 ]]; then echo yes; else echo no; fi; [[ ! 1 -eq 1/0 ]] && echo not", 0, "no\nnot\n0\n0: unexpected 0\n1/0: division by zero\n"),
+            ("r='('; { [[ x =~ $r ]]; echo $?; [[ ! x =~ $r || a ]]; echo $?; [[ a && x =~ $r ]]; echo $?; } 2> /dev/null", 0, "2\n0\n2\n"),
+            ("[[ $((1/0)) = 0 ]]; echo no", 1, "1/0: division by zero\n"),
+            ("set -u; [[ nope -eq 0 ]]; echo no", 1, "nope: unbound variable\n"),
+        ]);
+    }
+
+    /// Nobody has looked yet at what fails before a loop or a group begins.
+    #[test]
+    fn redirects_of_groups() {
+        check("groups", &[
+            ("trap 'echo err' ERR; { { echo a; } > no/x; }; for i in 1; do :; done > no/x; { echo a; } > no/x || echo or; trap - ERR", 0,
+                &["err\nerr\nor\n", &"no/x: No such file or directory\n".repeat(3)].concat()),
+            ("(set -e; while read x; do :; done < none; echo no); echo $?", 0, "1\nnone: No such file or directory\n"),
         ]);
     }
 
