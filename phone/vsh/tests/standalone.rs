@@ -40,6 +40,13 @@ fn a_script_from_a_file_or_from_the_input() {
 }
 
 #[test]
+fn it_ends_when_nobody_reads_what_it_writes() {
+    let mut child = shell(&["-c", "while true; do echo a; done"]).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(141));
+}
+
+#[test]
 fn what_it_does_not_understand() {
     assert_eq!(run(&["-c"], "").0, 2);
     assert_eq!(run(&["--wrong"], "").0, 2);

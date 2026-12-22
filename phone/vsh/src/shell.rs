@@ -183,16 +183,18 @@ pub struct Call {
     hidden: Hidden,
 }
 
-/// The commands of `trap`. A subshell has none of its parent's.
+/// The commands of `trap`. A subshell has none of its parent's, but takes no notice of the same signals.
 #[derive(Default)]
 pub struct Traps {
     pub exit: Option<String>,
     pub error: Option<String>,
+    /// `trap '' PIPE`: writing where nobody reads any more is an error, not the end.
+    pub pipe: bool,
 }
 
 impl Clone for Traps {
     fn clone(&self) -> Traps {
-        Traps::default()
+        Traps { pipe: self.pipe, ..Traps::default() }
     }
 }
 
@@ -204,6 +206,8 @@ pub struct Shell {
     pub functions: BTreeMap<String, Arc<Function>>,
     pub aliases: Aliases,
     pub options: Options,
+    /// Somebody types the commands.
+    pub interactive: bool,
     pub traps: Traps,
     /// `$0`, `$1` ...
     pub arguments: Vec<String>,
@@ -250,6 +254,7 @@ impl Shell {
             functions: BTreeMap::new(),
             aliases: Aliases::from([("ll".into(), "ls -l".into()), ("la".into(), "ls -la".into())]),
             options: Options::default(),
+            interactive: false,
             traps: Traps::default(),
             arguments: vec!["vsh".into()],
             status: 0,
@@ -290,8 +295,13 @@ impl Shell {
         if let Some(path) = self.variables.get("PATH") {
             shell.variables.insert("PATH".into(), path.clone());
         }
-        (shell.cwd, shell.depth, shell.background) = (self.cwd.clone(), self.depth, self.background.clone());
+        (shell.cwd, shell.depth, shell.background, shell.traps) = (self.cwd.clone(), self.depth, self.background.clone(), self.traps.clone());
         shell
+    }
+
+    /// The one that reads what is typed. What ends another shell ends only a line of it.
+    pub fn is_typed_into(&self) -> bool {
+        self.interactive && self.family.0.len() == 1
     }
 
     /// Absolute: the process has one working directory for every pane, so nothing relies on it. An empty name stays
@@ -1042,6 +1052,19 @@ mod tests {
             ("cat <<E | tr a-z A-Z\nhi $(echo you)\nE", 0, "HI YOU\n"),
             ("echo x > no/where; echo $?", 0, "1\nno/where: No such file or directory\n"),
             ("nosuch; echo $?", 0, "127\nnosuch: not found\n"),
+        ]);
+    }
+
+    /// As by SIGPIPE: the shell that writes ends, but only that one, and not because of a program.
+    #[test]
+    fn writing_where_nobody_reads() {
+        check("pipe", &[
+            ("while true; do echo a; done | head -n 1; echo ${PIPESTATUS[0]}", 0, "a\n141\n"),
+            ("{ (while true; do printf a; done); echo in $? >&2; } | head -c 1; echo; echo out", 0, "a\nout\nin 141\n"),
+            ("{ trap 'echo end >&2' EXIT; while true; do echo a; done; } | true; echo out", 0, "out\nend\n"),
+            ("{ seq 100000; echo in $? >&2; } | true; { sleep 0.1; /bin/echo a; echo in >&2; } | true; echo out", 0, "out\nin 141\nin\n"),
+            ("{ trap '' PIPE; while echo a; do :; done; (echo a); echo in $? >&2; } | true; echo out", 0, "out\necho: Broken pipe\necho: Broken pipe\nin 1\n"),
+            ("{ sh -c 'while true; do echo a; done'; echo in $? >&2; } | true", 0, "in 141\n"),
         ]);
     }
 

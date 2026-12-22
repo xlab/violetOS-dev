@@ -419,8 +419,9 @@ fn trap(call: &mut Call) -> io::Result<i32> {
         match name.trim_start_matches("SIG") {
             "EXIT" | "0" => call.shell.traps.exit = commands.clone(),
             "ERR" => call.shell.traps.error = commands.clone(),
+            "PIPE" => call.shell.traps.pipe = commands.is_some(),
             // The phone gives a program no signal that a script could wait for.
-            signal if super::session::signal_number(signal).is_some() || matches!(signal, "PIPE" | "WINCH" | "TSTP" | "CONT") => {}
+            signal if super::session::signal_number(signal).is_some() || matches!(signal, "WINCH" | "TSTP" | "CONT") => {}
             "DEBUG" | "RETURN" if commands.is_none() => {}
             _ => return Err(usage(&format!("no signal {name}"))),
         }

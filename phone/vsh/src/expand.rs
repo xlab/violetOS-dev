@@ -190,7 +190,7 @@ impl Shell {
 
     /// An error that ends the shell; only the line where somebody types.
     pub fn fatal(&mut self, what: String) -> String {
-        if self.tty.unattended {
+        if !self.is_typed_into() {
             self.leave = Some(Leave::Exit(1));
         }
         what

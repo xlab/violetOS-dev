@@ -224,7 +224,7 @@ impl Shell {
             "$" => std::process::id().to_string(),
             "#" => (self.arguments.len() - 1).to_string(),
             "!" => return self.last_job.as_ref().map(Background::name),
-            "-" => self.options.letters(!self.tty.unattended),
+            "-" => self.options.letters(self.interactive),
             "PPID" => unsafe { libc::getppid() }.to_string(),
             "UID" | "EUID" => unsafe { libc::getuid() }.to_string(),
             "OSTYPE" => "linux".into(),

@@ -18,7 +18,7 @@ pub use regex::{Regex, literal};
 pub use test::{BINARY_TESTS, is_unary_test, test_word, test_words};
 
 use crate::job::cancelled;
-use crate::shell::{Shell, why};
+use crate::shell::{Leave, Shell, why};
 use crate::streams::{Input, Reader, Streams, Writer};
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 
@@ -45,6 +45,12 @@ pub fn names() -> impl Iterator<Item = &'static str> {
     GROUPS.iter().flat_map(|(_, group)| group.iter()).map(|builtin| builtin.name)
 }
 
+/// Whether bash runs it inside itself too, and not as a program.
+fn is_of_the_shell(name: &str) -> bool {
+    let programs = ["env", "sh", "which", "sleep", "date", "uname", "hostname", "uptime", "id", "clear", "reset"];
+    session::BUILTINS.iter().chain(script::BUILTINS).any(|builtin| builtin.name == name) && !programs.contains(&name)
+}
+
 /// One run of a built-in.
 pub struct Call<'a> {
     pub shell: &'a mut Shell,
@@ -67,8 +73,13 @@ pub fn run(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &
     let status = match result {
         _ if call.io.job.is_cancelled() => call.io.job.cancelled_status().unwrap_or(0),
         Ok(status) => status.max(call.failed as i32),
-        // Whoever read this has gone: nothing to say, as SIGPIPE would.
-        Err(error) if error.kind() == ErrorKind::BrokenPipe => 128 + libc::SIGPIPE,
+        // Whoever read this has gone: SIGPIPE says nothing, and ends a program or the shell itself.
+        Err(error) if error.kind() == ErrorKind::BrokenPipe && !call.shell.traps.pipe => {
+            if is_of_the_shell(builtin.name) && !call.shell.is_typed_into() {
+                call.shell.leave = Some(Leave::Exit(128 + libc::SIGPIPE));
+            }
+            128 + libc::SIGPIPE
+        }
         Err(error) => {
             call.complain(&why(&error));
             1
