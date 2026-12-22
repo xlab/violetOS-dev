@@ -151,6 +151,11 @@ impl Shell {
             }
         }
         let typing = typing.map(|(tty, reader, writer)| Typing::start(name, console, tty, &io.job, reader, writer)).transpose()?;
+        signals::settle();
+        if let Some(status) = io.job.ended_status() {
+            typing.into_iter().for_each(Typing::stop);
+            return Ok(status);
+        }
         let child = spawn(&mut command, &self.cwd);
         // Our ends of the pipes go with it: the program's must be the last.
         drop(command);
@@ -162,7 +167,8 @@ impl Shell {
             }
         };
         let pid = child.id() as i32;
-        io.job.add(pid);
+        signals::settle();
+        let was_interrupted = io.job.add(pid);
         // From here on it needs this process no more, unless something comes after it.
         let free = self.is_last().then(|| io.job.busy(-1));
         match free {
@@ -171,8 +177,11 @@ impl Shell {
         }
 
         let status = child.wait();
+        // Only a ^C that came while it ran can be one that it took.
+        let interrupts = |job: &Job| (signals::interrupts(), !signals::is_on() && job.has(libc::SIGINT));
+        let taken = interrupts(&io.job);
         io.job.remove(pid);
-        signals::after(status.as_ref().ok().and_then(ExitStatus::signal), &io.job);
+        signals::after(pid, status.as_ref().ok().and_then(ExitStatus::signal), &io.job);
         if let Some(typing) = typing {
             typing.stop();
         }
@@ -188,7 +197,7 @@ impl Shell {
             self.complain(io, &format!("{name}: closed by the phone, which needed its app slot or its memory"));
         }
         if status.code().is_some() {
-            io.job.resume();
+            if was_interrupted || interrupts(&io.job) != taken { io.job.answer() } else { io.job.resume() }
         }
         Ok(code)
     }
@@ -207,13 +216,15 @@ impl Shell {
         command
     }
 
-    /// `exec`: puts a program in the place of this process, so that signals and whoever waits for it find that. Only
-    /// comes back when it cannot be done, as in a pane, where the process is not of this shell alone.
-    pub fn become_program(&self, words: &[String], io: &Streams) {
+    /// Whether nothing but the command that ends this shell needs this process. In a pane it is not of the shell alone.
+    pub fn is_free(&self, io: &Streams) -> bool {
         let is_needed = || self.background.lock().unwrap().iter().any(|background| background.job.is_busy());
-        if !signals::is_on() || !self.is_the_process() || !self.files.is_empty() || io.job.root().is_busy() || is_needed() {
-            return;
-        }
+        signals::is_on() && self.is_the_process() && self.files.is_empty() && !io.job.root().is_busy() && !is_needed()
+    }
+
+    /// `exec`: puts a program in the place of this process, so that signals and whoever waits for it find that. Only
+    /// comes back when it cannot be done.
+    pub fn become_program(&self, words: &[String], io: &Streams) {
         let (Ok(Found::Program(path, before)), Input::File(input), Output::File(out), Output::File(err)) = (self.find(&words[0]), &io.input, &io.out, &io.err) else {
             return;
         };
@@ -222,7 +233,8 @@ impl Shell {
             && std::env::set_current_dir(&self.cwd).is_ok()
         {
             let mut command = self.command_of(&path, self.called.as_deref(), &[&before[..], &words[1..]].concat());
-            let _ = command.stdin(input).stdout(out).stderr(err).exec();
+            command.stdin(input).stdout(out).stderr(err);
+            signals::give_up(&io.job, || command.exec());
             let _ = std::env::set_current_dir("/");
         }
     }

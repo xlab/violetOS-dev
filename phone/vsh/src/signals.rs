@@ -2,9 +2,10 @@
 //!
 //! Whoever stops a shell may mean its process alone, as `kill PID` and most languages do, or may signal its group or
 //! everything it has started, and nobody tells the shell which. A program that has the signal already must not get it
-//! again: the second ^C ends many of them in the middle of tidying up. So the shell itself hears of a signal at once,
-//! and what it runs gets it only if it still runs a second later. Whatever is not in the middle of tidying up has ended
-//! by then if it got the signal itself. When a program does end of it, all have got it.
+//! again: the second ends many of them in the middle of tidying up. So the shell itself hears of a signal at once, and
+//! what it runs gets it only if it still runs a little later. Whatever is not in the middle of tidying up has ended by
+//! then if it got the signal itself. When a program does end of it, all have got it. ^C is always for all, and as in
+//! bash no program gets one from the shell.
 //!
 //! The handler may do little: it counts and writes to a pipe, and a thread does the rest. Until that has caught up no
 //! shell starts its next command (`settle`).
@@ -15,15 +16,19 @@ use crate::tty::Tty;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// What a program gets to tidy up before the signal is passed on to it.
+/// When the signal is passed on to a program: there is a trap, so what runs may come to its end,
 const LATER: Duration = Duration::from_secs(1);
+/// or there is none, and whoever ended the shell waits.
+const SOON: Duration = Duration::from_millis(300);
 /// A program that a signal ended may be heard of before the shell's own copy of that comes, by up to this.
-const COMING: Duration = Duration::from_millis(100);
+const COMING: Duration = Duration::from_millis(30);
+/// Who still sends signals after this does not want to wait for `trap ... EXIT` any more.
+const PATIENCE: Duration = Duration::from_secs(3);
 
 /// Without a trap the shell sees to these all the same: it ends what it runs and runs `trap ... EXIT` first.
 const CAUGHT: [i32; 7] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGUSR1, libc::SIGUSR2, libc::SIGALRM, libc::SIGTERM];
@@ -33,17 +38,29 @@ static WRITER: AtomicI32 = AtomicI32::new(-1);
 /// How many have come, and how many of them the shell has heard of.
 static COME: AtomicUsize = AtomicUsize::new(0);
 static HEARD: AtomicUsize = AtomicUsize::new(0);
-/// Those that came less than LATER ago.
+/// Those that were a ^C.
+static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
+/// Those that are not passed on yet.
 static STOPS: Mutex<Vec<Stop>> = Mutex::new(Vec::new());
+/// Which ones other processes have sent, as bits.
+static SENT: AtomicU64 = AtomicU64::new(0);
+/// Programs that `kill` in this shell has signalled: how they end says nothing about anybody else.
+static KILLED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
 struct Stop {
     signal: i32,
     /// It was the how manieth of all.
     count: usize,
-    came: Instant,
-    /// A program ended of it: the programs have got it themselves.
+    due: Instant,
+    /// The programs have got it themselves: one of them ended of it, or it is a ^C.
     shared: bool,
 }
+
+/// Who a signal is from, as far as the system says it.
+const UNKNOWN: u8 = 0;
+const PARENT: u8 = 1;
+const OTHER: u8 = 2;
+const ITSELF: u8 = 3;
 
 /// What this process does when the signal comes. Programs it starts take no notice of those that it ignores either.
 pub enum How {
@@ -53,9 +70,15 @@ pub enum How {
 }
 
 extern "C" fn caught(signal: i32, about: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    INTERRUPTS.fetch_add((signal == libc::SIGINT) as usize, SeqCst);
     COME.fetch_add(1, SeqCst);
-    let from_parent = unsafe { (*about).si_pid() == libc::getppid() };
-    unsafe { libc::write(WRITER.load(SeqCst), [signal as u8, from_parent as u8].as_ptr().cast(), 2) };
+    let sender = match unsafe { (*about).si_pid() } {
+        0 => UNKNOWN,
+        pid if pid == unsafe { libc::getppid() } => PARENT,
+        pid if pid == unsafe { libc::getpid() } => ITSELF,
+        _ => OTHER,
+    };
+    unsafe { libc::write(WRITER.load(SeqCst), [signal as u8, sender].as_ptr().cast(), 2) };
 }
 
 pub fn is_on() -> bool {
@@ -119,7 +142,39 @@ pub fn send(group: i32, signal: i32) -> io::Result<()> {
         thread::sleep(Duration::from_micros(200));
     }
     settle();
+    // To everything that it runs.
+    STOPS.lock().unwrap().iter_mut().filter(|stop| stop.signal == signal).for_each(|stop| stop.shared = true);
     Ok(())
+}
+
+/// The same for a process that the user has named.
+pub fn kill_one(pid: i32, signal: i32) -> io::Result<()> {
+    let mut killed = KILLED.lock().unwrap();
+    // Most are no programs of this shell, and nobody hears how they end.
+    if killed.len() == 64 {
+        killed.remove(0);
+    }
+    killed.push(pid);
+    drop(killed);
+    kill(pid, signal)
+}
+
+/// Whether another process has sent this one.
+pub fn is_from_outside(signal: i32) -> bool {
+    SENT.load(SeqCst) & 1 << signal != 0
+}
+
+/// Runs `exec`, which only comes back when it fails. A signal is for the program from now on, or ends this process as it
+/// would that. None if one came before.
+pub fn give_up<T>(job: &Job, exec: impl FnOnce() -> T) -> Option<T> {
+    let caught: Vec<i32> = CAUGHT.into_iter().filter(|signal| !matches!(action(*signal), libc::SIG_IGN | libc::SIG_DFL)).collect();
+    for &signal in &caught {
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+    settle();
+    let result = (!job.is_cancelled()).then(exec);
+    caught.iter().for_each(|&signal| when(signal, How::Told));
+    result
 }
 
 pub fn kill(pid: i32, signal: i32) -> io::Result<()> {
@@ -141,18 +196,21 @@ pub fn begin(job: &Arc<Job>, tty: &Arc<Tty>) -> Vec<i32> {
 }
 
 fn listen(mut reader: File, job: &Job, tty: &Tty) {
-    // The last of each that did not come from the parent, and the first one that ended the shell.
+    // The last of each that is from neither the parent nor nobody, and the first one that ended the shell.
     let (mut from_others, mut ending): (Vec<(i32, Instant)>, Option<Instant>) = (Vec::new(), None);
     loop {
-        let until = STOPS.lock().unwrap().first().map(|stop| stop.came + LATER);
+        let until = STOPS.lock().unwrap().iter().map(|stop| stop.due).min();
         let mut read = [0; 2];
         if arrives(&reader, until.unwrap_or(Instant::now() + Duration::from_secs(3600))) && reader.read_exact(&mut read).is_ok() {
-            let (signal, count, now) = (read[0] as i32, HEARD.load(SeqCst) + 1, Instant::now());
+            let (signal, sender, count, now) = (read[0] as i32, read[1], HEARD.load(SeqCst) + 1, Instant::now());
             from_others.retain(|(_, came)| now - *came < 2 * LATER);
             // The shell that runs this one has passed on what this one got itself.
-            let again = read[1] == 1 && from_others.iter().any(|(other, _)| *other == signal);
-            if read[1] == 0 {
+            let again = sender == PARENT && from_others.iter().any(|(other, _)| *other == signal);
+            if sender == OTHER {
                 from_others.push((signal, now));
+            }
+            if sender != ITSELF {
+                SENT.fetch_or(1 << signal, SeqCst);
             }
             let is_trapped = job.takes(signal);
             if job.ended_by().is_none() {
@@ -160,17 +218,18 @@ fn listen(mut reader: File, job: &Job, tty: &Tty) {
             }
             // As bash does it.
             if !again && (is_trapped || signal != libc::SIGQUIT) {
-                if !is_trapped && now - *ending.get_or_insert(now) >= LATER {
+                let for_all = signal == libc::SIGINT;
+                if !is_trapped && !for_all && now - *ending.get_or_insert(now) >= PATIENCE {
                     end_by(signal);
                 }
-                stop(signal, count, now, job);
+                stop(Stop { signal, count, due: now + if is_trapped { LATER } else { SOON }, shared: for_all }, job);
                 // Without a trap all that is in the shell ends with it.
-                if is_trapped { job.hear(signal, count, true) } else { job.hear_all(signal, count) }
+                if is_trapped && !for_all { job.hear(signal, count, true) } else { job.hear_all(signal, count) }
                 tty.wake();
             }
             HEARD.store(count, SeqCst);
         }
-        let over = STOPS.lock().unwrap().extract_if(.., |stop| stop.came.elapsed() >= LATER).collect::<Vec<_>>();
+        let over = STOPS.lock().unwrap().extract_if(.., |stop| stop.due <= Instant::now()).collect::<Vec<_>>();
         for stop in over {
             job.pass_on(stop.signal, stop.count, !stop.shared);
             tty.wake();
@@ -179,24 +238,24 @@ fn listen(mut reader: File, job: &Job, tty: &Tty) {
 }
 
 /// One that still waits for what runs is not put off by the next one.
-fn stop(signal: i32, count: usize, came: Instant, job: &Job) {
+fn stop(next: Stop, job: &Job) {
     let mut stops = STOPS.lock().unwrap();
-    if !job.has(signal) {
-        stops.retain(|stop| stop.signal != signal);
+    if !job.has(next.signal) {
+        stops.retain(|stop| stop.signal != next.signal);
     }
-    if !stops.iter().any(|stop| stop.signal == signal) {
-        stops.push(Stop { signal, count, came, shared: false });
+    if !stops.iter().any(|stop| stop.signal == next.signal) {
+        stops.push(next);
     }
+}
+
+/// How many ^C have come, heard of or not.
+pub fn interrupts() -> usize {
+    INTERRUPTS.load(SeqCst)
 }
 
 /// How many signals the shell has heard of.
 pub fn heard() -> usize {
     HEARD.load(SeqCst)
-}
-
-/// Whether what runs gets the signal later, if it still runs then.
-pub fn will_pass_on(signal: i32) -> bool {
-    STOPS.lock().unwrap().iter().any(|stop| stop.signal == signal && !stop.shared)
 }
 
 /// Waits until the shell knows of every signal that has come.
@@ -206,11 +265,12 @@ pub fn settle() {
     }
 }
 
-/// A program of `job` has ended, of `signal` or in its own way. When that signal came to this process too, whoever sent
-/// it has sent it to all: then it is also for the shell that ran the program, a subshell or a job in the background.
-pub fn after(signal: Option<i32>, job: &Job) {
+/// The program `pid` of `job` has ended, of `signal` or in its own way. When that signal came to this process too, whoever
+/// sent it has sent it to all: then it is also for the shell that ran the program, a subshell or a job in the background.
+pub fn after(pid: i32, signal: Option<i32>, job: &Job) {
     settle();
-    let Some(signal) = signal.filter(|signal| is_on() && CAUGHT.contains(signal)) else { return };
+    let was_killed = KILLED.lock().unwrap().extract_if(.., |killed| *killed == pid).count() > 0;
+    let Some(signal) = signal.filter(|signal| is_on() && !was_killed && CAUGHT.contains(signal)) else { return };
     let (until, came) = (Instant::now() + COMING, COME.load(SeqCst));
     let share = || {
         let mut stops = STOPS.lock().unwrap();

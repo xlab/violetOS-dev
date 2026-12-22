@@ -8,7 +8,7 @@ use crate::phone;
 use crate::pane::ending;
 use crate::parse::escape::in_quotes;
 use crate::job::{Job, Process, cancelled, known};
-use crate::shell::{Background, Frame, Leave, Shell, why};
+use crate::shell::{Background, Frame, Leave, Shell, stands_in, why};
 use crate::signals;
 use crate::standalone::{Request, Source};
 use crate::streams::Input;
@@ -16,7 +16,7 @@ use crate::tty::RESET_MODES;
 use std::ffi::CString;
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "help", usage: "[COMMAND]  this list", run: help },
@@ -209,7 +209,11 @@ fn env(call: &mut Call) -> io::Result<i32> {
                 Some((name, value)) => shell.export(name, value.into()),
                 None => {
                     call.out.flush()?;
-                    return Ok(shell.invoke_command(&call.args[call.args.len() - rest.len() - 1..], call.io));
+                    let command = &call.args[call.args.len() - rest.len() - 1..];
+                    if super::find(stands_in(arg)).is_none() && call.shell.is_last() && call.shell.is_free(call.io) {
+                        shell.become_program(command, call.io);
+                    }
+                    return Ok(shell.invoke_command(command, call.io));
                 }
             },
         }
@@ -448,10 +452,16 @@ fn sleep(call: &mut Call) -> io::Result<i32> {
     let time = time.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()).ok_or_else(|| unknown("needs a number of seconds"))?;
     // Nobody misses it when the shell ends before it, if nothing comes after it.
     let _free = call.shell.is_last().then(|| call.io.job.busy(-1));
-    match pause(call, time) {
-        // The trap was not to wait for it, but the program would not have failed: `while sleep 10` goes on. After ^C it does not.
-        Err(_) if call.io.job.check().is_ok() && !call.io.job.has(libc::SIGINT) => Ok(0),
-        result => result.map(|()| 0),
+    let started = Instant::now();
+    loop {
+        let result = pause(call, time.saturating_sub(started.elapsed()));
+        if result.is_ok() || !call.io.job.is_only_told() {
+            return result.map(|()| 0);
+        }
+        // The trap runs now, and the time passes on: `while sleep 10; do` is not over.
+        if call.shell.stops(call.io) {
+            return Ok(0);
+        }
     }
 }
 
@@ -814,10 +824,7 @@ fn send(call: &Call, target: &str, signal: i32) -> io::Result<()> {
             tty.wake();
             Ok(())
         }
-        Some(Process::Pane(tty)) if call.io.job.takes(signal) => {
-            tty.signal(signal);
-            Ok(())
-        }
+        Some(Process::Pane(tty)) if tty.tell(signal) => Ok(()),
         // It takes no notice of these, as bash does not when somebody types into it.
         Some(Process::Pane(_)) if matches!(signal, 0 | libc::SIGINT | libc::SIGQUIT | libc::SIGTERM | libc::SIGCHLD) => Ok(()),
         Some(Process::Pane(tty)) => {
@@ -830,7 +837,8 @@ fn send(call: &Call, target: &str, signal: i32) -> io::Result<()> {
                 signals::tell(&job, &call.shell.tty, signal);
                 Ok(())
             }
-            None => signals::kill(if group { -number } else { number }, signal),
+            None if group || signal == 0 => signals::kill(if group { -number } else { number }, signal),
+            None => signals::kill_one(number, signal),
         },
     }
 }
@@ -893,7 +901,7 @@ fn leave(call: &mut Call, how: fn(usize) -> Leave) -> io::Result<i32> {
 fn exit(call: &mut Call) -> io::Result<i32> {
     let usual = call.shell.status_before_traps();
     let status = call.args.first().map_or(Ok(usual), |arg| arg.parse().map_err(|_| usage(&format!("{arg} is not a number"))))?;
-    call.shell.leave = Some(Leave::Exit(status & 0xff));
+    (call.shell.leave, call.shell.exits) = (Some(Leave::Exit(status & 0xff)), true);
     Ok(status & 0xff)
 }
 

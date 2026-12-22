@@ -48,11 +48,28 @@ pub struct Trapped {
     pub ignored: u64,
     /// They end what runs now, but not the shell.
     pub handled: u64,
+    /// Those whose trap runs now: they do not come again meanwhile. That is for this shell, not for one it starts.
+    pub held: u64,
 }
 
 impl Trapped {
     pub fn add(set: &mut u64, signal: i32) {
         *set |= bit(signal);
+    }
+
+    /// What a shell in this one, or a job of it, begins with.
+    pub fn inherited(self) -> Trapped {
+        Trapped { ignored: self.ignored, ..Trapped::default() }
+    }
+
+    /// Whether there is a trap for the signal.
+    pub fn takes(self, signal: i32) -> bool {
+        (self.ignored | self.handled | self.held) & bit(signal) != 0
+    }
+
+    /// Whether that runs commands.
+    pub fn handles(self, signal: i32) -> bool {
+        self.handled & bit(signal) != 0
     }
 }
 
@@ -68,7 +85,8 @@ fn first(set: u64) -> Option<i32> {
 #[derive(Default)]
 struct State {
     trapped: Trapped,
-    pids: Vec<i32>,
+    /// Its programs, and the signals that the shell has sent each, as bits.
+    programs: Vec<(i32, u64)>,
     /// The shells in it.
     inner: Vec<Weak<Job>>,
     /// The program that is all there is to it, or None: it is more than that.
@@ -79,6 +97,18 @@ struct State {
     killed: bool,
     /// The first ^C since a program last wrote something.
     unanswered: Option<Instant>,
+}
+
+impl State {
+    /// To its programs. `again`: also to those that have got it from the shell before.
+    fn send(&mut self, signal: i32, again: bool) {
+        for (pid, sent) in &mut self.programs {
+            if again || *sent & bit(signal) == 0 {
+                *sent |= bit(signal);
+                let _ = kill(*pid, signal);
+            }
+        }
+    }
 }
 
 pub fn cancelled() -> io::Error {
@@ -163,7 +193,7 @@ impl Job {
     pub fn within(self: &Arc<Job>, number: i32) -> Arc<Job> {
         let job = Arc::new(Job::with(number, Some(self.clone())));
         let mut state = self.state.lock().unwrap();
-        job.trap(Trapped { handled: 0, ..state.trapped });
+        job.trap(state.trapped.inherited());
         job.pending.store(self.pending.load(SeqCst) & !state.trapped.handled, SeqCst);
         state.inner.retain(|job| job.strong_count() > 0);
         state.inner.push(Arc::downgrade(&job));
@@ -238,6 +268,13 @@ impl Job {
         }
     }
 
+    /// Whether all that came are signals which say something to a shell that has a trap for them, and stop nothing.
+    pub fn is_only_told(&self) -> bool {
+        let told = [libc::SIGHUP, libc::SIGUSR1, libc::SIGUSR2, libc::SIGALRM].into_iter().fold(0, |set, signal| set | bit(signal));
+        let pending = self.pending.load(SeqCst);
+        pending != 0 && pending & !(told & self.trapped().handled) == 0
+    }
+
     /// The signal that ends its shell: there is no trap for it.
     pub fn ended_by(&self) -> Option<i32> {
         let pending = self.pending.load(SeqCst);
@@ -291,14 +328,14 @@ impl Job {
     /// Its shell has ended. After a ^C the one around it does as after a program.
     pub fn leave(&self) {
         if let Some(outer) = &self.outer
-            && self.survived.load(SeqCst)
+            && (self.survived.load(SeqCst) || self.ignores(libc::SIGINT))
             && !self.has(libc::SIGINT)
         {
             outer.resume();
         }
     }
 
-    fn trapped(&self) -> Trapped {
+    pub fn trapped(&self) -> Trapped {
         self.state.lock().unwrap().trapped
     }
 
@@ -308,13 +345,12 @@ impl Job {
 
     /// Whether there is a trap for the signal.
     pub fn takes(&self, signal: i32) -> bool {
-        let Trapped { ignored, handled } = self.trapped();
-        (ignored | handled) & bit(signal) != 0
+        self.trapped().takes(signal)
     }
 
     /// Whether that runs commands.
     pub fn handles(&self, signal: i32) -> bool {
-        self.trapped().handled & bit(signal) != 0
+        self.trapped().handles(signal)
     }
 
     pub fn ignores(&self, signal: i32) -> bool {
@@ -347,22 +383,26 @@ impl Job {
         root.changed.notify_all();
     }
 
-    pub fn add(&self, pid: i32) {
-        self.state.lock().unwrap().pids.push(pid);
-        if let Some(signal) = first(self.pending.load(SeqCst))
-            && !signals::will_pass_on(signal)
-        {
+    /// A program of it runs now. What ended the shell while that started was too early for it, so it gets that here.
+    /// Whether there was a ^C before it: it is not this program then that takes it.
+    pub fn add(&self, pid: i32) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let pending = self.pending.load(SeqCst);
+        let signal = first(pending & !state.trapped.handled);
+        state.programs.push((pid, signal.map_or(0, bit)));
+        if let Some(signal) = signal {
             let _ = kill(pid, signal);
         }
+        pending & bit(libc::SIGINT) != 0
     }
 
     pub fn remove(&self, pid: i32) {
-        self.state.lock().unwrap().pids.retain(|&p| p != pid);
+        self.state.lock().unwrap().programs.retain(|(program, _)| *program != pid);
     }
 
     pub fn pids(&self) -> Vec<i32> {
         let mut pids = Vec::new();
-        self.all(&mut |_, state| pids.extend(&state.pids));
+        self.all(&mut |_, state| pids.extend(state.programs.iter().map(|(pid, _)| pid)));
         pids
     }
 
@@ -408,7 +448,7 @@ impl Job {
 
     /// False: its shell takes no notice.
     fn take(&self, signal: i32, alone: bool, state: &State) -> bool {
-        if state.trapped.ignored & bit(signal) != 0 {
+        if (state.trapped.ignored | state.trapped.held) & bit(signal) != 0 {
             return false;
         }
         if !alone {
@@ -427,7 +467,7 @@ impl Job {
     pub fn signal(&self, signal: i32) {
         self.all(&mut |job, state| {
             if job.take(signal, false, state) {
-                state.pids.iter().for_each(|&pid| drop(kill(pid, signal)));
+                state.send(signal, true);
             }
         });
     }
@@ -450,13 +490,13 @@ impl Job {
 
     /// What still runs since that signal came gets it as well: the shells, and the `programs` if they have not got it.
     pub fn pass_on(&self, signal: i32, count: usize, programs: bool) {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if !self.has(signal) {
             return;
         }
         self.passed.fetch_or(bit(signal), SeqCst);
         if programs {
-            state.pids.iter().for_each(|&pid| drop(kill(pid, signal)));
+            state.send(signal, false);
         }
         for job in state.inner.iter().filter_map(Weak::upgrade) {
             job.hear(signal, count, false);
@@ -467,7 +507,7 @@ impl Job {
     /// `kill` ends the program that is all there is to it.
     pub fn end_program(&self, pid: i32, signal: i32) -> io::Result<()> {
         self.state.lock().unwrap().killed |= signal != 0;
-        kill(pid, signal)
+        signals::kill_one(pid, signal)
     }
 
     /// Whether it is known why a program of it was ended by a signal.

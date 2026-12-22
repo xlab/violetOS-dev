@@ -167,6 +167,8 @@ impl Reader {
                 return Err(cancelled());
             }
             self.job.check()?;
+            // Whoever wants to know what the job is does not wait for what this waits for.
+            self.job.is_program(None);
             if self.is_late() {
                 return Err(ErrorKind::TimedOut.into());
             }

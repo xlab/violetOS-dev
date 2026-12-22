@@ -122,6 +122,25 @@ fn exec_puts_a_program_in_its_place() {
     assert_eq!(run(&["-c", "exec cat < <(sleep 0.1; echo a)"], "").1, "a\n");
 }
 
+/// As bash does it, the last program of `-c` takes the shell's place: a signal for that PID finds it, and it needs one
+/// process less. Not when the shell has something left to do.
+#[test]
+fn the_last_program_of_a_command() {
+    let same = |line: &str| {
+        let (status, text, _) = run(&["-c", line], "");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(status == 3 && lines.len() == 2, "{line}: {status} {text}");
+        lines[0] == lines[1]
+    };
+    let program = "/bin/sh -c 'echo $$; exit 3'";
+    for line in ["{}", "true && {}", "f() { {}; }; f", "if true; then {}; fi", "env A=1 {}", "exec env A=1 {}", "A=1 {} 2> /dev/null", "eval \"{}\""] {
+        assert!(same(&format!("echo $$; {}", line.replace("{}", program))), "{line}");
+    }
+    for line in ["{}; exit $?", "{} || exit 3", "trap : EXIT; {}", "set -o pipefail; {} | cat", "({}); (exit 3)", "/bin/sleep 0.1 | (sleep 0.05; exit 3) & {}; exit 3"] {
+        assert!(!same(&format!("echo $$; {}", line.replace("{}", program))), "{line}");
+    }
+}
+
 /// It is one for the whole process, so whoever changes it for itself puts it back.
 #[test]
 fn a_umask_of_ones_own() {
@@ -169,6 +188,39 @@ fn a_signal_for_the_whole_group() {
         let mut rest = String::new();
         output.read_to_string(&mut rest).unwrap();
         assert_eq!((status(child.wait().unwrap()), rest.as_str()), expected, "{line}");
+    }
+}
+
+/// A ^C in the same way, and TERM for the shell alone, as `Popen.terminate` sends it.
+#[test]
+fn signals_and_what_goes_on() {
+    let own = |line: &str| format!("{line}; echo no");
+    // Tidies up for a while, and says how often it was told to end.
+    let program = "/bin/sh -c 'trap \"n=x\\$n\" INT TERM; echo; while [ -z \"$n\" ]; do sleep 0.01; done; sleep 1.2; echo $n'";
+    for (line, signal, group, expected) in [
+        // `trap ''` keeps a ^C from a step, and the script goes on after it.
+        ("trap 'echo bye' EXIT; echo; (trap '' INT; sleep 0.3; echo step); echo after".to_string(), libc::SIGINT, true, (0, "step\nafter\nbye\n")),
+        (format!("trap 'echo bye' EXIT; {program}; echo after"), libc::SIGINT, true, (0, "x\nafter\nbye\n")),
+        // A job that a trap starts can be stopped: `(sleep 10; kill -9 $child) &`
+        ("trap '(sleep 60; echo no) & kill $!; wait $!; echo $?; exit' TERM; echo; sleep 61".to_string(), libc::SIGTERM, false, (143, "143\n")),
+        // What its trap stops by its PID is not a sign that everything is to stop.
+        ("(/bin/sh -c 'echo $$ >&2; exec sleep 61' 2> $TMPDIR/vsh-pid-$PPID; echo over $?) & trap 'sleep 0.1; kill $(cat $TMPDIR/vsh-pid-$PPID); rm $TMPDIR/vsh-pid-$PPID; wait; exit 0' TERM; echo; sleep 61".to_string(), libc::SIGTERM, false, (0, "over 143\n")),
+        ("trap 'echo t' TERM; echo; sleep 61 && echo slept || echo cut $?".to_string(), libc::SIGTERM, true, (0, "t\ncut 143\n")),
+        ("trap 'echo t' HUP; echo; sleep 0.4 && echo slept".to_string(), libc::SIGHUP, false, (0, "t\nslept\n")),
+        // Nobody stops what the shell has left in this process.
+        ("(while :; do sleep 0.1; done) & trap 'exit 2' TERM; echo; sleep 61".to_string(), libc::SIGTERM, true, (2, "")),
+        (own("echo; (cat; echo no)"), libc::SIGTERM, false, (-15, "")),
+    ] {
+        let mut child = shell(&["-c", &line]).env("TMPDIR", std::env::temp_dir()).process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        output.read_exact(&mut [0]).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        unsafe { libc::kill(if group { -(child.id() as i32) } else { child.id() as i32 }, signal) };
+        let mut rest = String::new();
+        output.read_to_string(&mut rest).unwrap();
+        assert_eq!((status(child.wait().unwrap()), rest.as_str()), expected, "{line}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{line}");
     }
 }
 

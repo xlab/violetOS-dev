@@ -44,7 +44,16 @@ pub fn run(arguments: Vec<String>) -> i32 {
     let _known = know(shell.process(), Process::Job(job.clone(), shell.tty.clone()));
     let file = |fd| Arc::new(File::from(unsafe { OwnedFd::from_raw_fd(fd) }));
     let mut io = Streams::new(Input::File(file(0)), Output::File(file(1)), Output::File(file(2)), job.clone());
+    if matches!(request.from, Source::Command(_)) {
+        shell.is_the_end();
+    }
     let status = request.run(&mut shell, &mut io);
+    // Whoever ended it from outside means what it has left here too, such as `while :; do echo .; sleep 1; done &`.
+    if let Some(signal) = shell.ended_for.filter(|&signal| signals::is_from_outside(signal)) {
+        for background in shell.background.lock().unwrap().iter().filter(|background| background.job.is_busy()) {
+            background.job.hear_all(signal, signals::heard());
+        }
+    }
     // What it left in the background goes on without it, as far as that is programs. The rest needs this process.
     drop(io);
     while !job.is_cancelled() && shell.background.lock().unwrap().iter().any(|background| background.job.is_busy()) {

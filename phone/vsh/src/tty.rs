@@ -7,8 +7,9 @@
 //! given to whoever reads a line at a time.
 
 use crate::frame::{DATA, MAX_PAYLOAD, WINDOW};
-use crate::job::{Job, cancelled};
+use crate::job::{Job, Trapped, cancelled};
 use crate::link::Outbox;
+use crate::signals;
 use crate::width;
 use std::collections::VecDeque;
 use std::io;
@@ -49,6 +50,9 @@ struct State {
     /// What is typed is not shown: a password.
     hidden: bool,
     front: Option<Arc<Job>>,
+    /// Between the lines: which signals the shell that is typed into has traps for, and those that came for them.
+    traps: Trapped,
+    kept: Vec<i32>,
     /// Cooked: the line being typed, then whole lines.
     line: Vec<u8>,
     ready: VecDeque<u8>,
@@ -76,6 +80,8 @@ impl Tty {
             raw: false,
             hidden: false,
             front: None,
+            traps: Trapped::default(),
+            kept: Vec::new(),
             line: Vec::new(),
             ready: VecDeque::new(),
             end: false,
@@ -160,6 +166,24 @@ impl Tty {
         self.changed.notify_all();
     }
 
+    /// The signal is for the shell that is typed into. False: it has no trap for it. Between the lines the trap runs with
+    /// the next one.
+    pub fn tell(self: &Arc<Tty>, signal: i32) -> bool {
+        let mut state = self.lock();
+        let front = state.front.clone();
+        let traps = front.as_ref().map_or(state.traps, |job| job.trapped());
+        if traps.handles(signal) {
+            match front {
+                Some(job) => {
+                    drop(state);
+                    signals::tell(&job, self, signal);
+                }
+                None => state.kept.push(signal),
+            }
+        }
+        traps.takes(signal)
+    }
+
     pub fn close(&self) {
         let mut state = self.lock();
         state.closed = true;
@@ -178,13 +202,16 @@ impl Tty {
             job.signal(libc::SIGKILL);
         }
         state.front = Some(job.clone());
+        state.kept.drain(..).for_each(|signal| job.tell(signal, false));
         state.uncooked_to_cooked();
     }
 
     /// The shell reads again: what the command left unread was typed for it.
     pub fn end(&self) {
         let mut state = self.lock();
-        state.front = None;
+        if let Some(job) = state.front.take() {
+            state.traps = job.trapped();
+        }
         state.raw = false;
         state.end = false;
         let unread: Vec<u8> = state.ready.drain(..).map(|byte| if byte == b'\n' { b'\r' } else { byte }).collect();

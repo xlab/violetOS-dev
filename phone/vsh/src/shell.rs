@@ -387,7 +387,12 @@ impl Traps {
     fn trapped(&self) -> Trapped {
         let mut trapped = Trapped::default();
         for (signal, commands) in &self.signals {
-            Trapped::add(if commands.is_empty() || self.running.contains(signal) { &mut trapped.ignored } else { &mut trapped.handled }, *signal);
+            let set = match commands.as_str() {
+                "" => &mut trapped.ignored,
+                _ if self.running.contains(signal) => &mut trapped.held,
+                _ => &mut trapped.handled,
+            };
+            Trapped::add(set, *signal);
         }
         trapped
     }
@@ -435,6 +440,10 @@ pub struct Shell {
     pub line: usize,
     /// The commands of a trap run: the line stays that where it was, and `exit` ends with the status from before.
     trapped: Option<i32>,
+    /// `exit` was called: the shell ends where it stands, not only once the function has returned.
+    pub exits: bool,
+    /// The signal whose trap ended the shell.
+    pub ended_for: Option<i32>,
     /// Of `pushd`: the folders to go back to, the last one first.
     pub folders: Vec<String>,
     /// Names that `export` was given before they had a value.
@@ -487,6 +496,8 @@ impl Shell {
             depth: 0,
             line: 1,
             trapped: None,
+            exits: false,
+            ended_for: None,
             folders: Vec::new(),
             promised: BTreeSet::new(),
             started: Instant::now(),
@@ -668,6 +679,13 @@ impl Shell {
         job.trap(self.traps.trapped());
     }
 
+    /// Nothing comes after what runs now, so that a program may take the place of this process.
+    pub fn is_the_end(&mut self) {
+        if self.is_the_process() {
+            self.place = Place::Last;
+        }
+    }
+
     /// Whether the process that this is belongs to this shell alone.
     pub fn is_the_process(&self) -> bool {
         self.processes.len() == 1 && !self.is_subshell()
@@ -691,6 +709,9 @@ impl Shell {
                 self.run_trap(&commands, self.status, io);
                 self.traps.running.retain(|running| *running != signal);
                 self.changed_traps(&io.job);
+                if matches!(self.leave, Some(Leave::Exit(_))) {
+                    self.ended_for = Some(signal);
+                }
             }
         }
         false
@@ -935,7 +956,9 @@ impl Shell {
 
     /// Its own jobs that ended, each only once.
     pub fn take_ended(&self) -> Vec<Background> {
-        self.background.lock().unwrap().extract_if(.., |job| job.ended().is_some() && self.family.distance(&job.owner) == Some(0)).collect()
+        let mut ended: Vec<_> = self.background.lock().unwrap().extract_if(.., |job| job.ended().is_some() && self.family.distance(&job.owner) == Some(0)).collect();
+        ended.retain(|job| !job.fate().disowned);
+        ended
     }
 
     fn start_background(&mut self, item: &Item, io: &Streams) -> i32 {
@@ -951,7 +974,7 @@ impl Shell {
             *one = alone(one).unwrap_or(one.clone());
         }
         let job = Job::numbered(shell.own_number());
-        job.trap(Trapped { handled: 0, ..self.traps.trapped() });
+        job.trap(self.traps.trapped().inherited());
         let mut streams = Streams { input: Input::Empty, job: job.clone(), ..io.clone() };
         let done = fate.clone();
         let (known, busy) = (job.known(&self.tty), job.busy(1));
@@ -1423,6 +1446,9 @@ impl Shell {
         match builtins::find(stands_in(&words[0])) {
             Some(builtin) => builtins::run(self, builtin, words, io),
             None => {
+                if self.is_last() && self.is_free(io) {
+                    self.become_program(words, io);
+                }
                 let mut shell = self.fresh();
                 shell.called = self.called.take();
                 shell.external(words, io)
@@ -1446,8 +1472,9 @@ impl Shell {
         let traps = [(&mut self.traps.error, error), (&mut self.traps.returned, returned), (&mut self.traps.debug, debug)].map(|(trap, now)| std::mem::replace(trap, now));
         let status = self.command(&defined.function.body, io);
         self.status = status;
-        // Traps run where the locals still are.
-        if self.is_ended(io) && !self.is_typed_into() || matches!(self.leave, Some(Leave::Exit(_))) {
+        // Traps run where the locals still are, and write where the function does. After a failure (`set -e`) the function
+        // is over first, as in bash: what is told then is not for its `> log`.
+        if self.is_ended(io) && !self.is_typed_into() || (self.exits && matches!(self.leave, Some(Leave::Exit(_)))) {
             self.run_exit_trap(io);
         } else {
             self.run_return_trap(status, io);
@@ -2047,7 +2074,7 @@ mod tests {
             ("sh -c 'trap \"echo term; exit\" term; (exit 3); kill $$; echo no'; echo $?; sh -c 'trap \"exit 5\" SIGHUP 10; trap \"echo end\" exit; kill -10 $$'", 5, "term\n0\nend\n"),
             ("sh -c 'trap \"\" TERM INT; kill $$; (kill $$; kill -INT $$; echo in); echo on; trap - TERM; kill $$; echo no'", 143, "in\non\n"),
             ("sh -c 'n=0; trap \"n=\\$((n + 1))\" USR1; while [ $n -lt 3 ]; do kill -USR1 $$; done; echo $n; trap \"break\" USR1; for i in 1 2; do kill -USR1 $$; echo no; done; echo out'", 0, "3\nout\n"),
-            ("sh -c 'trap \"echo a; kill 0; echo b\" TERM; { sleep 0.05; kill $$; } & sleep 60; echo $?'", 0, "a\nb\n0\n"),
+            ("sh -c 'trap \"echo a; kill 0; echo b\" TERM; { sleep 0.05; kill $$; } & sleep 60; echo $?'", 0, "a\nb\n143\n"),
             ("sh -c 'trap \"echo cleaned; exit\" TERM; while :; do sleep 60; done' & sleep 0.1; kill $!; wait $!; echo $?", 0, "cleaned\n143\n"),
             ("sh -c 'trap \"echo end\" EXIT; trap \"echo x\" INT; (trap \"echo y\" QUIT; trap); echo $(trap -p EXIT 2); trap -p TERM'", 0,
                 "trap -- 'echo y' SIGQUIT\ntrap -- 'echo end' EXIT trap -- 'echo x' SIGINT\nend\n"),
@@ -2058,7 +2085,7 @@ mod tests {
             ("sh -c 'trap \"echo a\" USR1; trap \"echo b\" USR2; { kill -USR1 $$; kill -USR2 $$; } & wait; wait; echo c' | sort", 0, "a\nb\nc\n"),
             // What has done its work, or may do it, is not cut off.
             ("sh -c 'trap \"echo t\" USR1; if kill -USR1 $$; then echo on; fi; kill -USR1 $$'; echo $?", 0, "t\non\nt\n0\n"),
-            ("sh -c 'trap \"echo t\" USR1; set -e; (sleep 0.1; kill -USR1 $$) & sleep 60; echo on'", 0, "t\non\n"),
+            ("sh -c 'trap \"echo t\" USR1; set -e; (sleep 0.1; kill -USR1 $$) & sleep 0.3; echo $?; trap \"echo t; exit\" HUP; (sleep 0.1; kill -HUP $$) & sleep 60'", 0, "t\n0\nt\n"),
             ("sh -c 'trap \"stop=1\" USR1; (sleep 0.1; kill -USR1 $$) & while [ -z \"$stop\" ]; do x=$(sleep 0.2; echo item); done; echo $x'", 0, "item\n"),
             ("sh -c 'trap \"echo t\" USR1; (sleep 0.1; kill -USR1 $$) & read x < <(sleep 0.2; echo in); echo $? $x'", 0, "t\n0 in\n"),
             ("trap 'exit' EXIT; false", 1, ""),
@@ -2072,6 +2099,9 @@ mod tests {
         check("functions", &[
             ("(f() { local a=1; trap 'echo \"[$a] $1\"' EXIT; exit 3; }; f x); echo $?", 0, "[1] x\n3\n"),
             ("(f() { local a=1; trap 'echo \"[$a]\"; exit 4' TERM; kill $BASHPID; }; f); echo $?", 0, "[1]\n4\n"),
+            // Of a failure the shell tells where it writes itself, not where the function does.
+            ("sh -c 'set -e; trap \"echo failed; cat log\" EXIT; f() { echo in; false; }; f > log; echo no'; sh -c 'set -u; trap \"echo unset\" EXIT; f() { echo $nope; }; f > log'; sh -c 'trap \"echo end\" EXIT; f() { exit 3; }; f > log'; cat log", 0,
+                "failed\nin\nunset\nend\nnope: unbound variable\n"),
             ("f() { trap 'echo cleanup; return 9' RETURN; echo work; return 3; }; f; echo $?; g() { echo g; }; g; trap 'echo c' RETURN; . /dev/null; trap - RETURN", 0, "work\ncleanup\n9\ng\nc\n"),
             ("trap 'echo d; false' DEBUG; echo a | cat; f() { :; echo in; }; f; trap - DEBUG", 0, "d\nd\na\nd\nin\nd\n"),
             ("(set -ET; trap 'echo err' ERR; trap 'echo ret' RETURN; f() { false; :; }; f; x=$(false; :); echo \"$x\"; (false; :))", 0, "err\nret\nerr\nerr\n"),
