@@ -5,6 +5,7 @@ use super::{Builtin, Call, help, number, pause, unknown, usage};
 use crate::phone;
 use crate::pane::ending;
 use crate::parse::escape::in_quotes;
+use crate::job::known;
 use crate::program::signal;
 use crate::shell::{Leave, Shell, why};
 use crate::tty::RESET_MODES;
@@ -78,7 +79,7 @@ fn pwd(call: &mut Call) -> io::Result<i32> {
 }
 
 fn env(call: &mut Call) -> io::Result<i32> {
-    let mut shell = call.shell.clone();
+    let mut shell = call.shell.subshell();
     let (mut args, mut end) = (call.args, '\n');
     while let [arg, rest @ ..] = args {
         args = rest;
@@ -258,6 +259,8 @@ fn which(call: &mut Call) -> io::Result<i32> {
 fn sleep(call: &mut Call) -> io::Result<i32> {
     let time = call.args.first().and_then(|arg| arg.trim_end_matches('s').parse().ok());
     let time = time.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()).ok_or_else(|| unknown("needs a number of seconds"))?;
+    // Nobody misses it when the shell ends before it, if nothing comes after it.
+    let _free = call.shell.is_last().then(|| call.io.job.busy(-1));
     pause(call, time)?;
     Ok(0)
 }
@@ -327,7 +330,7 @@ fn jobs(call: &mut Call) -> io::Result<i32> {
         let status = background.ended();
         if options.has('p') {
             if status.is_none() {
-                writeln!(call.out, "{}", background.name())?;
+                writeln!(call.out, "{}", background.process())?;
             }
             continue;
         }
@@ -390,18 +393,21 @@ fn kill(call: &mut Call) -> io::Result<i32> {
         return Err(usage("needs a PID or %JOB"));
     }
     for target in targets {
-        if target.starts_with('%') {
-            let Some(found) = call.shell.jobs().into_iter().find(|background| background.is(target) && background.ended().is_none()) else {
+        let found = call.shell.jobs().into_iter().find(|background| background.is(target) && background.ended().is_none());
+        let (pid, job) = match found {
+            // A program may do something else than end, but not for this.
+            Some(found) => (found.process(), Some(found.job).filter(|job| job.program().is_none() || number == libc::SIGKILL)),
+            None if target.starts_with('%') => {
                 call.complain(&format!("{target}: no such job"));
                 continue;
-            };
-            signal(&found.job, &call.shell.tty, number);
-        } else {
-            let pid = target.parse().map_err(|_| usage(&format!("{target} is not a PID")))?;
-            if unsafe { libc::kill(pid, number) } != 0 {
-                let error = io::Error::last_os_error();
-                call.about(target, Err(error))?;
             }
+            None => (target.parse().map_err(|_| usage(&format!("{target} is not a PID")))?, None),
+        };
+        if let Some((job, tty)) = job.map(|job| (job, call.shell.tty.clone())).or_else(|| known(pid)) {
+            signal(&job, &tty, number);
+        } else if unsafe { libc::kill(pid, number) } != 0 {
+            let error = io::Error::last_os_error();
+            call.about(target, Err(error))?;
         }
     }
     Ok(0)

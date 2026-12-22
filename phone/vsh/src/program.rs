@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -65,7 +65,7 @@ impl Shell {
                 return NOT_RUNNABLE;
             }
         };
-        let mut shell = self.clone();
+        let mut shell = self.subshell();
         shell.arguments = words.to_vec();
         let status = shell.run_text(&text, &mut io.clone());
         if let Some(crate::shell::Leave::Exit(status)) = shell.leave { status } else { status }
@@ -161,6 +161,12 @@ impl Shell {
         };
         let pid = child.id() as i32;
         io.job.add(pid);
+        // From here on it needs this process no more, unless something comes after it.
+        let free = self.is_last().then(|| io.job.busy(-1));
+        match free {
+            Some(_) => io.job.is_program(Some(pid)),
+            None => self.is_more_than_a_program(io),
+        }
 
         let status = child.wait();
         io.job.remove(pid);
@@ -226,13 +232,21 @@ impl Pump {
         let pump = Pump { done, idle: idle.clone(), pipe: Arc::new(pipe) };
         let pipe = pump.pipe.clone();
         beside(move || {
+            // It may outlive the program, and `$(...)` waits for whoever can still write into it: this is not enough for that.
+            let text = if let Output::Text(text) = &to { Some(Arc::downgrade(text)) } else { None };
+            let to = if text.is_some() { None } else { Some(to) };
+            let write = |bytes: &[u8]| match (&to, text.as_ref().and_then(Weak::upgrade)) {
+                (Some(to), _) => to.write(bytes, None).is_ok(),
+                (None, Some(text)) => Output::Text(text).write(bytes, None).is_ok(),
+                (None, None) => false,
+            };
             let mut buffer = [0; 8192];
             loop {
                 idle.store(true, SeqCst);
                 let count = (&*pipe).read(&mut buffer).unwrap_or(0);
                 idle.store(false, SeqCst);
                 job.answer();
-                if count == 0 || to.write(&buffer[..count], None).is_err() {
+                if count == 0 || !write(&buffer[..count]) {
                     break;
                 }
             }

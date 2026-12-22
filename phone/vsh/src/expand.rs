@@ -10,6 +10,7 @@ use crate::shell::variables::{Key, SPACES};
 use std::io;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// What `${...}` stands for.
 enum Found<'a> {
@@ -207,10 +208,15 @@ impl Shell {
                 self.complain(io, &format!("{name}: {}", why(&error)));
             }
         } else {
-            let mut shell = self.clone();
+            let mut shell = self.aside();
             shell.options.errexit &= shell.options.inherit_errexit;
             shell.run(&list.0, &mut streams);
             self.substituted = shell.finish(&streams);
+            // What it left in the background may write more, as in `$( (sleep 1; echo late) & )`.
+            drop(streams);
+            while Arc::strong_count(&output) > 1 && !io.job.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         let output = std::mem::take(&mut *output.lock().unwrap());
         Ok(String::from_utf8_lossy(&output).trim_end_matches('\n').replace('\0', ""))

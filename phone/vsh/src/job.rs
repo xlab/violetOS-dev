@@ -2,20 +2,25 @@
 //! at `cancelled`. The phone has no process groups, so each process is signalled
 //! by itself; what it started in turn is not reached.
 
+use crate::tty::Tty;
+use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// A ^C that no program answered for this long: the next one kills.
 const PATIENCE: Duration = Duration::from_millis(500);
-/// How long a job may take to run its first command.
+/// How long a job may take to come to a program, as `cd folder && program` does.
 const STARTING: Duration = Duration::from_secs(2);
 
-#[derive(Default)]
 pub struct Job {
+    /// What `$!` calls it when it is more than a program. No process has such a number: a PID is below 2^22.
+    pub number: i32,
     /// The signal that ends it, or 0.
     ending: AtomicI32,
+    /// How many threads of the shell it needs to go on.
+    busy: AtomicIsize,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -23,8 +28,8 @@ pub struct Job {
 #[derive(Default)]
 struct State {
     pids: Vec<i32>,
-    /// What it ran first: a process, or (None) something inside the shell.
-    first: Option<Option<i32>>,
+    /// The program that is all there is to it, or None: it is more than that.
+    program: Option<Option<i32>>,
     /// The first ^C since a program last wrote something.
     unanswered: Option<Instant>,
 }
@@ -33,9 +38,58 @@ pub fn cancelled() -> io::Error {
     io::Error::other("cancelled")
 }
 
+/// A job, and the terminal it writes to.
+type Found = (Arc<Job>, Arc<Tty>);
+/// The jobs that `kill` finds by their number.
+static KNOWN: Mutex<BTreeMap<i32, Found>> = Mutex::new(BTreeMap::new());
+
+pub fn known(number: i32) -> Option<Found> {
+    KNOWN.lock().unwrap().get(&number).cloned()
+}
+
+/// Keeps a job known.
+pub struct Known(i32);
+
+impl Drop for Known {
+    fn drop(&mut self) {
+        KNOWN.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// Counts threads that a job needs, or (negative) needs no more.
+pub struct Busy(Arc<Job>, isize);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.busy.fetch_sub(self.1, SeqCst);
+    }
+}
+
+impl Default for Job {
+    fn default() -> Job {
+        static NUMBER: AtomicI32 = AtomicI32::new(1_000_000_000);
+        Job { number: NUMBER.fetch_add(1, SeqCst), ending: 0.into(), busy: 0.into(), state: Mutex::default(), changed: Condvar::new() }
+    }
+}
+
 impl Job {
     pub fn new() -> Arc<Job> {
         Arc::default()
+    }
+
+    pub fn become_known(self: &Arc<Job>, tty: &Arc<Tty>) -> Known {
+        KNOWN.lock().unwrap().insert(self.number, (self.clone(), tty.clone()));
+        Known(self.number)
+    }
+
+    pub fn busy(self: &Arc<Job>, threads: isize) -> Busy {
+        self.busy.fetch_add(threads, SeqCst);
+        Busy(self.clone(), threads)
+    }
+
+    /// Whether anything of it is left to do for this process. Its programs go on by themselves.
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(SeqCst) > 0
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -58,20 +112,19 @@ impl Job {
         self.answer();
     }
 
-    /// Only the first call counts.
-    pub fn begins_with(&self, pid: Option<i32>) {
-        self.state.lock().unwrap().first.get_or_insert(pid);
+    /// Says whether a program is all there is to it. Only the first call counts.
+    pub fn is_program(&self, pid: Option<i32>) {
+        self.state.lock().unwrap().program.get_or_insert(pid);
         self.changed.notify_all();
     }
 
-    /// The process it began with, if any. It may have ended.
-    pub fn first_pid(&self) -> Option<i32> {
+    /// The program that is all there is to it, if it is one. It may have ended.
+    pub fn program(&self) -> Option<i32> {
         let state = self.state.lock().unwrap();
-        self.changed.wait_timeout_while(state, STARTING, |state| state.first.is_none()).unwrap().0.first.flatten()
+        *self.changed.wait_timeout_while(state, STARTING, |state| state.program.is_none()).unwrap().0.program.get_or_insert(None)
     }
 
     pub fn add(&self, pid: i32) {
-        self.begins_with(Some(pid));
         self.state.lock().unwrap().pids.push(pid);
         if self.is_cancelled() {
             kill(pid, libc::SIGINT);

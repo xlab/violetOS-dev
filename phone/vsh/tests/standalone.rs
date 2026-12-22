@@ -39,6 +39,28 @@ fn a_script_from_a_file_or_from_the_input() {
     assert_eq!(run(&["/no/file"], "").0, 127);
 }
 
+/// Its threads end with it, so it stays until its subshells are done, but not for programs.
+#[test]
+fn what_it_leaves_in_the_background() {
+    let file = std::env::temp_dir().join(format!("vsh-standalone-{}-left", std::process::id()));
+    let name = file.to_str().unwrap();
+    for line in ["/usr/bin/touch \"$1\" &", "/bin/sleep 0 && /usr/bin/touch \"$1\" &", "cat > \"$1\" <<< a & exit", "f() { sleep 0.1; > \"$1\"; }; f \"$1\" & exit 0"] {
+        assert_eq!(run(&["-c", line, "sh", name], ""), (0, String::new(), String::new()), "{line}");
+        let started = Instant::now();
+        while std::fs::remove_file(&file).is_err() {
+            assert!(started.elapsed() < Duration::from_secs(5), "{line}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(run(&["-c", "(sleep 0.2; echo late) & echo left; exit 3"], ""), (3, "left\nlate\n".into(), String::new()));
+    let started = Instant::now();
+    for line in ["cd / && /bin/sleep 60 > /dev/null 2>&1 & echo $!", "(cd /; X=$(/bin/echo) exec /bin/sleep 60) > /dev/null 2>&1 & echo $!; sleep 60 2> /dev/null > /dev/null &"] {
+        let (status, pid, _) = run(&["-c", line], "");
+        assert_eq!((status, unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGTERM) }), (0, 0), "{line}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
 #[test]
 fn it_ends_when_nobody_reads_what_it_writes() {
     let mut child = shell(&["-c", "while true; do echo a; done"]).stdout(Stdio::piped()).spawn().unwrap();

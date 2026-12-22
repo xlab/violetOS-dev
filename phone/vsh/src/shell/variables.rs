@@ -1,7 +1,7 @@
 //! A shell's variables, and the names that stand for something it knows itself.
 
 use crate::parse::is_name;
-use crate::shell::{Background, Shell};
+use crate::shell::Shell;
 use crate::shell::sum;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -223,7 +223,7 @@ impl Shell {
             "?" => self.status.to_string(),
             "$" => std::process::id().to_string(),
             "#" => (self.arguments.len() - 1).to_string(),
-            "!" => return self.last_job.as_ref().map(Background::name),
+            "!" => return self.last_job.as_ref().map(|job| job.process().to_string()),
             "-" => self.options.letters(self.interactive),
             "PPID" => unsafe { libc::getppid() }.to_string(),
             "UID" | "EUID" => unsafe { libc::getuid() }.to_string(),

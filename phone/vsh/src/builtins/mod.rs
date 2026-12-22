@@ -62,7 +62,15 @@ pub struct Call<'a> {
 }
 
 pub fn run(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &mut Streams) -> i32 {
-    io.job.begins_with(None);
+    // These run something else, which says what the job is; sleep only passes the time.
+    let goes_on = matches!(builtin.name, "eval" | "source" | "." | "command" | "builtin" | "exec" | "env" | "sh" | "sleep");
+    if !goes_on && shell.is_last() {
+        shell.is_more_than_a_program(io);
+    }
+    shell.before(!goes_on, |shell| run_here(shell, builtin, words, io))
+}
+
+fn run_here(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &mut Streams) -> i32 {
     let out = BufWriter::with_capacity(8192, Writer::new(io.out.clone(), &io.job));
     let mut call = Call { shell, name: &words[0], args: &words[1..], io, out, failed: false };
     let result = (builtin.run)(&mut call).and_then(|status| call.out.flush().map(|()| status));
@@ -233,6 +241,7 @@ pub fn human(bytes: u64) -> String {
 
 /// Sleeps; Err when interrupted.
 pub fn pause(call: &Call, time: std::time::Duration) -> io::Result<()> {
+    call.shell.is_more_than_a_program(call.io);
     call.io.job.sleep(time).map_err(|_| cancelled())
 }
 

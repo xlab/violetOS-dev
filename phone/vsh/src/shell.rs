@@ -71,13 +71,16 @@ pub struct Background {
 }
 
 impl Background {
-    /// `$!`: the process it began with. A job inside the shell has none, and is `%1`.
-    pub fn name(&self) -> String {
-        self.job.first_pid().map_or(format!("%{}", self.number), |pid| pid.to_string())
+    /// `$!`: its PID when it is just a program. Otherwise a number that only this process understands.
+    pub fn process(&self) -> i32 {
+        self.job.program().unwrap_or(self.job.number)
     }
 
     pub fn is(&self, name: &str) -> bool {
-        name.strip_prefix('%').map_or(self.name() == name, |number| number.parse() == Ok(self.number))
+        match name.strip_prefix('%') {
+            Some(number) => number.parse() == Ok(self.number),
+            None => name.parse().is_ok_and(|number: i32| number == self.job.number || number == self.process()),
+        }
     }
 
     /// What it ended with. None while it runs.
@@ -172,6 +175,16 @@ impl Options {
     }
 }
 
+/// Whether a background job needs the shell after the command that runs now.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// The command is in no such job, or in a `$(...)`, which is only a part of a command.
+    Aside,
+    Before,
+    /// Nothing comes after it: once it is a program that runs, the job needs the shell no more.
+    Last,
+}
+
 /// Variables as they were, to be put back in the opposite order.
 type Hidden = Vec<(String, Option<Variable>)>;
 
@@ -225,6 +238,7 @@ pub struct Shell {
     pub loops: usize,
     /// Somebody looks at the status, as `if` does: a failure does not end the shell.
     guarded: bool,
+    place: Place,
     /// The threads that this one comes from.
     depth: usize,
     /// Of the command that runs, in its script.
@@ -265,6 +279,7 @@ impl Shell {
             sources: Vec::new(),
             loops: 0,
             guarded: false,
+            place: Place::Aside,
             depth: 0,
             line: 1,
             trapped: false,
@@ -296,7 +311,42 @@ impl Shell {
             shell.variables.insert("PATH".into(), path.clone());
         }
         (shell.cwd, shell.depth, shell.background, shell.traps) = (self.cwd.clone(), self.depth, self.background.clone(), self.traps.clone());
+        shell.place = self.place_of_a_subshell();
         shell
+    }
+
+    pub fn subshell(&self) -> Shell {
+        Shell { place: self.place_of_a_subshell(), ..self.clone() }
+    }
+
+    /// A subshell for another thread.
+    fn apart(&self) -> Shell {
+        Shell { depth: self.depth + 1, ..self.subshell() }
+    }
+
+    /// A subshell for a part of a command.
+    pub fn aside(&self) -> Shell {
+        Shell { place: Place::Aside, ..self.clone() }
+    }
+
+    /// Whether a background job has nothing to do any more after the command that runs now.
+    pub fn is_last(&self) -> bool {
+        self.place == Place::Last && self.traps.exit.is_none() && self.traps.error.is_none() && self.files.is_empty()
+    }
+
+    fn place_of_a_subshell(&self) -> Place {
+        if self.place == Place::Last && !self.is_last() { Place::Before } else { self.place }
+    }
+
+    /// Runs something with or without more to come after it.
+    pub fn before<T>(&mut self, more: bool, run: impl FnOnce(&mut Shell) -> T) -> T {
+        let place = self.place;
+        if more && place == Place::Last {
+            self.place = Place::Before;
+        }
+        let result = run(self);
+        self.place = place;
+        result
     }
 
     /// The one that reads what is typed. What ends another shell ends only a line of it.
@@ -348,8 +398,9 @@ impl Shell {
 
     /// An error in a word or a sum ends its line; the next one runs.
     pub fn run_lines(&mut self, list: &List, io: &mut Streams) -> i32 {
-        for line in list.0.split_inclusive(|item| item.ends_line) {
-            self.run(line, io);
+        let mut lines = list.0.split_inclusive(|item| item.ends_line).peekable();
+        while let Some(line) = lines.next() {
+            self.before(lines.peek().is_some(), |shell| shell.run(line, io));
             if self.leave == Some(Leave::Line) {
                 self.leave = None;
             }
@@ -371,14 +422,15 @@ impl Shell {
 
     /// `&mut`: `exec > file` changes where the commands after it write.
     pub fn run(&mut self, items: &[Item], io: &mut Streams) -> i32 {
-        for item in items {
+        for (i, item) in items.iter().enumerate() {
             if io.job.is_cancelled() || self.leave.is_some() {
                 break;
             }
             if !self.trapped {
                 self.line = item.line;
             }
-            self.status = if item.background { self.start_background(item, io) } else { self.chain(item, io) };
+            let more = i + 1 < items.len();
+            self.status = if item.background { self.start_background(item, io) } else { self.before(more, |shell| shell.chain(item, io)) };
         }
         self.status = io.job.cancelled_status().unwrap_or(self.status);
         self.status
@@ -388,7 +440,7 @@ impl Shell {
     fn guard<T>(&mut self, guarded: bool, run: impl FnOnce(&mut Shell) -> T) -> T {
         let before = self.guarded;
         self.guarded |= guarded;
-        let result = run(self);
+        let result = self.before(guarded, run);
         self.guarded = before;
         result
     }
@@ -407,9 +459,18 @@ impl Shell {
         status
     }
 
-    /// A subshell for another thread.
-    fn apart(&self) -> Shell {
-        Shell { depth: self.depth + 1, ..self.clone() }
+    /// The streams for something that runs apart. Those it is run with are let go when nothing comes after it, so that
+    /// `$(program > file &)` waits for nobody.
+    fn last_streams(&self, io: &mut Streams) -> Streams {
+        let nowhere = || Streams::new(Input::Empty, Output::Text(Arc::default()), Output::Text(Arc::default()), io.job.clone());
+        if self.is_last() { std::mem::replace(io, nowhere()) } else { io.clone() }
+    }
+
+    /// `$!` is not the PID of a program that this job runs.
+    pub fn is_more_than_a_program(&self, io: &Streams) {
+        if self.place != Place::Aside {
+            io.job.is_program(None);
+        }
     }
 
     fn too_deep(&mut self, io: &Streams) -> i32 {
@@ -444,13 +505,15 @@ impl Shell {
         let job = Job::new();
         let status = Arc::new(Mutex::new(None));
         let number = self.jobs().iter().map(|job| job.number).max().unwrap_or(0) + 1;
-        let (mut shell, item_) = (self.apart(), Item { background: false, ..item.clone() });
+        let (mut shell, item_) = (Shell { place: Place::Last, ..self.apart() }, Item { background: false, ..item.clone() });
         let mut streams = Streams { input: Input::Empty, job: job.clone(), ..io.clone() };
         let done = status.clone();
+        let (known, busy) = (job.become_known(&self.tty), job.busy(1));
         let started = stack::spawn(move || {
             shell.run(&[item_], &mut streams);
             *done.lock().unwrap() = Some(shell.finish(&streams));
-            streams.job.begins_with(None);
+            streams.job.is_program(None);
+            drop((known, busy));
             shell.tty.wake();
         });
         if started.is_err() {
@@ -468,10 +531,10 @@ impl Shell {
 
     fn pipeline(&mut self, pipeline: &Pipeline, io: &mut Streams) -> i32 {
         let started = Instant::now();
-        let status = self.guard(pipeline.negate, |shell| match pipeline.stages.as_slice() {
+        let status = self.before(pipeline.timed, |shell| shell.guard(pipeline.negate, |shell| match pipeline.stages.as_slice() {
             [one] => shell.command(one, io),
             stages => shell.stages(stages, io),
-        });
+        }));
         if pipeline.stages.len() == 1 {
             self.statuses = vec![status];
         }
@@ -499,10 +562,12 @@ impl Shell {
     }
 
     /// Every stage is a subshell on a thread of its own.
-    fn stages(&mut self, stages: &[Command], io: &Streams) -> i32 {
+    fn stages(&mut self, stages: &[Command], io: &mut Streams) -> i32 {
         if self.depth == DEEPEST {
             return self.too_deep(io);
         }
+        self.is_more_than_a_program(io);
+        let io = self.last_streams(io);
         let (last, others) = stages.split_last().unwrap();
         let run = |mut shell: Shell, stage: &Command, mut streams: Streams| {
             shell.status = shell.command(stage, &mut streams);
@@ -513,22 +578,26 @@ impl Shell {
             let mut running = Vec::new();
             for stage in others {
                 let Ok((reader, writer)) = pipe() else {
-                    self.complain(io, "no room for another pipe");
+                    self.complain(&io, "no room for another pipe");
                     return vec![1];
                 };
                 let input = std::mem::replace(&mut input, Input::File(Arc::new(reader)));
                 let streams = Streams { input, out: Output::File(Arc::new(writer)), ..io.clone() };
-                let shell = self.apart();
-                match stack::spawn_scoped(scope, move || run(shell, stage, streams)) {
+                let (shell, busy) = (self.apart(), io.job.busy(1));
+                let run = move || {
+                    let _busy = busy;
+                    run(shell, stage, streams)
+                };
+                match stack::spawn_scoped(scope, run) {
                     Ok(thread) => running.push(thread),
                     Err(_) => {
-                        self.complain(io, "no room for another command");
+                        self.complain(&io, "no room for another command");
                         return vec![1];
                     }
                 }
             }
             // Its input goes with it, before the others are waited for: a stage that still writes must see that nobody reads.
-            let status = run(self.clone(), last, Streams { input, ..io.clone() });
+            let status = run(self.subshell(), last, Streams { input, ..io });
             running.into_iter().map(|thread| thread.join().unwrap_or(1)).chain([status]).collect()
         });
         self.statuses = statuses;
@@ -545,6 +614,10 @@ impl Shell {
             Body::Simple(simple) => self.simple(simple, &command.redirects, io),
             body if command.redirects.is_empty() => self.compound(body, io),
             body => match self.redirect(&command.redirects, io) {
+                Ok(streams) if self.is_last() => {
+                    *io = streams;
+                    self.compound(body, io)
+                }
                 Ok(mut streams) => {
                     let result = self.compound(body, &mut streams);
                     io.follow(streams, &command.redirects);
@@ -572,7 +645,7 @@ impl Shell {
             Body::Simple(_) => unreachable!(),
             Body::Group(list) => self.run(&list.0, io),
             Body::Subshell(list) => {
-                let (mut shell, mut io) = (self.clone(), io.clone());
+                let (mut shell, mut io) = (self.subshell(), self.last_streams(io));
                 shell.run(&list.0, &mut io);
                 shell.finish(&io)
             }
@@ -621,7 +694,12 @@ impl Shell {
         })
     }
 
-    fn repeat(&mut self, body: &List, io: &mut Streams, mut more: impl FnMut(&mut Shell, &mut Streams) -> Result<bool, String>) -> Result<i32, String> {
+    fn repeat(&mut self, body: &List, io: &mut Streams, more: impl FnMut(&mut Shell, &mut Streams) -> Result<bool, String>) -> Result<i32, String> {
+        self.is_more_than_a_program(io);
+        self.before(true, |shell| shell.rounds(body, io, more))
+    }
+
+    fn rounds(&mut self, body: &List, io: &mut Streams, mut more: impl FnMut(&mut Shell, &mut Streams) -> Result<bool, String>) -> Result<i32, String> {
         let mut status = 0;
         self.loops += 1;
         let mut go_on = more(self, io);
@@ -719,6 +797,9 @@ impl Shell {
             self.variables.entry(assignment.name.clone()).and_modify(|variable| variable.exported = true);
         }
         trace(self, io);
+        if self.is_last() && let Some(streams) = redirected.take() {
+            *io = streams;
+        }
         let io = redirected.as_mut().unwrap_or(io);
         let status = io.job.cancelled_status().unwrap_or_else(|| self.invoke(&words, io));
         if let Some(streams) = redirected {
@@ -898,7 +979,7 @@ impl Shell {
         let path = std::env::temp_dir().join(format!("vsh-{}-{}", std::process::id(), NUMBER.fetch_add(1, Relaxed)));
         let file = File::create(&path).map_err(|error| format!("{}: {}", path.display(), why(&error)))?;
         self.files.push(path.clone());
-        let mut shell = self.clone();
+        let mut shell = self.aside();
         let mut streams = Streams { out: Output::File(Arc::new(file)), ..io.clone() };
         shell.run(&list.0, &mut streams);
         shell.finish(&streams);
@@ -909,7 +990,12 @@ impl Shell {
     fn document(&mut self, word: &Word, io: &Streams) -> Result<File, String> {
         let text = self.text(word, io)?;
         let (reader, mut writer) = pipe().map_err(|error| why(&error))?;
-        thread::Builder::new().spawn(move || drop(writer.write_all(text.as_bytes()))).map_err(|error| why(&error))?;
+        let busy = io.job.busy(1);
+        let write = move || {
+            let _ = writer.write_all(text.as_bytes());
+            drop(busy);
+        };
+        thread::Builder::new().spawn(write).map_err(|error| why(&error))?;
         Ok(reader)
     }
 
@@ -919,7 +1005,7 @@ impl Shell {
             return Err(self.fatal(TOO_DEEP.into()));
         }
         let (reader, writer) = pipe().map_err(|error| why(&error))?;
-        let (mut shell, list) = (self.apart(), list.clone());
+        let (mut shell, list) = (Shell { place: Place::Aside, ..self.apart() }, list.clone());
         let mut streams = Streams { out: Output::File(Arc::new(writer)), ..io.clone() };
         let run = move || {
             shell.run(&list.0, &mut streams);
@@ -1177,13 +1263,34 @@ mod tests {
         ]);
     }
 
+    /// `$!` is the whole job, and a PID when that is a program.
+    #[test]
+    fn stopping_jobs() {
+        check("stopping", &[
+            ("(/bin/sleep 0.2; echo no) & kill $!; wait $!; echo $?", 0, "143\n"),
+            ("(/bin/echo in; sleep 60; echo no) & p=$!; sleep 0.2; kill -0 $p; echo $?; kill $p; wait $p; echo $?; kill $p 2> /dev/null; echo $?", 0, "in\n0\n143\n1\n"),
+            ("f() { while true; do /bin/sleep 0.01; done; }; f & kill -9 $!; wait; f | cat & kill $!; wait $!; echo $?", 0, "143\n"),
+            ("/bin/sh -c 'trap \"exit 5\" HUP; echo on; while :; do sleep 0.01; done' & sleep 0.3; kill -HUP $!; wait $!; echo $?", 0, "on\n5\n"),
+            ("cd / && env X=1 /bin/sleep 60 & [ $! -lt 100000000 ] && /bin/kill $!; wait $!; echo $?; cd; /bin/sleep 60 & kill -9 $!; wait $!; echo $?", 0, "143\n137\n"),
+        ]);
+    }
+
+    /// `$(...)` waits for whoever can still write into it, and for nobody else.
+    #[test]
+    fn jobs_in_a_substitution() {
+        check("late", &[
+            ("x=$( (sleep 0.1; echo late) & ); echo $x; echo $(/bin/echo program & )", 0, "late\nprogram\n"),
+            ("for i in 1 2 3; do p=$(cd /; { sleep 60; /bin/sleep 60; } > /dev/null 2>&1 & echo $!); kill $p; done; echo $? $((SECONDS < 9))", 0, "0 1\n"),
+        ]);
+    }
+
     #[test]
     fn waiting_only_for_ones_own_jobs() {
         check("own", &[
             ("( sleep 0.1 & wait; echo in ) & wait; echo out", 0, "in\nout\n"),
             ("f() { sleep 0.1 & wait; echo in; }; f & wait $!; (sleep 60 &); wait; echo out", 0, "in\nout\n"),
             ("sleep 60 & sh -c 'sleep 0.1 & wait; echo built'; echo $(jobs | tail -n 1 | cut -d ' ' -f 1-5); kill $!", 0, "built\n[3] running sleep 60\n"),
-            ("(exit 3) & p=$!; (wait $p; echo $?); wait $p; echo $?", 0, "127\n3\nwait: %4 is no job of this shell\n"),
+            ("(exit 3) & p=$!; (wait $p 2> /dev/null; echo $?); wait $p; echo $?", 0, "127\n3\n"),
         ]);
     }
 

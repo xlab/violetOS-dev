@@ -15,6 +15,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 pub fn run(arguments: Vec<String>) -> i32 {
     let request = match Request::read(&arguments) {
@@ -60,6 +61,12 @@ pub fn run(arguments: Vec<String>) -> i32 {
         }
     };
     let status = shell.run_text(&text, &mut io);
+    // What it left in the background goes on without it, as far as that is programs. The rest needs this process.
+    let job = io.job.clone();
+    drop(io);
+    while !job.is_cancelled() && shell.background.lock().unwrap().iter().any(|background| background.job.is_busy()) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     if let Some(Leave::Exit(status)) = shell.leave { status } else { status }
 }
 
