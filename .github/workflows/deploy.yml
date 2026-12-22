@@ -1,0 +1,47 @@
+# violetos.dev on Cloudflare Pages. The phone's image is not part of the site: it comes
+# from os-image.yml through R2 (docs/deploy-cloudflare.md).
+name: Deploy
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: deploy
+
+env:
+  IMAGE_REGISTRY: container.cloud/xlab
+  CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+
+jobs:
+  site:
+    name: violetos.dev
+    runs-on: ubuntu-latest-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out TinyARM and WraithTerm
+        run: git submodule update --init vendor/tinyarm vendor/wraithterm
+      - name: Log in to container.cloud
+        env:
+          CONTAINER_CLOUD_BOT_TOKEN: ${{ secrets.CONTAINER_CLOUD_BOT_TOKEN }}
+          TRYLLE_BOT_TOKEN: ${{ secrets.TRYLLE_BOT_TOKEN }}
+        run: bash scripts/ci/docker-oidc-login.sh "${IMAGE_REGISTRY}" --mode pull
+      - name: Get the builder image
+        run: scripts/builder-image.sh --ensure
+      - name: Build what the page loads
+        run: scripts/builder-image.sh --run make wraithterm install tinyarm
+      - name: Test and build the site
+        env:
+          VITE_PACKS_BASE_URL: https://cdn.violetos.dev/packs
+          VITE_TUNNEL_URL: wss://net.violetos.dev/tcp
+          BUILDER_ENV: VITE_PACKS_BASE_URL VITE_TUNNEL_URL
+        run: scripts/builder-image.sh --run make test-web build
+      - name: Deploy to Pages
+        env:
+          BUILDER_ENV: CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN
+        run: scripts/builder-image.sh --run make deploy-site
+      - name: Look at what is served
+        run: scripts/check-site.sh https://violetos.dev https://cdn.violetos.dev/packs

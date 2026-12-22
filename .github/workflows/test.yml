@@ -1,0 +1,37 @@
+# Types and unit tests of the page and of the phone's shell. The native boot of the
+# phone is in os-image.yml, which has the image to boot.
+name: Test
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: ["main"]
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_REGISTRY: container.cloud/xlab
+
+jobs:
+  test:
+    name: Page and shell
+    runs-on: ubuntu-latest-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out TinyARM and WraithTerm
+        run: git submodule update --init vendor/tinyarm vendor/wraithterm
+      - name: Log in to container.cloud
+        env:
+          CONTAINER_CLOUD_BOT_TOKEN: ${{ secrets.CONTAINER_CLOUD_BOT_TOKEN }}
+          TRYLLE_BOT_TOKEN: ${{ secrets.TRYLLE_BOT_TOKEN }}
+        run: bash scripts/ci/docker-oidc-login.sh "${IMAGE_REGISTRY}" --mode pull
+      - name: Get the builder image
+        run: scripts/builder-image.sh --ensure
+      - name: Build what the page loads
+        run: scripts/builder-image.sh --run make wraithterm install tinyarm
+      - name: Test
+        run: scripts/builder-image.sh --run make typecheck test-web test-vsh

@@ -18,7 +18,7 @@ ZIG            ?= $(shell [ -x /opt/zig-0.17.0/zig ] && echo /opt/zig-0.17.0/zig
 STATE          ?= $(TMPDIR)violetos-native
 export TINYARM_DIR VIOLETOS_TREE DEV_PORT ZIG
 
-.PHONY: help init image source all tinyarm vsh pack install dev build preview
+.PHONY: help init wraithterm image source all tinyarm vsh pack install dev build preview deploy-site
 .PHONY: test typecheck test-web test-vsh test-pack test-shell native clean
 
 help: ## Show this list
@@ -26,8 +26,10 @@ help: ## Show this list
 
 init: ## Fetch the submodules that are missing, build WraithTerm, install packages
 	@for module in vendor/tinyarm vendor/wraithterm VioletOS; do [ -e $$module/.git ] || git submodule update --init $$module; done
-	@[ -f vendor/wraithterm/packages/wraith/dist/index.js ] || (cd vendor/wraithterm && npm ci --no-audit --no-fund && npm run build:sdk)  # install copies what is built
-	$(MAKE) install
+	$(MAKE) wraithterm install
+
+wraithterm:  # `install` copies what this builds
+	@[ -f vendor/wraithterm/packages/wraith/dist/index.js ] || (cd vendor/wraithterm && npm ci --no-audit --no-fund && npm run build:sdk)
 
 image: ## Build the phone's image from VIOLETOS_TREE in Docker: packs/source/built
 	scripts/build-image.sh
@@ -59,6 +61,9 @@ build: ## Build the static site into webapp/dist (packs are served beside it)
 
 preview: build ## Serve the built site
 	cd webapp && pnpm preview
+
+deploy-site: ## Put webapp/dist on Cloudflare Pages (CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN)
+	cd webapp && wrangler pages deploy --project-name violetos --branch main --commit-dirty=true
 
 test: typecheck test-web test-vsh test-pack test-shell ## Every check (test-shell boots the phone)
 
