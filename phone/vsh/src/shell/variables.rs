@@ -1,7 +1,7 @@
 //! A shell's variables, and the names that stand for something it knows itself.
 
 use crate::parse::is_name;
-use crate::shell::{Frame, Shell};
+use crate::shell::{Frame, Options, Shell};
 use crate::shell::sum;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -253,6 +253,8 @@ impl Shell {
             "_" => self.last_word.clone(),
             "PPID" => self.processes.iter().nth_back(1).copied().unwrap_or_else(|| unsafe { libc::getppid() }).to_string(),
             "UID" | "EUID" => unsafe { libc::getuid() }.to_string(),
+            "SHELLOPTS" => Options::NAMES.into_iter().filter(|name| self.options.has(name)).collect::<Vec<_>>().join(":"),
+            "BASHOPTS" => Options::known().into_iter().filter(|name| self.options.is_on(name)).collect::<Vec<_>>().join(":"),
             "OSTYPE" => "linux".into(),
             "BASH" => "/bin/bash".into(),
             "BASH_VERSION" => BASH_VERSION.into(),

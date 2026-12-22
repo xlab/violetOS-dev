@@ -36,8 +36,12 @@ impl Shell {
                 let names = if is_pattern { glob::expand(&field, &self.cwd, &self.options) } else { Vec::new() };
                 if !names.is_empty() {
                     out.extend(names);
-                } else if !is_pattern || !self.options.nullglob {
-                    out.push(field.into_iter().map(|(c, _)| c).collect());
+                } else if !is_pattern || !self.options.nullglob || self.options.failglob {
+                    let word = field.into_iter().map(|(c, _)| c).collect();
+                    if is_pattern && self.options.failglob {
+                        return Err(format!("no match: {word}"));
+                    }
+                    out.push(word);
                 }
             }
         }
@@ -54,7 +58,15 @@ impl Shell {
     /// The same, where `*` and its like keep their meaning unless they are quoted.
     pub fn pattern(&mut self, word: &Word, io: &Streams) -> Result<Pattern, String> {
         let mut out = Pattern::new();
-        self.pieces(word, io, &mut |text, quoted| out.extend(text.chars().map(|c| (c, quoted))))?;
+        self.pieces(word, io, &mut |text, quoted| {
+            for c in text.chars() {
+                match out.last_mut() {
+                    // One from a variable quotes there.
+                    Some(last) if !quoted && *last == ('\\', false) => *last = (c, true),
+                    _ => out.push((c, quoted)),
+                }
+            }
+        })?;
         Ok(out)
     }
 
@@ -199,8 +211,9 @@ impl Shell {
                 values.iter_mut().for_each(|value| *value = trim(value, &pattern, *from_end, *most));
             }
             Some(Change::Replace { every, edge, pattern, with }) => {
-                let (pattern, with) = (self.pattern(pattern, io)?, self.text(with, io)?);
-                values.iter_mut().for_each(|value| *value = replace(value, &pattern, &with, *every, *edge));
+                let (pattern, with) = (self.pattern(pattern, io)?, self.pattern(with, io)?);
+                let any_case = self.options.nocasematch;
+                values.iter_mut().for_each(|value| *value = replace(value, &pattern, &with, *every, *edge, any_case));
             }
             Some(Change::Slice { from, length }) => {
                 let from = self.sum(from, io)?;
@@ -362,18 +375,26 @@ fn trim(value: &str, pattern: &Pattern, from_end: bool, most: bool) -> String {
     text[..start.unwrap_or(text.len())].iter().collect()
 }
 
-fn replace(value: &str, pattern: &Pattern, with: &str, every: bool, edge: Option<char>) -> String {
-    let text: Vec<char> = value.chars().collect();
+/// In what replaces a match, `&` is that match.
+fn replace(value: &str, pattern: &Pattern, with: &Pattern, every: bool, edge: Option<char>, any_case: bool) -> String {
+    let characters: Vec<char> = value.chars().collect();
+    let (mut pattern, mut text) = (Cow::Borrowed(pattern), Cow::Borrowed(&characters));
+    if any_case {
+        glob::make_small(pattern.to_mut(), text.to_mut());
+    }
+    let replaced = |found: Range<usize>| -> String {
+        with.iter().flat_map(|with| if *with == ('&', false) { &characters[found.clone()] } else { std::slice::from_ref(&with.0) }).collect()
+    };
     let mut out = String::new();
     let mut at = 0;
     while at < text.len() {
         let found = if edge == Some('%') {
-            glob::matches(pattern, &text[at..]).then_some(text.len() - at)
+            glob::matches(&pattern, &text[at..]).then_some(text.len() - at)
         } else {
-            glob::prefix(pattern, &text[at..], true)
+            glob::prefix(&pattern, &text[at..], true)
         };
         if let Some(length) = found.filter(|&length| length > 0) {
-            out += with;
+            out += &replaced(at..at + length);
             at += length;
             if !every {
                 break;
@@ -381,15 +402,15 @@ fn replace(value: &str, pattern: &Pattern, with: &str, every: bool, edge: Option
         } else if edge == Some('#') {
             break;
         } else {
-            out.push(text[at]);
+            out.push(characters[at]);
             at += 1;
         }
     }
     // An empty pattern stands for the edge itself: `${x/#/before}`.
     match edge {
-        Some('#') if pattern.is_empty() => format!("{with}{value}"),
-        Some('%') if pattern.is_empty() => format!("{value}{with}"),
-        _ => out + &text[at..].iter().collect::<String>(),
+        Some('#') if pattern.is_empty() => replaced(0..0) + value,
+        Some('%') if pattern.is_empty() => value.to_string() + &replaced(0..0),
+        _ => out + &characters[at..].iter().collect::<String>(),
     }
 }
 

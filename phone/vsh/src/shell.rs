@@ -8,7 +8,6 @@ pub mod variables;
 use crate::builtins;
 use crate::bytes::{decode, encode, from_os, to_os};
 use crate::parse::escape::quote;
-use crate::glob::{self, characters};
 use crate::history::History;
 use crate::job::{Job, Process, Trapped, know, new_number};
 use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Script, Simple, TOO_DEEP, Target, Value, Word, parse_begun};
@@ -126,6 +125,14 @@ pub struct Options {
     pub inherit_errexit: bool,
     /// Aliases mean something: where somebody types, and in `sh`, but not in `bash`.
     pub expand_aliases: bool,
+    /// A pattern that matches nothing is an error.
+    pub failglob: bool,
+    /// Patterns match names whatever their case is.
+    pub nocaseglob: bool,
+    /// The same for `case`, `[[ ]]` and `${name/pattern/text}`.
+    pub nocasematch: bool,
+    /// The last part of a pipeline is no subshell.
+    pub lastpipe: bool,
 }
 
 impl Options {
@@ -199,9 +206,54 @@ impl Options {
             "globstar" => &mut self.globstar,
             "inherit_errexit" => &mut self.inherit_errexit,
             "expand_aliases" => &mut self.expand_aliases,
+            "failglob" => &mut self.failglob,
+            "nocaseglob" => &mut self.nocaseglob,
+            "nocasematch" => &mut self.nocasematch,
+            "lastpipe" => &mut self.lastpipe,
             _ => return None,
         })
     }
+
+    /// `shopt -s NAME` and `-u`
+    pub fn turn(&mut self, name: &str, on: bool) -> Result<(), String> {
+        match self.extra(name) {
+            Some(option) => *option = on,
+            None if on && Self::MISSING.contains(&name) => return Err(format!("{name} is not supported")),
+            None if !Self::known().contains(&name) => return Err(format!("no option {name}")),
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Whether `shopt` has it on.
+    pub fn is_on(&self, name: &str) -> bool {
+        self.clone().extra(name).map_or(Self::ALWAYS.contains(&name), |option| *option)
+    }
+
+    /// What `shopt` lists.
+    pub fn known() -> Vec<&'static str> {
+        let here = ["dotglob", "expand_aliases", "failglob", "globstar", "inherit_errexit", "lastpipe", "nocaseglob", "nocasematch", "nullglob"];
+        let mut all = [&here[..], &Self::ALWAYS, &Self::IDLE, &Self::MISSING].concat();
+        all.sort();
+        all
+    }
+
+    /// How it is here anyway,
+    const ALWAYS: [&str; 13] = [
+        "checkwinsize", "cmdhist", "complete_fullquote", "extquote", "force_fignore", "globasciiranges", "globskipdots", "hostcomplete",
+        "interactive_comments", "patsub_replacement", "progcomp", "promptvars", "sourcepath",
+    ];
+    /// what makes no difference to a script, and
+    const IDLE: [&str; 21] = [
+        "array_expand_once", "assoc_expand_once", "autocd", "cdspell", "checkhash", "checkjobs", "direxpand", "dirspell", "gnu_errfmt",
+        "histappend", "histreedit", "histverify", "huponexit", "lithist", "login_shell", "mailwarn", "no_empty_cmd_completion",
+        "noexpand_translation", "progcomp_alias", "restricted_shell", "varredir_close",
+    ];
+    /// what a script would miss.
+    const MISSING: [&str; 16] = [
+        "bash_source_fullpath", "cdable_vars", "compat31", "compat32", "compat40", "compat41", "compat42", "compat43", "compat44", "execfail",
+        "extdebug", "extglob", "localvar_inherit", "localvar_unset", "shift_verbose", "xpg_echo",
+    ];
 
     /// `$-`
     pub fn letters(&self, interactive: bool) -> String {
@@ -845,13 +897,13 @@ impl Shell {
         status
     }
 
-    /// Every stage is a subshell on a thread of its own.
-    fn stages(&mut self, stages: &[Command], io: &mut Streams) -> i32 {
+    /// Every stage is a subshell on a thread of its own, but for the last one after `shopt -s lastpipe`.
+    fn stages(&mut self, stages: &[Command], outer: &mut Streams) -> i32 {
         if self.depth == DEEPEST {
-            return self.too_deep(io);
+            return self.too_deep(outer);
         }
-        self.is_more_than_a_program(io);
-        let io = self.last_streams(io);
+        self.is_more_than_a_program(outer);
+        let io = self.last_streams(outer);
         let (last, others) = stages.split_last().unwrap();
         self.tell_command(last);
         let run = |mut shell: Shell, stage: &Command, mut streams: Streams| {
@@ -882,7 +934,14 @@ impl Shell {
                 }
             }
             // Its input goes with it, before the others are waited for: a stage that still writes must see that nobody reads.
-            let status = run(self.subshell(), last, Streams { input, ..io });
+            let mut streams = Streams { input, ..io };
+            let status = if self.options.lastpipe && !self.is_typed_into() {
+                let status = self.before(true, |shell| shell.command(last, &mut streams));
+                outer.follow(streams, &[0]);
+                status
+            } else {
+                run(self.subshell(), last, streams)
+            };
             running.into_iter().map(|thread| thread.join().unwrap_or(1)).chain([status]).collect()
         });
         self.statuses = statuses;
@@ -1021,11 +1080,11 @@ impl Shell {
     }
 
     fn case(&mut self, word: &Word, arms: &[Arm], io: &mut Streams) -> Result<i32, String> {
-        let text = characters(&self.text(word, io)?);
+        let text = self.text(word, io)?;
         let (mut status, mut run) = (0, false);
         for arm in arms {
             for pattern in &arm.patterns {
-                run = run || glob::matches(&self.pattern(pattern, io)?, &text);
+                run = run || self.fits(pattern, &text, io)?;
             }
             if run {
                 status = self.run(&arm.body.0, io);
@@ -1803,6 +1862,22 @@ mod tests {
         check("substitution", &[
             ("cat <(echo a) <(echo b; exit 3); echo $?; /bin/cat --  <(echo c)", 0, "a\nb\n0\nc\n"),
             ("f=<(echo d); [ -e $f ] || echo gone; for f in <(echo e); do cat $f; done", 0, "gone\ne\n"),
+        ]);
+    }
+
+    #[test]
+    fn options_of_shopt() {
+        check("shopt", &[
+            ("shopt -u extglob dotglob promptvars; echo $?; shopt -q extglob; echo $?; shopt -p nullglob extglob; shopt -s extglob histappend; shopt nosuch", 1,
+                "0\n1\nshopt -u nullglob\nshopt -u extglob\nshopt: extglob is not supported\nshopt: no option nosuch\n"),
+            ("shopt -so pipefail; shopt -po pipefail xtrace; shopt -qo pipefail; echo $?; shopt -uo pipefail; shopt -o | grep pipe; echo $SHELLOPTS", 0,
+                "set -o pipefail\nset +o xtrace\n0\npipefail            \toff\nbraceexpand:hashall:interactive-comments\n"),
+            ("(shopt -s nocasematch; [[ ABÉ == a?é ]] && [[ xAy =~ a(Y) ]] && case B in [a-c]) x=aAb; echo ${BASH_REMATCH[1]} ${x//A/-} ${x#A};; esac; [ A = a ]); [[ A == a ]]", 1, "y --b aAb\n"),
+            ("(shopt -s nocaseglob; touch x.TXT y.txt; echo *.txt; echo $BASHOPTS | grep -o nocaseg)", 0, "x.TXT y.txt\nnocaseg\n"),
+            ("shopt -s failglob; f() { a=(n*o); echo no; }; f; echo no\necho $?; [[ -e n*o ]]; case x in n*o) ;; *) echo x; esac; for i in n*o; do echo no; done\necho $?; shopt -u failglob", 0,
+                "1\nx\n1\nno match: n*o\nno match: n*o\n"),
+            ("(shopt -s lastpipe; echo a b | read x y; seq 3 | while read n; do s=$((s + n)); done; echo $x-$y $s; f() { echo | return 4; }; f; echo $?; false | true; echo ${PIPESTATUS[@]}; seq 99999 | exit 5)", 5,
+                "a-b 6\n4\n1 0\n"),
         ]);
     }
 

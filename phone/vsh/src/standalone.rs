@@ -2,7 +2,6 @@
 //! input, for programs that start one. /bin/sh and /bin/bash are scripts whose
 //! interpreter is this program (scripts/pack.mjs), so their name comes first.
 
-use crate::builtins::ALWAYS;
 use crate::bytes;
 use crate::history::History;
 use crate::job::{Job, Process, know};
@@ -108,10 +107,8 @@ impl Request {
                         rest = after;
                         if letter == 'o' {
                             options.name(named, on)?;
-                        } else if let Some(option) = options.extra(named) {
-                            *option = on;
-                        } else if !ALWAYS.contains(&named.as_str()) {
-                            return Err(format!("no option {named}"));
+                        } else {
+                            options.turn(named, on)?;
                         }
                     }
                     letter => options.letter(letter, on)?,

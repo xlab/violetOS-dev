@@ -30,8 +30,8 @@ impl Shell {
                 let left = self.text(left, io)?;
                 match operator.as_str() {
                     "=~" => return self.matches_regex(&left, right, io),
-                    "=" | "==" => glob::matches(&self.pattern(right, io)?, &characters(&left)),
-                    "!=" => !glob::matches(&self.pattern(right, io)?, &characters(&left)),
+                    "=" | "==" => self.fits(right, &left, io)?,
+                    "!=" => !self.fits(right, &left, io)?,
                     _ => {
                         let right = self.text(right, io)?;
                         match test_words(self, &left, operator, &right, sum::evaluate) {
@@ -50,11 +50,17 @@ impl Shell {
         Ok(!yes as i32)
     }
 
+    /// Whether the word is the pattern of the text, in `[[ ]]` and `case`.
+    pub fn fits(&mut self, word: &Word, text: &str, io: &Streams) -> Result<bool, String> {
+        let pattern = self.pattern(word, io)?;
+        Ok(glob::matches_as(&pattern, &characters(text), self.options.nocasematch))
+    }
+
     /// Quoted text stands for itself. `BASH_REMATCH` gets the match and its groups. 2: it is no regular expression.
     fn matches_regex(&mut self, text: &str, pattern: &Word, io: &Streams) -> Result<i32, String> {
         let mut regex = String::new();
         self.pieces(pattern, io, &mut |text, quoted| regex += &if quoted { literal(text) } else { text.into() })?;
-        let regex = match Regex::new(&regex, true, false) {
+        let regex = match Regex::new(&regex, true, self.options.nocasematch) {
             Ok(regex) => regex,
             Err(error) => {
                 self.complain(io, &error.to_string());

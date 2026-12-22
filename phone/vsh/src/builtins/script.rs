@@ -6,7 +6,7 @@ use super::{Builtin, Call, Options, number, usage};
 use crate::bytes::{self, decode, encode, from_os};
 use crate::parse::escape::{in_quotes, quote};
 use crate::program::{NOT_FOUND, NOT_RUNNABLE};
-use crate::shell::{Leave, Shell, stands_in};
+use crate::shell::{self, Leave, Shell, stands_in};
 use crate::standalone::{self, How};
 use crate::streams::{End, Input, Reader, arrives};
 use crate::shell::sum;
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "set", usage: "[-eufxanC] [-o pipefail] [--] [ARGUMENT]..  options, off with +; arguments", run: set },
-    Builtin { name: "shopt", usage: "[-s|-u|-p] NAME..  nullglob dotglob globstar inherit_errexit expand_aliases", run: shopt },
+    Builtin { name: "shopt", usage: "[-supqo] [NAME]..  on, off, to read again, only the status, as set -o", run: shopt },
     Builtin { name: "shift", usage: "[N]", run: shift },
     Builtin { name: "local", usage: "[-aAir] NAME[=VALUE]..  only in this function", run: declare },
     Builtin { name: "declare", usage: "[-aAirxgp] [+xi] [NAME[=VALUE]]..  -A: elements with names; -f, -F: functions", run: declare },
@@ -91,7 +91,7 @@ fn set(call: &mut Call) -> io::Result<i32> {
 
 /// `set -o` for people, `set +o` for a shell to read again.
 fn list_options(call: &mut Call, for_people: bool) -> io::Result<i32> {
-    for name in crate::shell::Options::NAMES {
+    for name in shell::Options::NAMES {
         let on = call.shell.options.has(name);
         if for_people {
             writeln!(call.out, "{name:<15}\t{}", if on { "on" } else { "off" })?;
@@ -102,37 +102,42 @@ fn list_options(call: &mut Call, for_people: bool) -> io::Result<i32> {
     Ok(0)
 }
 
-/// How it is here anyway, or about what a phone does not have.
-pub const ALWAYS: [&str; 11] = [
-    "extquote", "checkwinsize", "histappend", "cmdhist", "lithist", "interactive_comments", "promptvars", "progcomp",
-    "sourcepath", "huponexit", "globasciiranges",
-];
-
 fn shopt(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("suqp", "")?;
-    if options.rest.is_empty() && (options.has('s') || options.has('u')) {
-        return Err(usage("-s and -u need a NAME"));
+    let options = call.options("suqpo", "")?;
+    // -o: those of `set -o`.
+    let (of_set, on, changes) = (options.has('o'), options.has('s'), options.has('s') || options.has('u'));
+    let is_on = |call: &Call, name: &str| if of_set { call.shell.options.has(name) } else { call.shell.options.is_on(name) };
+    let known = if of_set { shell::Options::NAMES.to_vec() } else { shell::Options::known() };
+    let mut names: Vec<&str> = options.rest.iter().map(String::as_str).collect();
+    if names.is_empty() {
+        names = known.iter().copied().filter(|name| !changes || is_on(call, name) == on).collect();
     }
-    let all = ["nullglob", "dotglob", "globstar", "inherit_errexit", "expand_aliases"].into_iter().chain(ALWAYS).map(String::from).collect();
     let mut status = 0;
-    for name in if options.rest.is_empty() { &all } else { &options.rest } {
-        let mut always = true;
-        let option = if ALWAYS.contains(&name.as_str()) { Some(&mut always) } else { call.shell.options.extra(name) };
-        let Some(option) = option else { return Err(usage(&format!("no option {name}"))) };
-        if options.has('s') || options.has('u') {
-            *option = options.has('s');
-        } else {
-            status |= !*option as i32;
-            if options.has('p') {
-                writeln!(call.out, "shopt -{} {name}", if *option { 's' } else { 'u' })?;
-            } else if !options.has('q') {
-                let state = if *option { "on" } else { "off" };
-                writeln!(call.out, "{name}\t{state}")?;
+    for name in names {
+        if changes && !options.rest.is_empty() {
+            let done = if of_set { call.shell.options.name(name, on) } else { call.shell.options.turn(name, on) };
+            if let Err(what) = done {
+                call.complain(&what);
+                status = 1;
             }
+            continue;
+        }
+        if !known.contains(&name) {
+            call.complain(&format!("no option {name}"));
+            status = 1;
+            continue;
+        }
+        let is_on = is_on(call, name);
+        // Without a name, off is an answer like any other.
+        status |= (!is_on && !options.rest.is_empty()) as i32;
+        if options.has('p') {
+            let (command, sign) = if of_set { ("set", if is_on { "-o" } else { "+o" }) } else { ("shopt", if is_on { "-s" } else { "-u" }) };
+            writeln!(call.out, "{command} {sign} {name}")?;
+        } else if !options.has('q') {
+            writeln!(call.out, "{name:<20}\t{}", if is_on { "on" } else { "off" })?;
         }
     }
-    // Without a name, off is an answer like any other.
-    Ok(if options.rest.is_empty() { 0 } else { status })
+    Ok(status)
 }
 
 fn shift(call: &mut Call) -> io::Result<i32> {

@@ -84,7 +84,7 @@ fn options_of_the_programs() {
         ("echo a > in; uniq in out; cat out; printf 'b1\\na2\\n' | sort -k1.2; basename foo-a -a; basename a b c; cd / /; less f f", 1,
             "a\nb1\na2\nfoo\nbasename: needs -a for several paths\ncd: goes to one folder\nless: shows one file\n"),
         ("chmod 755 f; mkdir d; ls -F; realpath -q no/file; echo $?; realpath d/new | grep -o d/new; type -a cat | wc -l | tr -d ' '", 0, "d/\nf*\ng\nin\nold\nout\n1\nd/new\n1\n"),
-        ("env -u HOME -u TERM env | grep -cE '^(HOME|TERM)='; shopt -p | grep -c nullglob; shopt -s", 1, "0\n1\nshopt: -s and -u need a NAME\n"),
+        ("env -u HOME -u TERM env | grep -cE '^(HOME|TERM)='; shopt -p | grep -c nullglob; shopt -s | grep -c lastpipe", 1, "0\n1\n0\n"),
     ]);
 }
 
@@ -244,6 +244,8 @@ fn as_bash_has_it() {
         ("[ ! -a / ] && [ ! -o errexit ] && [ '' -o x ] && ! [ '' -a x ] && shopt -s nullglob && [ a = a ] && echo [ no*thing ]; shopt -u nullglob", 0, "[ ]\n"),
         ("x=\"it's\" y='a b' z=$'a\\nb'; echo ${x@Q} \"${y@Q}\" ${z@Q} ${x@U} ${x@u}; e='a\\tb'; echo \"${e@E}\"; n=x; echo ${!n@Q}", 0, "'it'\\''s' 'a b' $'a\\nb' IT'S It's\na\tb\n'it'\\''s'\n"),
         ("x=hello z=straße; echo ${x^^[!l]} ${x^[h]} ${x^[e]} ${x,,?} \"${x^^[hl]}\" ${z^^}", 0, "HEllO Hello hello hello HeLLo STRAßE\n"),
+        ("x=abcb r='[&]'; echo \"${x/b/<&>} ${x//b/\\&\"&\"}\" ${x//b/$r\"$r\"} ${x/#a/&\\\\&} ${x/%/&.}; p='\\*' x='a*b'; echo ${x/$p/-}; [[ xx == $p ]] || [[ '*' == $p ]] && echo y", 0,
+            "a<b>cb a&&c&& a[b][&]c[b][&] a\\abcb abcb.\na-b\ny\n"),
         ("printf '%b|' '\\101' '\\1010'; echo -e '\\101 \\0101'; printf '%ld %5.1lf %zu\\n' 1 4.5 6", 0, "A|A0|\\101 A\n1   4.5 6\n"),
         ("set -e; set -o | grep -E '^(errexit|xtrace)'; set +o | grep errexit; eval \"$(set +o)\"; echo $-; set -u; eval \"$(set +o)\"; echo $-", 0, "errexit        \ton\nxtrace         \toff\nset -o errexit\nhB\nhuB\n"),
         ("[ $BASHPID = $$ ]; echo $?; ([ $BASHPID = $$ ]; echo $?)", 0, "0\n1\n"),
