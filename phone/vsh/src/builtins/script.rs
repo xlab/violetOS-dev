@@ -76,15 +76,16 @@ fn set(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
+/// How it is here anyway, or about what a phone does not have.
+pub const ALWAYS: [&str; 12] = [
+    "expand_aliases", "extquote", "checkwinsize", "histappend", "cmdhist", "lithist", "interactive_comments", "promptvars", "progcomp",
+    "sourcepath", "huponexit", "globasciiranges",
+];
+
 fn shopt(call: &mut Call) -> io::Result<i32> {
     let options = call.options("suqop", "")?;
     let mut status = 0;
     for name in &options.rest {
-        // How it is here anyway, or about what a phone does not have.
-        const ALWAYS: [&str; 12] = [
-            "expand_aliases", "extquote", "checkwinsize", "histappend", "cmdhist", "lithist", "interactive_comments", "promptvars", "progcomp",
-            "sourcepath", "huponexit", "globasciiranges",
-        ];
         let mut always = true;
         let option = if ALWAYS.contains(&name.as_str()) { Some(&mut always) } else { call.shell.options.extra(name) };
         let Some(option) = option else { return Err(usage(&format!("no option {name}"))) };

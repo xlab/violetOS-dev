@@ -37,6 +37,8 @@ fn a_script_from_a_file_or_from_the_input() {
     assert_eq!(run(&[file.to_str().unwrap(), "x"], "in "), (4, "in x\n".into(), String::new()));
     std::fs::remove_file(&file).unwrap();
     assert_eq!(run(&[], "echo a; cat; false"), (1, "a\n".into(), String::new()));
+    assert_eq!(run(&["-es", "x", "y"], "echo $1 $#\n/bin/cat\nin\n"), (0, "x 2\nin\n".into(), String::new()));
+    assert_eq!(run(&[], "/usr/bin/true\necho a\nexit 4\nfi"), (4, "a\n".into(), String::new()));
     assert_eq!(run(&["/no/file"], "").0, 127);
 }
 
@@ -73,6 +75,7 @@ fn it_ends_when_nobody_reads_what_it_writes() {
 fn what_it_does_not_understand() {
     assert_eq!(run(&["-c"], "").0, 2);
     assert_eq!(run(&["--wrong"], "").0, 2);
+    assert_eq!(run(&["-O", "wrong", "-c", "echo no"], "").0, 2);
     assert_eq!(run(&["-o", "wrong", "-c", "echo no"], "").1, "");
 }
 

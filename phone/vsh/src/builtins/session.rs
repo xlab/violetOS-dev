@@ -8,6 +8,8 @@ use crate::parse::escape::in_quotes;
 use crate::job::{Job, Process, known};
 use crate::program;
 use crate::shell::{Leave, Shell, why};
+use crate::standalone::{Request, Source};
+use crate::streams::Input;
 use crate::tty::RESET_MODES;
 use crate::shell::variables::Variable;
 use std::ffi::CString;
@@ -27,7 +29,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "alias", usage: "[-p] [NAME='COMMAND']..", run: alias },
     Builtin { name: "unalias", usage: "[-a] NAME..", run: unalias },
     Builtin { name: "history", usage: "[-c | N]  lines typed before; -c forgets them", run: history },
-    Builtin { name: "sh", usage: "FILE [ARGUMENT].. | -c COMMAND  run a script", run: sh },
+    Builtin { name: "sh", usage: "[-euxfn] [-o NAME] [FILE [ARGUMENT].. | -c COMMAND | -s]  run a script, or what the input holds", run: sh },
     Builtin { name: "source", usage: "FILE [ARGUMENT]..  run a script in this shell", run: source },
     Builtin { name: ".", usage: "as source", run: source },
     Builtin { name: "which", usage: "NAME..  what a name runs", run: which },
@@ -214,15 +216,17 @@ fn history(call: &mut Call) -> io::Result<i32> {
 }
 
 fn sh(call: &mut Call) -> io::Result<i32> {
-    let mut shell = call.shell.fresh();
-    match call.args {
-        [flag, line, arguments @ ..] if flag == "-c" => {
-            shell.arguments = if arguments.is_empty() { vec!["sh".into()] } else { arguments.to_vec() };
-            Ok(shell.run_apart(line, call.io))
+    let request = match Request::read(&[&[call.name.to_string()], call.args].concat()) {
+        Ok(request) => request,
+        Err(what) => {
+            call.complain(&what);
+            return Ok(2);
         }
-        [file, ..] => Ok(shell.script(&call.shell.path(file), call.args, call.io)),
-        [] => Err(usage("needs a file; this is the shell already")),
+    };
+    if matches!(request.from, Source::Input) && matches!(call.io.input, Input::Tty(_)) {
+        return Err(usage("needs a file; this is the shell already"));
     }
+    Ok(call.shell.fresh().run_apart(request, call.io))
 }
 
 fn source(call: &mut Call) -> io::Result<i32> {

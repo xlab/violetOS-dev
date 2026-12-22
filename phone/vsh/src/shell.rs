@@ -9,9 +9,10 @@ use crate::parse::escape::quote;
 use crate::glob::{self, characters};
 use crate::history::History;
 use crate::job::{Job, Process, know};
-use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Next, Pipeline, Redirect, Simple, TOO_DEEP, Target, Value, Word, parse};
+use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Missing, Next, Pipeline, Redirect, Simple, TOO_DEEP, Target, Value, Word, parse, parse_begun};
 use crate::stack;
-use crate::streams::{End, Input, Output, Streams, descriptor, pipe};
+use crate::standalone::Request;
+use crate::streams::{End, Input, Output, Streams, descriptor, pipe, read_line};
 use crate::tty::Tty;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -329,11 +330,11 @@ impl Shell {
     }
 
     /// Runs a script in this fresh shell. `kill` takes it for a process.
-    pub fn run_apart(mut self, text: &str, io: &Streams) -> i32 {
+    pub fn run_apart(mut self, request: Request, io: &Streams) -> i32 {
         let mut io = Streams { job: io.job.within(false), ..io.clone() };
         let _known = io.job.known(&self.tty);
         self.processes.push(io.job.number);
-        self.run_text(text, &mut io)
+        request.run(&mut self, &mut io)
     }
 
     pub fn subshell(&self) -> Shell {
@@ -414,6 +415,50 @@ impl Shell {
             }
         };
         self.line = line;
+        self.status
+    }
+
+    /// Runs the commands that the input holds, each line as soon as it is whole: what follows is for whoever reads next,
+    /// and that may be one of the commands.
+    pub fn run_input(&mut self, io: &mut Streams) -> i32 {
+        let (mut text, mut line, mut next) = (String::new(), 1, 1);
+        // Else a long function would be parsed again for each of its lines.
+        let mut missing = Missing::Anything;
+        while self.leave.is_none() && !io.job.is_cancelled() {
+            let read = match read_line(&io.input, &io.job) {
+                Ok(read) => read,
+                Err(error) => {
+                    self.complain(io, &why(&error));
+                    return 1;
+                }
+            };
+            if read.is_empty() && text.is_empty() {
+                break;
+            }
+            let read = String::from_utf8_lossy(&read);
+            let may_be_complete = read.is_empty() || text.ends_with("\\\n") || missing.is_in(read.trim_end_matches('\n'));
+            text += &read;
+            next += 1;
+            if !may_be_complete {
+                continue;
+            }
+            match parse_begun(line, text.strip_suffix('\n').unwrap_or(&text), &self.aliases) {
+                Ok(list) if !self.options.noexec => drop(self.before(true, |shell| shell.run_lines(&list, io))),
+                Ok(_) => {}
+                Err((Error::Incomplete, waits_for)) if !read.is_empty() => {
+                    missing = waits_for;
+                    continue;
+                }
+                Err((error, _)) => {
+                    self.complain(io, &describe(&error));
+                    self.status = 2;
+                    break;
+                }
+            }
+            text.clear();
+            missing = Missing::Anything;
+            line = next;
+        }
         self.status
     }
 
@@ -1250,6 +1295,37 @@ mod tests {
             ("while true; do exec > l; break; done 2> m; echo in; cat l >&2", 0, "in\n"),
             ("trap 'cat o >&2' EXIT; f() { exec > o; }; f; echo in", 0, "in\n"),
             ("sh -c 'exec > p; echo in'; echo out; cat p", 0, "out\nin\n"),
+        ]);
+    }
+
+    /// The options of a shell are the same for `sh` and on a script's first line.
+    #[test]
+    fn a_shell_of_ones_own() {
+        check("own", &[
+            ("printf '#!/bin/bash -e\\nfalse\\necho no\\n' > s; chmod +x s; ./s; echo $?; printf '#!/usr/bin/env -S sh -eu\\necho $1 $-\\n$nope\\necho no' > s; ./s a; echo $?", 0,
+                "1\na ehuB\n1\nnope: unbound variable\n"),
+            ("printf '#!/bin/sh -Z' > s; chmod +x s; ./s; echo $?; sh -Z; echo $?; sh -c; sh -o wrong -c 'echo no'; sh -O wrong -c 'echo no'", 2,
+                "126\n2\n./s: no option -Z\nsh: no option -Z\nsh: -c needs a command\nsh: no option wrong\nsh: no option wrong\n"),
+            ("mkdir b; echo 'echo ${0%/*} $1' > b/tool; chmod +x b/tool; PATH=$PWD/b:$PATH; [ \"$(tool x)\" = \"$PWD/b x\" ] && b/tool y; cd b; ./tool z", 0, "b y\n. z\n"),
+            ("printf 'echo $1 $-\\nfalse\\necho on' > s; sh -e s a; echo $?; sh -x +e -- s b; sh -lic 'echo $0 $1' me you; sh -euo pipefail -c 'false | true; echo no'; echo $?", 0,
+                "a ehB\n1\nb hxB\non\nme you\n1\n+ echo b hxB\n+ false\n+ echo on\n"),
+            ("sh -O nullglob -O expand_aliases -c 'echo *.none'; sh -n -c 'echo no'; sh -nc 'fi'; sh no/file; echo $?; sh .; echo $?; printf 'a\\0b' > s; sh s", 126,
+                "\n127\n126\nunexpected fi\nno/file: No such file or directory\n.: Is a directory\ns: is no script\n"),
+            ("printf 'echo a; exit 3\\n\\0' > s; sh s", 3, "a\n"),
+        ]);
+    }
+
+    /// What a command reads is no part of the script, and the script ends where the shell does.
+    #[test]
+    fn a_script_from_the_input() {
+        check("input", &[
+            ("echo 'echo $0 $# $1' | sh; echo 'echo $# $1' | sh -s -- -a b; echo 'echo $# $1' | sh -es - a b", 0, "sh 0\n2 -a\n2 a\n"),
+            ("printf 'read x\\na line\\necho $x; exec cat\\nthe\\nrest' | sh", 0, "a line\nthe\nrest"),
+            ("printf 'read x\\na line\\necho $x; read x\\nrest\\necho $LINENO; cat; exit 4\\nrest\\n' > s; sh < s; echo $?; { sh; echo $?; } < s", 0, "a line\n3\nrest\n4\na line\n3\nrest\n4\n"),
+            ("printf 'f() {\\n  x=\"}\\n\"; cat <<E\\n}\\nfi\\nE\\n  if read y; then echo $y; fi\\n}; f |\\n# more\\n\\nsed s/^/-/\\nin\\necho a \\\\\\nb; (exit 5)' | sh", 5, "-}\n-fi\n-in\na b\n"),
+            ("printf 'for i in 1 2; do\\ndone=1; echo $i\\ndone\\ncase a in\\na) read x; echo $x;; esac\\nb\\nwhile read x; do echo $x\\ndone\\nc\\nd' | sh", 0, "1\n2\nb\nc\n"),
+            ("printf 'echo a\\nif true; then\\necho b\\n' | sh; printf 'echo a\\nfi\\necho b\\n' | sh", 2, "a\na\nthe line is not complete\nunexpected fi\n"),
+            ("printf 'set -e\\ntrap \"echo end\" EXIT\\nfalse\\necho no\\n' | sh; echo $?; printf 'echo no' | sh -n; echo 'X=1; cd /' | sh; echo ${X-none}; true | sh", 0, "end\n1\nnone\n"),
         ]);
     }
 

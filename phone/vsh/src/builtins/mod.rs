@@ -15,6 +15,7 @@ mod violet;
 mod xargs;
 
 pub use regex::{Regex, literal};
+pub use script::ALWAYS;
 pub use test::{BINARY_TESTS, is_unary_test, test_word, test_words};
 
 use crate::job::cancelled;

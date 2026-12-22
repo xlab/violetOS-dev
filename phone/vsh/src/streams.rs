@@ -5,7 +5,7 @@ use crate::parse::Redirect;
 use crate::tty::Tty;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::sync::{Arc, Mutex};
@@ -161,6 +161,31 @@ impl Reader {
         }
         Ok(())
     }
+}
+
+/// One line, with its end. What comes after it is still there for whoever reads next.
+pub fn read_line(input: &Input, job: &Arc<Job>) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    if let Input::File(file) = input
+        && file.metadata()?.is_file()
+    {
+        let mut block = [0; 4096];
+        while !line.ends_with(b"\n") {
+            let count = (&**file).read(&mut block)?;
+            let end = block[..count].iter().position(|&byte| byte == b'\n').map_or(count, |at| at + 1);
+            line.extend_from_slice(&block[..end]);
+            if count == 0 {
+                break;
+            }
+            (&**file).seek(SeekFrom::Current(end as i64 - count as i64))?;
+        }
+        return Ok(line);
+    }
+    let (mut reader, mut byte) = (Reader::new(input.clone(), job), [0]);
+    while !line.ends_with(b"\n") && reader.read(&mut byte)? > 0 {
+        line.push(byte[0]);
+    }
+    Ok(line)
 }
 
 /// Whether there is something to read, or an end, before `until`.

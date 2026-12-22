@@ -4,7 +4,7 @@
 use crate::builtins::{BINARY_TESTS, is_unary_test};
 use crate::parse::braces;
 use crate::parse::escape::unescape;
-use crate::parse::{Aliases, Change, Condition, Element, Error, Index, List, Parameter, Part, Target, Word, deeper, is_name, parse_nested, parse_tokens, push, start_at_home};
+use crate::parse::{Aliases, Change, Condition, Element, Error, Index, List, Missing, Parameter, Part, Target, Word, deeper, is_name, parse_nested, parse_tokens, push, start_at_home};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
@@ -30,6 +30,10 @@ pub struct Lexer<'a> {
     documents: Vec<(usize, String, bool, bool)>,
     /// How many things within things the words have so far.
     pub nested: usize,
+    /// On which line of its script the text begins.
+    pub line: usize,
+    /// What a text that is not complete waits for, if that is known.
+    pub missing: Option<Missing>,
 }
 
 /// What a `)` or an `esac` has yet to close.
@@ -46,7 +50,7 @@ const OPERATORS: [&str; 11] = [";;&", ";;", ";&", "&&", "||", "|&", ";", "&", "|
 const REDIRECTS: [&str; 10] = ["<<<", "<<-", "<<", "<>", "<&", ">>", ">&", ">|", "<", ">"];
 const BEFORE_COMMANDS: [&str; 10] = ["if", "then", "elif", "else", "while", "until", "do", "!", "time", "{"];
 
-fn ends_word(c: char) -> bool {
+pub fn ends_word(c: char) -> bool {
     " \t\n;&|()<>".contains(c)
 }
 
@@ -60,7 +64,7 @@ fn no_descriptor(number: &str) -> Error {
 
 impl<'a> Lexer<'a> {
     pub fn new(text: &'a [char]) -> Lexer<'a> {
-        Lexer { text, at: 0, documents: Vec::new(), nested: 0 }
+        Lexer { text, at: 0, documents: Vec::new(), nested: 0, line: 1, missing: None }
     }
 
     /// Reads what may hold more of its kind.
@@ -288,6 +292,7 @@ impl<'a> Lexer<'a> {
             let mut body = String::new();
             loop {
                 if self.at >= self.text.len() {
+                    self.missing = Some(Missing::Line(mark, strip));
                     return Err(Error::Incomplete);
                 }
                 let end = self.line_end();
@@ -499,7 +504,7 @@ impl<'a> Lexer<'a> {
             lexer.at += 1;
             lexer.documents = documents;
             let list;
-            (list, lexer.nested) = parse_tokens(tokens, lexer.text, &Aliases::new(), lexer.nested)?;
+            (list, lexer.nested) = parse_tokens(tokens, (lexer.line, lexer.text), &Aliases::new(), lexer.nested)?;
             Ok(list)
         })
     }
@@ -549,7 +554,7 @@ impl<'a> Lexer<'a> {
         }
         let list = self.nest(|lexer| {
             let list;
-            (list, lexer.nested) = parse_nested(&text, &Aliases::new())?;
+            (list, lexer.nested) = parse_nested(lexer.line, &text, &Aliases::new())?;
             Ok(list)
         })?;
         word.0.push(Part::Command { list, quoted });

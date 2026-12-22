@@ -3,6 +3,7 @@
 
 use crate::job::Job;
 use crate::shell::{Shell, stands_in, why};
+use crate::standalone::Request;
 use crate::streams::{Input, Output, Streams, arrives, pipe};
 use crate::tty::Tty;
 use std::fs::File;
@@ -23,15 +24,25 @@ const NOT_RUNNABLE: i32 = 126;
 enum Found {
     /// A program, and arguments that go before the user's.
     Program(PathBuf, Vec<String>),
-    /// A shell script: this shell reads it. The phone has no /bin/sh.
-    Script(PathBuf),
+    /// A shell script: this shell reads it. The phone has no /bin/sh. With what its first line gives that.
+    Script(PathBuf, Vec<String>),
 }
 
 impl Shell {
     pub fn external(&mut self, words: &[String], io: &Streams) -> i32 {
         let name = &words[0];
         match self.find(name) {
-            Ok(Found::Script(path)) => self.script(&path, words, io),
+            Ok(Found::Script(path, options)) => {
+                // As written if that is where it is, so that `dirname "$0"` finds its folder.
+                let file = if self.path(name) == path { name.clone() } else { path.to_string_lossy().into_owned() };
+                match Request::read(&[&["sh".into()], &options[..], &[file], &words[1..]].concat()) {
+                    Ok(request) => self.fresh().run_apart(request, io),
+                    Err(what) => {
+                        self.complain(io, &format!("{name}: {what}"));
+                        NOT_RUNNABLE
+                    }
+                }
+            }
             Ok(Found::Program(path, before)) => {
                 let mut arguments = before;
                 arguments.extend_from_slice(&words[1..]);
@@ -54,20 +65,6 @@ impl Shell {
                 status
             }
         }
-    }
-
-    /// Runs a file of shell commands with its own arguments; variables stay in it.
-    pub fn script(&mut self, path: &Path, words: &[String], io: &Streams) -> i32 {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) => {
-                self.complain(io, &format!("{}: {}", words[0], why(&error)));
-                return NOT_RUNNABLE;
-            }
-        };
-        let mut shell = self.subshell();
-        shell.arguments = words.to_vec();
-        shell.run_apart(&text, io)
     }
 
     /// Where a bare name is found, for `which` too.
@@ -102,15 +99,15 @@ impl Shell {
             };
         }
         let Some(line) = head.strip_prefix(b"#!") else {
-            return Ok(Found::Script(path));
+            return Ok(Found::Script(path, Vec::new()));
         };
         // The phone would read this line itself, but not for a file in /data, and it has neither sh nor env.
         let line = String::from_utf8_lossy(line.split(|&byte| byte == b'\n').next().unwrap_or(line)).into_owned();
-        let mut words = line.split_whitespace().skip_while(|word| word.ends_with("/env")).map(String::from);
+        let mut words = line.split_whitespace().skip_while(|word| word.ends_with("/env") || *word == "-S").map(String::from);
         let interpreter = words.next().unwrap_or_default();
         let base = interpreter.rsplit('/').next().unwrap_or_default();
         if matches!(base, "sh" | "bash" | "ash" | "dash" | "vsh") {
-            return Ok(Found::Script(path));
+            return Ok(Found::Script(path, words.collect()));
         }
         let Some(program) = Some(PathBuf::from(&interpreter)).filter(|path| path.is_file()).or_else(|| self.search(base)) else {
             return Err((NOT_RUNNABLE, format!("the phone has no {interpreter}")));

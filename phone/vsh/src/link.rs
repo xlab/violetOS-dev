@@ -317,6 +317,7 @@ mod tests {
         }
         for (line, shows) in [
             ("kill $$; kill -INT $$; kill 0; echo $?", "0"),
+            ("sh 2> /dev/null; echo $?", "1"),
             ("sh -c 'kill $$'; echo $?", "143"),
             ("sh -c 'kill 0'; echo $?", "143"),
             ("sh -c $'set -u\\necho $a\\necho no' 2> /dev/null; echo $?", "1"),
