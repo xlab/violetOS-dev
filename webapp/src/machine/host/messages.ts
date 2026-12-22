@@ -29,6 +29,8 @@ export type ToHost =
 export type FromHost =
   | {type: 'state'; session: number; change: Partial<MachineState>}
   | {type: 'power'; session: number; want: 'off' | 'reboot'}
+  /** The phone does not open its disk, and starts nothing without it. `why` is its own word. */
+  | {type: 'disk-closed'; session: number; why: string}
   /** An app on the phone starts or stops to listen. */
   | {type: 'microphone'; session: number; wanted: boolean}
   | {type: 'detached'}

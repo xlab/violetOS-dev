@@ -20,6 +20,7 @@ export function machineWithoutVm(why: string): Machine {
     readyAt: null,
     shell: 'waiting',
     micProblem: '',
+    diskUnreadable: false,
   };
   const refuse = () => Promise.reject(new Error(why));
   const nothing = () => {};

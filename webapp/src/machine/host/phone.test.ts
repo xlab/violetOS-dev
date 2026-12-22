@@ -34,6 +34,7 @@ beforeEach(() => {
     state: change => Object.assign(state, change),
     log: (stream, text) => (logs[stream] += text),
     power: want => events.push(want),
+    diskClosed: why => events.push(`disk closed: ${why}`),
     homeReady: () => events.push('home ready'),
   });
 });

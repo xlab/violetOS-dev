@@ -117,6 +117,8 @@ export interface MachineState {
   apps: readonly PhoneApp[];
   /** This browser keeps the phone's disk. Not so in most private windows. */
   kept: boolean;
+  /** 'failed' because the phone cannot read its disk: only eraseDisk() helps if another start does not. */
+  diskUnreadable: boolean;
   /** Frames the phone committed in the last second. */
   fps: number;
   /** performance.now() when Home came up, or null. */

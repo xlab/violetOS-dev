@@ -58,7 +58,7 @@ name that only the page's relay answers. That one connection carries every pane.
 
 The phone sees a 1 GiB disk. The page stores only the 64 KiB blocks the phone wrote, in OPFS, with a random root key made
 on the first start; VioletOS encrypts its files with keys that need it. One tab at a time holds the disk. Clearing the
-site's data erases the phone.
+site's data erases the phone. A phone that cannot open its disk never starts, so the page then offers to erase it.
 
 ## Other projects
 

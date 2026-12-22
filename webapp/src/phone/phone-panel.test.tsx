@@ -20,6 +20,7 @@ const OFF: MachineState = {
   fps: 0,
   readyAt: null,
   kept: true,
+  diskUnreadable: false,
   shell: 'waiting',
   micProblem: '',
 };
@@ -228,6 +229,22 @@ test('a failed start is told on the screen, not twice', async () => {
   await click('Start Preview');
   expect(document.querySelector('[role=alert]')).toBeNull();
   expect(document.querySelector('.phone-idle')!.textContent).toContain('No disk.');
+});
+
+test('a disk that cannot be read can be erased, after a question', async () => {
+  await set({...OFF, phase: 'failed', detail: 'No disk.'});
+  expect(find('Erase Disk…')).toBeUndefined();
+  await set({...OFF, phase: 'failed', detail: 'Unreadable.', diskUnreadable: true});
+  await click('Erase Disk…');
+  expect(machine.eraseDisk).not.toHaveBeenCalled();
+  vi.mocked(machine.eraseDisk).mockRejectedValueOnce(new Error('VioletOS runs in another tab.'));
+  await click('Erase and Start');
+  expect(document.querySelector('.phone-idle')!.textContent).toContain('another tab');
+  expect(machine.start).not.toHaveBeenCalled();
+  await click('Erase Disk…');
+  await click('Erase and Start');
+  expect(machine.eraseDisk).toHaveBeenCalledTimes(2);
+  expect(machine.start).toHaveBeenCalledTimes(1);
 });
 
 test('text from the row goes to the phone; an empty row is Return', async () => {

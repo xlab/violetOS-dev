@@ -51,6 +51,7 @@ export function createMockMachine({startDelayMs = 900} = {}): Machine {
     kept: true,
     shell: 'waiting',
     micProblem: '',
+    diskUnreadable: false,
   };
   const set = (next: Partial<MachineState>) => {
     state = {...state, ...next};

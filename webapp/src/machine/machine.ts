@@ -39,6 +39,7 @@ const OFF: MachineState = {
   muted: false,
   apps: [],
   kept: true,
+  diskUnreadable: false,
   fps: 0,
   readyAt: null,
   shell: 'waiting',
@@ -47,6 +48,9 @@ const OFF: MachineState = {
 
 /** Shown when the browser does not tell the battery's level. */
 const BATTERY = 85;
+
+/** The phone's own word for a first start with too little chance in its clock. The next one has more. */
+const NO_ENTROPY = 'DATA NO ENTROPY';
 
 /** What the loader says when it does not start the system (docs/specs/host-services.md 7). */
 const REFUSALS: Record<string, string> = {
@@ -99,6 +103,13 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
       case 'microphone':
         if (event.session === boot?.session && !boot.ending) microphone.listen(event.wanted);
         return;
+      case 'disk-closed': {
+        if (event.session !== boot?.session || boot.ending) return;
+        note(`the phone does not open its disk: ${event.why}`);
+        if (event.why === NO_ENTROPY) return void end(boot, 'failed', 'The phone could not set up its disk this time.');
+        void end(boot, 'failed', 'The phone cannot read its disk in this browser. If trying again does not help, erase the disk.', true);
+        return;
+      }
       case 'power':
         if (event.session !== boot?.session || boot.ending) return;
         note(event.want === 'off' ? 'the phone was switched off' : 'the phone asks for a restart');
@@ -162,10 +173,10 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
   }
 
   /** `phase` and `detail` are what the page shows afterwards. The first call for a boot decides. */
-  function end(current: Boot, phase: 'off' | 'failed', detail = ''): Promise<void> {
+  function end(current: Boot, phase: 'off' | 'failed', detail = '', diskUnreadable = false): Promise<void> {
     return (current.ending ??= (async () => {
       microphone.listen(false);
-      const after = {...OFF, muted: state.muted, phase, detail};
+      const after = {...OFF, muted: state.muted, phase, detail, diskUnreadable};
       set(phase === 'failed' ? after : {detail: 'Turning off', progress: null, touchReady: false, commandsReady: false});
       if (!brokenHost) await host.detach();
       current.frames = null;
@@ -221,6 +232,7 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
       if (boot) throw new Error('Turn the phone off first.');
       if (!eraseDisk) throw new Error('This page has no disk to erase.');
       await eraseDisk();
+      if (state.diskUnreadable) set({phase: 'off', detail: '', diskUnreadable: false});
     },
     frames: () => boot?.frames ?? null,
     touch: {

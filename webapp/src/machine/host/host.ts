@@ -106,6 +106,7 @@ export class Host {
       state: change => this.#post({type: 'state', session, change}),
       log: (stream, text) => this.#post({type: 'log', stream, text}),
       power: want => this.#post({type: 'power', session, want}),
+      diskClosed: why => this.#post({type: 'disk-closed', session, why}),
       homeReady: () => {
         homeUp = true;
         this.#shell.phoneReady();

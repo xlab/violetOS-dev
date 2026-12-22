@@ -1,6 +1,6 @@
 import type {FromHost, Request, ToHost} from './messages';
 
-type Event = Extract<FromHost, {type: 'state' | 'power' | 'microphone' | 'log' | 'broken'}>;
+type Event = Exclude<FromHost, {type: 'detached' | 'answer'}>;
 
 /** The page's end of the host worker. */
 export class HostLink {

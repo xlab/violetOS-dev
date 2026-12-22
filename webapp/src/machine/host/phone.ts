@@ -45,6 +45,8 @@ export interface PhoneEvents {
   log(stream: LogStream, text: string): void;
   /** The phone was switched off, or asks for a restart, on its own screen. */
   power(want: 'off' | 'reboot'): void;
+  /** Storage does not open the disk. The phone stays locked and never starts Home. */
+  diskClosed(why: string): void;
   /** Home has been up for a second. */
   homeReady(): void;
 }
@@ -70,6 +72,8 @@ export class Phone implements HostService {
   #startedAt: number | null = null;
   #lookAt = 0;
   #powerAsked = false;
+  /** The end of the log so far, until Home is up. */
+  #lastLog = '';
   #frames: {seq: number; at: number} | null = null;
   #home: {since: number; told: boolean} | null = null;
   #apps = {asked: '', at: -Infinity};
@@ -251,7 +255,10 @@ export class Phone implements HostService {
 
   #look(now: number): void {
     const log = this.#log.read();
-    if (log) this.#events.log('runtime', log);
+    if (log) {
+      this.#events.log('runtime', log);
+      if (!this.#home) this.#watchDisk(log);
+    }
 
     this.#countFrames(now);
     const report = this.#commands.ready ? readTelemetry(this.#ram) : null;
@@ -272,6 +279,14 @@ export class Phone implements HostService {
       this.#clock = null;
       this.#events.log('host', 'clock: the phone took the time\n');
     }
+  }
+
+  /** docs/specs/host-services.md 4.1 has what closes it. */
+  #watchDisk(log: string): void {
+    const text = this.#lastLog + log;
+    const [, why] = /\/data: volume closed \(([^)\n]*)\)/.exec(text) ?? [];
+    this.#lastLog = why === undefined ? text.slice(-100) : '';
+    if (why !== undefined) this.#events.diskClosed(why);
   }
 
   #countFrames(now: number): void {

@@ -235,6 +235,33 @@ describe('a boot', () => {
     expect(serial).toContain('reason 9');
   });
 
+  test('ends when the phone cannot read its disk, and an erased one is a fresh start', async () => {
+    vm.bootHome = false;
+    const eraseDisk = vi.fn(async () => {});
+    const machine = make({eraseDisk});
+    await machine.start();
+    vm.guest.log('[open] /data: volume cl');
+    await new Promise(resolve => setTimeout(resolve, 120));
+    vm.guest.log('osed (DATA KEY)\n');
+    await until(machine, ({phase}) => phase === 'failed');
+    expect(machine.getState()).toMatchObject({diskUnreadable: true, detail: expect.stringContaining('cannot read its disk')});
+    await vi.waitFor(() => expect(vm.log).toEqual(['start', 'stop']), {timeout: PATIENCE});
+    await machine.eraseDisk();
+    expect(machine.getState()).toMatchObject({phase: 'off', detail: '', diskUnreadable: false});
+    vm.bootHome = true;
+    await machine.start();
+    await until(machine, ({phase}) => phase === 'running');
+  });
+
+  test('does not offer to erase a disk that was only not set up yet', async () => {
+    vm.bootHome = false;
+    const machine = make();
+    await machine.start();
+    vm.guest.log('[open] /data: volume closed (DATA NO ENTROPY)\n');
+    await until(machine, ({phase}) => phase === 'failed');
+    expect(machine.getState().diskUnreadable).toBe(false);
+  });
+
   test('stopping while it starts still releases the disk', async () => {
     const machine = make();
     vm.delayMs = 30;
