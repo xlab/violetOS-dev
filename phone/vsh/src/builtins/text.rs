@@ -25,6 +25,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "xxd", usage: "[-l BYTES] [-s START] [FILE]", run: xxd },
     Builtin { name: "seq", usage: "[FIRST] LAST", run: seq },
     Builtin { name: "yes", usage: "[TEXT]", run: yes },
+    Builtin { name: "xargs", usage: "[-0rt] [-d END] [-I MARK] [-n COUNT] [COMMAND]..  the input as its arguments", run: super::xargs::xargs },
 ];
 
 /// Whether the input is typed, so that what it gives has to be shown at once.

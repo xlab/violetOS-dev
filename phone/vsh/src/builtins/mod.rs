@@ -12,6 +12,7 @@ mod session;
 mod test;
 mod text;
 mod violet;
+mod xargs;
 
 pub use regex::{Regex, literal};
 pub use test::{BINARY_TESTS, is_unary_test, test_word, test_words};

@@ -26,6 +26,15 @@ fn text() {
 }
 
 #[test]
+fn arguments_from_the_input() {
+    check("xargs", &[
+        ("printf '1 \"2 3\" 4\\\\ 5\\n6' | xargs printf '[%s]'; echo a b c | xargs -n 2; echo | xargs echo none; echo | xargs -r echo none", 0, "[1][2 3][4 5][6]a b\nc\nnone\n"),
+        ("printf 'a b\\n c\\n' | xargs -I{} echo '<{}>' {}; printf 'a b\\0c' | xargs -0 -n1 echo; printf a,b | xargs -d, -t echo", 0, "<a b> a b\n<c> c\na b\nc\na b\necho a b\n"),
+        ("echo 1 2 | xargs -n1 false; echo $?; echo 1 | xargs nosuch; echo $?; echo f | xargs /bin/echo -n -- ; seq 30000 | xargs | wc -l", 0, "123\n127\n-- f3\nnosuch: not found\n"),
+    ]);
+}
+
+#[test]
 fn searching() {
     check("searching", &[
         ("mkdir -p d/e; printf 'one\\nTwo two\\nthree\\n' > d/f; echo two > d/e/g; printf 'two\\0' > d/z", 0, ""),
