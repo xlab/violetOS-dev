@@ -155,15 +155,32 @@ fn stat(call: &mut Call) -> io::Result<i32> {
 
 // ---------------------------------------------------------------- changing
 
-/// The last argument, and whether it is a folder that the others go into.
+/// The end of a path, without the slashes after it.
+fn last(name: &str) -> &str {
+    name.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
+}
+
+/// Neither `.` nor `..`, and not everything: a variable without a value makes `/` of "$FOLDER/".
+fn protect(call: &Call, name: &str) -> io::Result<()> {
+    match last(name) {
+        "." | ".." => Err(usage("is not to be moved or removed")),
+        _ if call.shell.path(name) == Path::new("/") => Err(usage("is not to be moved or removed")),
+        _ => Ok(()),
+    }
+}
+
+/// The last argument, and whether it is a folder that the others go into. `new/` can only become a folder.
 fn destination(call: &Call, rest: &[String]) -> io::Result<(PathBuf, bool)> {
-    let [_, .., to] = rest else { return Err(usage("needs FROM and TO")) };
+    let [froms @ .., to] = rest else { return Err(usage("needs FROM and TO")) };
     let path = call.shell.path(to);
     let inside = path.is_dir();
-    if rest.len() > 2 && !inside {
-        return Err(usage(&format!("{to} is not a folder")));
+    let folder = |name: &String| call.shell.path(name).is_dir();
+    match froms {
+        [] => Err(usage("needs FROM and TO")),
+        _ if inside => Ok((path, true)),
+        [from] if folder(from) || !(to.ends_with('/') || last(to) == ".") => Ok((path, false)),
+        _ => Err(usage(&format!("{to} is not a folder"))),
     }
-    Ok((path, inside))
 }
 
 fn cp(call: &mut Call) -> io::Result<i32> {
@@ -172,7 +189,8 @@ fn cp(call: &mut Call) -> io::Result<i32> {
     let (to, inside) = destination(call, &options.rest)?;
     for name in &options.rest[..options.rest.len() - 1] {
         let from = call.shell.path(name);
-        let to = if inside { to.join(from.file_name().unwrap_or_default()) } else { to.clone() };
+        // What is in FOLDER/. goes there without a folder of its own.
+        let to = if inside && !matches!(last(name), "." | "..") { to.join(from.file_name().unwrap_or_default()) } else { to.clone() };
         let result = if from.is_dir() && !deep { Err(usage("is a folder; -r copies it")) } else { copy(call, &from, &to) };
         call.about(name, result)?;
     }
@@ -210,7 +228,7 @@ fn mv(call: &mut Call) -> io::Result<i32> {
         let from = call.shell.path(name);
         let to = if inside { to.join(from.file_name().unwrap_or_default()) } else { to.clone() };
         // /tmp and /data are not one file system.
-        let result = fs::rename(&from, &to).or_else(|error| match error.kind() {
+        let result = protect(call, name).and_then(|()| fs::rename(&from, &to)).or_else(|error| match error.kind() {
             ErrorKind::CrossesDevices => copy(call, &from, &to).and_then(|()| remove(call, &from)),
             _ => Err(error),
         });
@@ -237,7 +255,11 @@ fn rm(call: &mut Call) -> io::Result<i32> {
     }
     for name in &options.rest {
         let path = call.shell.path(name);
-        let result = if path.is_dir() && !options.has('r') && !options.has('R') { Err(usage("is a folder; -r removes it")) } else { remove(call, &path) };
+        let result = if path.is_dir() && !options.has('r') && !options.has('R') {
+            Err(usage("is a folder; -r removes it"))
+        } else {
+            protect(call, name).and_then(|()| remove(call, &path))
+        };
         match result {
             Err(error) if options.has('f') && error.kind() == ErrorKind::NotFound => {}
             result => call.about(name, result)?,
@@ -253,14 +275,15 @@ fn mkdir(call: &mut Call) -> io::Result<i32> {
     }
     for name in &options.rest {
         let path = call.shell.path(name);
-        call.about(name, if options.has('p') { fs::create_dir_all(path) } else { fs::create_dir(path) })?;
+        call.about(name, if options.has('p') && !name.is_empty() { fs::create_dir_all(path) } else { fs::create_dir(path) })?;
     }
     Ok(0)
 }
 
 fn rmdir(call: &mut Call) -> io::Result<i32> {
     for name in call.args {
-        call.about(name, fs::remove_dir(call.shell.path(name)))?;
+        let result = protect(call, name).and_then(|()| fs::remove_dir(call.shell.path(name)));
+        call.about(name, result)?;
     }
     Ok(0)
 }
