@@ -1,32 +1,39 @@
 //! A pane's shell: its state, and how a parsed line runs.
 
+mod condition;
+pub mod sum;
+pub mod variables;
+
 use crate::builtins;
+use crate::parse::escape::quote;
+use crate::glob::{self, characters};
 use crate::history::History;
 use crate::job::Job;
-use crate::parse::{Aliases, Body, Command, Error, Item, List, Pipeline, Redirect, Target, Word, parse};
+use crate::parse::{Aliases, Arm, Assignment, Body, Command, Error, Item, List, Next, Pipeline, Redirect, Simple, Target, Value, Word, parse};
 use crate::streams::{Input, Output, Streams, pipe};
 use crate::tty::Tty;
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
+use variables::{SPACES, Variable};
 
 /// Threads that run commands: a deep nest of `$(...)` and `( )` fits.
 const STACK: usize = 512 << 10;
-
-#[derive(Clone)]
-pub struct Variable {
-    pub value: String,
-    pub exported: bool,
-}
+/// Commands within commands and calls within calls, before the thread's stack ends.
+const DEEPEST: usize = 200;
 
 /// Something that leaves the commands around it.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Leave {
     Exit(i32),
+    /// The function, or the file that `source` reads.
+    Return(i32),
+    /// What was typed or written on one line, after an error in it.
+    Line,
     Break(usize),
     Continue(usize),
 }
@@ -39,7 +46,18 @@ pub struct Background {
     pub status: Arc<Mutex<Option<i32>>>,
 }
 
-/// What `set` turns on and off.
+impl Background {
+    /// `$!`: the process it began with. A job inside the shell has none, and is `%1`.
+    pub fn name(&self) -> String {
+        self.job.first_pid().map_or(format!("%{}", self.number), |pid| pid.to_string())
+    }
+
+    pub fn is(&self, name: &str) -> bool {
+        name.strip_prefix('%').map_or(self.name() == name, |number| number.parse() == Ok(self.number))
+    }
+}
+
+/// What `set` and `shopt` turn on and off.
 #[derive(Clone, Default)]
 pub struct Options {
     /// `-e`: the first command that fails ends the shell.
@@ -50,6 +68,22 @@ pub struct Options {
     pub xtrace: bool,
     /// `-o pipefail`: a pipeline fails when any part of it does.
     pub pipefail: bool,
+    /// `-f`: `*` is a `*`.
+    pub noglob: bool,
+    /// `-n`: scripts are read, not run.
+    pub noexec: bool,
+    /// `-a`: every variable that is set is for programs too.
+    pub allexport: bool,
+    /// `-E`: `trap ... ERR` is for functions too.
+    pub errtrace: bool,
+    /// A pattern that matches nothing is no word.
+    pub nullglob: bool,
+    /// Patterns match names that begin with a dot.
+    pub dotglob: bool,
+    /// `**` is folders at any depth.
+    pub globstar: bool,
+    /// `-e` is for `$(...)` too.
+    pub inherit_errexit: bool,
 }
 
 impl Options {
@@ -58,6 +92,12 @@ impl Options {
             'e' => self.errexit = on,
             'u' => self.nounset = on,
             'x' => self.xtrace = on,
+            'f' => self.noglob = on,
+            'n' => self.noexec = on,
+            'a' => self.allexport = on,
+            'E' => self.errtrace = on,
+            // How it is here anyway, or about what a phone does not have.
+            'b' | 'h' | 'm' | 'p' | 'B' | 'H' | 'P' | 'T' => {}
             _ => return Err(format!("no option -{letter}")),
         }
         Ok(())
@@ -65,14 +105,65 @@ impl Options {
 
     /// `-o NAME`
     pub fn name(&mut self, name: &str, on: bool) -> Result<(), String> {
-        match name {
-            "errexit" => self.errexit = on,
-            "nounset" => self.nounset = on,
-            "xtrace" => self.xtrace = on,
-            "pipefail" => self.pipefail = on,
+        let letter = match name {
+            "pipefail" => {
+                self.pipefail = on;
+                return Ok(());
+            }
+            "errexit" => 'e',
+            "nounset" => 'u',
+            "xtrace" => 'x',
+            "noglob" => 'f',
+            "noexec" => 'n',
+            "allexport" => 'a',
+            "errtrace" => 'E',
+            "braceexpand" | "emacs" | "functrace" | "hashall" | "histexpand" | "history" | "interactive-comments" | "monitor" | "notify" | "physical"
+            | "posix" | "vi" => 'h',
             _ => return Err(format!("no option {name}")),
-        }
-        Ok(())
+        };
+        self.letter(letter, on)
+    }
+
+    /// Of `shopt`
+    pub fn extra(&mut self, name: &str) -> Option<&mut bool> {
+        Some(match name {
+            "nullglob" => &mut self.nullglob,
+            "dotglob" => &mut self.dotglob,
+            "globstar" => &mut self.globstar,
+            "inherit_errexit" => &mut self.inherit_errexit,
+            _ => return None,
+        })
+    }
+
+    /// `$-`
+    pub fn letters(&self, interactive: bool) -> String {
+        let all = [('a', self.allexport), ('e', self.errexit), ('f', self.noglob), ('h', true), ('i', interactive), ('n', self.noexec)];
+        let more = [('u', self.nounset), ('x', self.xtrace), ('B', true), ('E', self.errtrace)];
+        all.into_iter().chain(more).filter(|(_, on)| *on).map(|(letter, _)| letter).collect()
+    }
+}
+
+/// Variables as they were, to be put back in the opposite order.
+type Hidden = Vec<(String, Option<Variable>)>;
+
+/// A function that has not returned.
+#[derive(Clone)]
+pub struct Call {
+    pub name: String,
+    /// What its `local` hides.
+    hidden: Hidden,
+}
+
+/// The commands of `trap`. A subshell has none of its parent's.
+#[derive(Default)]
+pub struct Traps {
+    pub exit: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Clone for Traps {
+    fn clone(&self) -> Traps {
+        Traps::default()
     }
 }
 
@@ -81,15 +172,38 @@ impl Options {
 pub struct Shell {
     pub cwd: String,
     pub variables: BTreeMap<String, Variable>,
+    pub functions: BTreeMap<String, Arc<Command>>,
     pub aliases: Aliases,
     pub options: Options,
+    pub traps: Traps,
     /// `$0`, `$1` ...
     pub arguments: Vec<String>,
     pub status: i32,
+    /// Of each part of the last pipeline.
+    pub statuses: Vec<i32>,
     /// Of the last `$(...)`: what `NAME=$(command)` ends with.
     pub substituted: i32,
     pub leave: Option<Leave>,
+    /// Functions that run, the innermost last.
+    pub calls: Vec<Call>,
+    /// Files that `source` reads, likewise.
+    pub sources: Vec<String>,
+    /// Loops around the command, in this function.
+    pub loops: usize,
+    /// Somebody looks at the status, as `if` does: a failure does not end the shell.
+    guarded: bool,
+    depth: usize,
+    /// Of the command that runs, in its script.
+    pub line: usize,
+    /// The commands of `trap ... ERR` run: the line stays that of the failure.
+    trapped: bool,
+    /// When `$SECONDS` was 0.
+    pub started: Instant,
+    /// How far `getopts` is in an argument that holds several letters.
+    pub letter: usize,
     pub background: Arc<Mutex<Vec<Background>>>,
+    /// The number of the last `&`.
+    pub last_job: Option<usize>,
     pub tty: Arc<Tty>,
     pub history: Arc<History>,
 }
@@ -99,13 +213,26 @@ impl Shell {
         let mut shell = Shell {
             cwd: if Path::new(home).is_dir() { home.into() } else { "/".into() },
             variables: BTreeMap::new(),
+            functions: BTreeMap::new(),
             aliases: Aliases::from([("ll".into(), "ls -l".into()), ("la".into(), "ls -la".into())]),
             options: Options::default(),
+            traps: Traps::default(),
             arguments: vec!["vsh".into()],
             status: 0,
+            statuses: Vec::new(),
             substituted: 0,
             leave: None,
+            calls: Vec::new(),
+            sources: Vec::new(),
+            loops: 0,
+            guarded: false,
+            depth: 0,
+            line: 1,
+            trapped: false,
+            started: Instant::now(),
+            letter: 0,
             background: Arc::default(),
+            last_job: None,
             tty,
             history,
         };
@@ -115,20 +242,20 @@ impl Shell {
         shell.export("HOME", home.into());
         shell.export("TERM", shell.tty.term.clone());
         shell.export("PWD", shell.cwd.clone());
+        shell.variables.insert("IFS".into(), Variable { value: SPACES.into(), ..Variable::default() });
         shell
     }
 
-    pub fn get(&self, name: &str) -> Option<&str> {
-        self.variables.get(name).map(|variable| variable.value.as_str())
-    }
-
-    pub fn set(&mut self, name: &str, value: String) {
-        let exported = self.variables.get(name).is_some_and(|variable| variable.exported);
-        self.variables.insert(name.into(), Variable { value, exported });
-    }
-
-    pub fn export(&mut self, name: &str, value: String) {
-        self.variables.insert(name.into(), Variable { value, exported: true });
+    /// The shell that a program or a script starts in: of this one, only what is exported.
+    pub fn fresh(&self) -> Shell {
+        let environment = self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (name.clone(), variable.value.clone()));
+        let mut shell = Shell::new(self.tty.clone(), self.history.clone(), self.get("HOME").unwrap_or("/"), environment);
+        // Programs are looked for where this shell would, exported or not.
+        if let Some(path) = self.variables.get("PATH") {
+            shell.variables.insert("PATH".into(), path.clone());
+        }
+        (shell.cwd, shell.depth, shell.background) = (self.cwd.clone(), self.depth, self.background.clone());
+        shell
     }
 
     /// Absolute: the process has one working directory for every pane, so nothing relies on it.
@@ -148,21 +275,59 @@ impl Shell {
         let _ = io.err.write(format!("{text}\n").as_bytes(), None);
     }
 
-    /// Runs a script's text, or a line that is known to be whole.
+    /// Runs a script's text, or a line that is known to be whole, and ends the shell.
     pub fn run_text(&mut self, text: &str, io: &Streams) -> i32 {
-        match parse(text, &self.aliases) {
-            Ok(list) => self.run(&list, io),
+        self.include(text, io);
+        self.finish(io)
+    }
+
+    /// Runs a script's text as part of this shell.
+    pub fn include(&mut self, text: &str, io: &Streams) -> i32 {
+        let line = self.line;
+        self.status = match parse(text, &self.aliases) {
+            Ok(list) if list.0.is_empty() || self.options.noexec => 0,
+            Ok(list) => self.run_lines(&list, io),
             Err(error) => {
                 self.complain(io, &describe(&error));
                 2
             }
-        }
+        };
+        self.line = line;
+        self.status
     }
 
-    pub fn run(&mut self, list: &List, io: &Streams) -> i32 {
-        for item in &list.0 {
+    /// An error in a word or a sum ends its line; the next one runs.
+    pub fn run_lines(&mut self, list: &List, io: &Streams) -> i32 {
+        let mut io = io.clone();
+        for line in list.0.split_inclusive(|item| item.ends_line) {
+            self.run(line, &mut io);
+            if self.leave == Some(Leave::Line) {
+                self.leave = None;
+            }
+        }
+        self.status
+    }
+
+    /// The shell ends: `trap '...' EXIT` runs, and may say what the status is.
+    pub fn finish(&mut self, io: &Streams) -> i32 {
+        let status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { self.status };
+        self.status = status;
+        if let Some(commands) = self.traps.exit.take() {
+            // Also after ^C, which would end what it runs.
+            self.include(&commands, &Streams { job: Job::new(), ..io.clone() });
+        }
+        self.status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { status };
+        self.status
+    }
+
+    /// `&mut`: `exec > file` changes where the commands after it write.
+    pub fn run(&mut self, items: &[Item], io: &mut Streams) -> i32 {
+        for item in items {
             if io.job.is_cancelled() || self.leave.is_some() {
                 break;
+            }
+            if !self.trapped {
+                self.line = item.line;
             }
             self.status = if item.background { self.start_background(item, io) } else { self.chain(item, io) };
         }
@@ -170,14 +335,24 @@ impl Shell {
         self.status
     }
 
-    fn chain(&mut self, item: &Item, io: &Streams) -> i32 {
-        let mut status = self.pipeline(&item.first, io);
-        for (and, pipeline) in &item.rest {
+    /// Runs something whose failure is an answer, not an error.
+    fn guard<T>(&mut self, guarded: bool, run: impl FnOnce(&mut Shell) -> T) -> T {
+        let before = self.guarded;
+        self.guarded |= guarded;
+        let result = run(self);
+        self.guarded = before;
+        result
+    }
+
+    fn chain(&mut self, item: &Item, io: &mut Streams) -> i32 {
+        let last = item.rest.len();
+        let mut status = self.guard(last > 0, |shell| shell.pipeline(&item.first, io));
+        for (i, (and, pipeline)) in item.rest.iter().enumerate() {
             if self.leave.is_some() || io.job.is_cancelled() {
                 break;
             }
             if (status == 0) == *and {
-                status = self.pipeline(pipeline, io);
+                status = self.guard(i + 1 < last, |shell| shell.pipeline(pipeline, io));
             }
         }
         status
@@ -189,11 +364,12 @@ impl Shell {
         let mut jobs = self.background.lock().unwrap();
         let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
         let (mut shell, item_) = (self.clone(), Item { background: false, ..item.clone() });
-        let streams = Streams { input: Input::Empty, job: job.clone(), ..io.clone() };
+        let mut streams = Streams { input: Input::Empty, job: job.clone(), ..io.clone() };
         let done = status.clone();
         let started = thread::Builder::new().stack_size(STACK).spawn(move || {
-            let code = shell.run(&List(vec![item_]), &streams);
-            *done.lock().unwrap() = Some(code);
+            shell.run(&[item_], &mut streams);
+            *done.lock().unwrap() = Some(shell.finish(&streams));
+            streams.job.begins_with(None);
             shell.tty.wake();
         });
         if started.is_err() {
@@ -202,98 +378,166 @@ impl Shell {
             return 1;
         }
         jobs.push(Background { number, source: item.source.clone(), job, status });
+        drop(jobs);
+        self.last_job = Some(number);
         0
     }
 
-    fn pipeline(&mut self, pipeline: &Pipeline, io: &Streams) -> i32 {
+    fn pipeline(&mut self, pipeline: &Pipeline, io: &mut Streams) -> i32 {
         let started = Instant::now();
-        let status = match pipeline.stages.as_slice() {
-            [one] => self.command(one, io),
-            stages => self.stages(stages, io),
-        };
+        let status = self.guard(pipeline.negate, |shell| match pipeline.stages.as_slice() {
+            [one] => shell.command(one, io),
+            stages => shell.stages(stages, io),
+        });
+        if pipeline.stages.len() == 1 {
+            self.statuses = vec![status];
+        }
         self.status = status;
         if pipeline.timed {
             self.complain(io, &format!("{:.3} s", started.elapsed().as_secs_f64()));
         }
-        if pipeline.negate { (status == 0) as i32 } else { status }
+        if pipeline.negate {
+            return (status == 0) as i32;
+        }
+        // What failed inside these was looked at there already.
+        let looked_at = |body: &Body| !matches!(body, Body::Simple(_) | Body::Subshell(_) | Body::Condition(_) | Body::Sum(_));
+        if status == 0 || self.guarded || self.leave.is_some() || io.job.is_cancelled() || matches!(pipeline.stages.as_slice(), [one] if looked_at(&one.body)) {
+            return status;
+        }
+        if let Some(commands) = self.traps.error.clone().filter(|_| self.calls.is_empty() || self.options.errtrace) {
+            self.trapped = true;
+            self.guard(true, |shell| shell.include(&commands, io));
+            (self.trapped, self.status) = (false, status);
+        }
+        if self.options.errexit && self.leave.is_none() {
+            self.leave = Some(Leave::Exit(status));
+        }
+        status
     }
 
-    /// Every stage is a subshell on a thread of its own; the last one's status counts.
-    fn stages(&self, stages: &[Command], io: &Streams) -> i32 {
+    /// Every stage is a subshell on a thread of its own.
+    fn stages(&mut self, stages: &[Command], io: &Streams) -> i32 {
         let (last, others) = stages.split_last().unwrap();
-        thread::scope(|scope| {
+        let run = |mut shell: Shell, stage: &Command, mut streams: Streams| {
+            shell.status = shell.command(stage, &mut streams);
+            shell.finish(&streams)
+        };
+        let statuses = thread::scope(|scope| {
             let mut input = io.input.clone();
+            let mut running = Vec::new();
             for stage in others {
                 let Ok((reader, writer)) = pipe() else {
                     self.complain(io, "no room for another pipe");
-                    return 1;
+                    return vec![1];
                 };
                 let input = std::mem::replace(&mut input, Input::File(Arc::new(reader)));
                 let streams = Streams { input, out: Output::File(Arc::new(writer)), ..io.clone() };
-                let mut shell = self.clone();
-                let run = move || {
-                    shell.command(stage, &streams);
-                };
-                if thread::Builder::new().stack_size(STACK).spawn_scoped(scope, run).is_err() {
-                    self.complain(io, "no room for another command");
-                    return 1;
+                let shell = self.clone();
+                match thread::Builder::new().stack_size(STACK).spawn_scoped(scope, move || run(shell, stage, streams)) {
+                    Ok(thread) => running.push(thread),
+                    Err(_) => {
+                        self.complain(io, "no room for another command");
+                        return vec![1];
+                    }
                 }
             }
-            // Dropped before the others are waited for: a stage that still writes must see that nobody reads.
-            let streams = Streams { input, ..io.clone() };
-            self.clone().command(last, &streams)
+            // Its input goes with it, before the others are waited for: a stage that still writes must see that nobody reads.
+            let status = run(self.clone(), last, Streams { input, ..io.clone() });
+            running.into_iter().map(|thread| thread.join().unwrap_or(1)).chain([status]).collect()
+        });
+        self.statuses = statuses;
+        let mut failures = self.statuses.iter().rev().copied().filter(|&status| status != 0);
+        if self.options.pipefail { failures.next().unwrap_or(0) } else { *self.statuses.last().unwrap() }
+    }
+
+    fn command(&mut self, command: &Command, io: &mut Streams) -> i32 {
+        if self.depth == DEEPEST {
+            self.complain(io, "too many commands within commands");
+            self.leave = Some(Leave::Exit(1));
+            return 1;
+        }
+        self.depth += 1;
+        let result = match &command.body {
+            Body::Simple(simple) => self.simple(simple, &command.redirects, io),
+            body if command.redirects.is_empty() => self.compound(body, io),
+            body => match self.redirect(&command.redirects, io) {
+                Ok(mut streams) => self.compound(body, &mut streams),
+                Err(error) => {
+                    self.complain(io, &error);
+                    Ok(1)
+                }
+            },
+        };
+        self.depth -= 1;
+        result.unwrap_or_else(|error| {
+            self.complain(io, &error);
+            self.leave.get_or_insert(Leave::Line);
+            1
         })
     }
 
-    fn command(&mut self, command: &Command, io: &Streams) -> i32 {
-        let redirected;
-        let io = if command.redirects.is_empty() {
-            io
-        } else {
-            match self.redirect(&command.redirects, io) {
-                Ok(streams) => {
-                    redirected = streams;
-                    &redirected
-                }
-                Err(error) => {
-                    self.complain(io, &error);
-                    return 1;
-                }
-            }
-        };
-        match &command.body {
-            Body::Simple { assignments, words } => self.simple(assignments, words, io),
-            Body::Group(list) => self.run(list, io),
+    /// Err: an error in a word or a sum.
+    fn compound(&mut self, body: &Body, io: &mut Streams) -> Result<i32, String> {
+        Ok(match body {
+            Body::Simple(_) => unreachable!(),
+            Body::Group(list) => self.run(&list.0, io),
             Body::Subshell(list) => {
-                let mut shell = self.clone();
-                let status = shell.run(list, io);
-                if let Some(Leave::Exit(status)) = shell.leave { status } else { status }
+                let (mut shell, mut io) = (self.clone(), io.clone());
+                shell.run(&list.0, &mut io);
+                shell.finish(&io)
             }
             Body::If { arms, otherwise } => {
                 for (test, body) in arms {
-                    let passed = self.run(test, io) == 0;
+                    let passed = self.guard(true, |shell| shell.run(&test.0, io)) == 0;
                     if self.leave.is_some() || io.job.is_cancelled() {
-                        return self.status;
+                        return Ok(self.status);
                     }
                     if passed {
-                        return self.run(body, io);
+                        return Ok(self.run(&body.0, io));
                     }
                 }
-                otherwise.as_ref().map_or(0, |list| self.run(list, io))
+                otherwise.as_ref().map_or(0, |list| self.run(&list.0, io))
             }
-            Body::Loop { until, test, body } => self.repeat(body, io, |shell| (shell.run(test, io) == 0) != *until),
+            Body::Loop { until, test, body } => {
+                self.repeat(body, io, |shell, io| Ok((shell.guard(true, |shell| shell.run(&test.0, io)) == 0) != *until))?
+            }
             Body::For { name, words, body } => {
-                let mut values = self.words(words, io).into_iter();
-                self.repeat(body, io, |shell| values.next().map(|value| shell.set(name, value)).is_some())
+                let mut values = self.words(words, io)?.into_iter();
+                self.repeat(body, io, |shell, _| values.next().map(|value| shell.assign(name, None, value)).transpose().map(|next| next.is_some()))?
             }
-        }
+            Body::Count { start, test, step, body } => {
+                self.sum(start, io)?;
+                let mut first = true;
+                self.repeat(body, io, |shell, io| {
+                    if !std::mem::take(&mut first) {
+                        shell.sum(step, io)?;
+                    }
+                    Ok(shell.sum(test, io)? != 0)
+                })?
+            }
+            Body::Case { word, arms } => self.case(word, arms, io)?,
+            Body::Condition(condition) => !self.condition(condition, io)? as i32,
+            Body::Sum(expression) => match self.sum(expression, io) {
+                Ok(value) => (value == 0) as i32,
+                Err(error) => {
+                    self.complain(io, &error);
+                    1
+                }
+            },
+            Body::Function { name, body } => {
+                self.functions.insert(name.clone(), body.clone());
+                0
+            }
+        })
     }
 
-    fn repeat(&mut self, body: &List, io: &Streams, mut more: impl FnMut(&mut Shell) -> bool) -> i32 {
+    fn repeat(&mut self, body: &List, io: &mut Streams, mut more: impl FnMut(&mut Shell, &mut Streams) -> Result<bool, String>) -> Result<i32, String> {
         let mut status = 0;
-        while more(self) {
+        self.loops += 1;
+        let mut go_on = more(self, io);
+        while let Ok(true) = go_on {
             if self.leave.is_none() {
-                status = self.run(body, io);
+                status = self.run(&body.0, io);
             }
             match self.leave {
                 Some(Leave::Continue(1)) => self.leave = None,
@@ -303,79 +547,227 @@ impl Shell {
                     break;
                 }
                 Some(Leave::Break(outer)) => self.leave = Some(Leave::Break(outer - 1)),
-                Some(Leave::Exit(_)) | None => {}
+                _ => {}
             }
             if self.leave.is_some() || io.job.is_cancelled() {
                 break;
             }
+            go_on = more(self, io);
         }
-        status
+        self.loops -= 1;
+        go_on.map(|_| status)
     }
 
-    fn simple(&mut self, assignments: &[(String, Word)], words: &[Word], io: &Streams) -> i32 {
-        self.substituted = 0;
-        let words = self.words(words, io);
-        let values: Vec<(&String, String)> = assignments.iter().map(|(name, word)| (name, self.text(word, io))).collect();
-        let Some(name) = words.first() else {
-            for (name, value) in values {
-                self.set(name, value);
+    fn case(&mut self, word: &Word, arms: &[Arm], io: &mut Streams) -> Result<i32, String> {
+        let text = characters(&self.text(word, io)?);
+        let (mut status, mut run) = (0, false);
+        for arm in arms {
+            for pattern in &arm.patterns {
+                run = run || glob::matches(&self.pattern(pattern, io)?, &text);
             }
-            return self.substituted;
-        };
-        if let Some(status) = io.job.cancelled_status() {
-            return status;
+            if run {
+                status = self.run(&arm.body.0, io);
+                if arm.next == Next::Leave || self.leave.is_some() {
+                    break;
+                }
+                run = arm.next == Next::Run;
+            }
         }
+        Ok(status)
+    }
+
+    fn simple(&mut self, simple: &Simple, redirects: &[Redirect], io: &mut Streams) -> Result<i32, String> {
+        self.substituted = 0;
+        let words = self.words(&simple.words, io)?;
+        if words.is_empty() {
+            for assignment in &simple.assignments {
+                self.give(assignment, io)?;
+            }
+            if let Err(error) = self.redirect(redirects, io) {
+                self.complain(io, &error);
+                return Ok(1);
+            }
+            return Ok(self.substituted);
+        }
+        let mut arrays = Vec::new();
+        for (name, values) in &simple.arrays {
+            arrays.push((name, self.words(values, io)?));
+        }
+        let mut redirected;
+        let io = if redirects.is_empty() {
+            io
+        } else {
+            redirected = match self.redirect(redirects, io) {
+                Ok(streams) => streams,
+                Err(error) => {
+                    self.complain(io, &error);
+                    return Ok(1);
+                }
+            };
+            if words == ["exec"] {
+                *io = redirected;
+                return Ok(0);
+            }
+            &mut redirected
+        };
         // `NAME=value command`: for this command only.
-        let before = (!values.is_empty()).then(|| self.variables.clone());
-        for (name, value) in values {
-            self.export(name, value);
+        let mut hidden = Hidden::new();
+        for assignment in &simple.assignments {
+            hidden.push((assignment.name.clone(), self.variables.get(&assignment.name).cloned()));
+            if let Err(error) = self.give(assignment, io) {
+                self.put_back(hidden);
+                return Err(error);
+            }
+            self.variables.entry(assignment.name.clone()).and_modify(|variable| variable.exported = true);
         }
-        let status = match builtins::find(name) {
-            Some(builtin) => builtins::run(self, builtin, &words, io),
-            None => self.external(&words, io),
-        };
-        if let Some(before) = before {
-            self.variables = before;
+        if self.options.xtrace {
+            self.complain(io, &format!("+ {}", words.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" ")));
         }
+        let status = io.job.cancelled_status().unwrap_or_else(|| self.invoke(&words, io));
+        self.put_back(hidden);
+        for (name, values) in arrays {
+            self.set_array(name, values);
+        }
+        Ok(status)
+    }
+
+    fn give(&mut self, assignment: &Assignment, io: &Streams) -> Result<(), String> {
+        let Assignment { name, index, append, value } = assignment;
+        let index = index.as_ref().map(|index| self.sum(index, io)).transpose()?;
+        match value {
+            Value::Array(words) => {
+                let mut values = if *append { self.array(name).iter().flat_map(|array| array.values()).cloned().collect() } else { Vec::new() };
+                values.extend(self.words(words, io)?);
+                self.assign_array(name, values)
+            }
+            Value::Text(word) => {
+                let mut value = self.text(word, io)?;
+                if *append {
+                    value = self.appended(name, index.unwrap_or(0), value);
+                }
+                if self.options.xtrace {
+                    self.complain(io, &format!("+ {name}={}", quote(&value)));
+                }
+                self.assign(name, index, value)
+            }
+        }
+    }
+
+    /// `+=`: text goes on, an integer grows.
+    pub fn appended(&self, name: &str, index: i64, value: String) -> String {
+        let before = self.element(name, index).unwrap_or_default();
+        let plus = if self.variables.get(name).is_some_and(|variable| variable.integer) { "+" } else { "" };
+        before + plus + &value
+    }
+
+    fn put_back(&mut self, hidden: Hidden) {
+        for (name, variable) in hidden.into_iter().rev() {
+            match variable {
+                Some(variable) => drop(self.variables.insert(name, variable)),
+                None => drop(self.variables.remove(&name)),
+            }
+        }
+    }
+
+    /// `local NAME`: the variable is another one until the function returns. False outside of one.
+    pub fn hide(&mut self, name: &str) -> bool {
+        let Some(call) = self.calls.last_mut() else { return false };
+        if !call.hidden.iter().any(|(hidden, _)| hidden == name) {
+            call.hidden.push((name.into(), self.variables.remove(name)));
+        }
+        true
+    }
+
+    /// Runs a command by its name and arguments.
+    pub fn invoke(&mut self, words: &[String], io: &mut Streams) -> i32 {
+        match self.functions.get(&words[0]).cloned() {
+            Some(body) => self.call(&body, words, io),
+            None => self.invoke_command(words, io),
+        }
+    }
+
+    /// The same, but not a function.
+    pub fn invoke_command(&mut self, words: &[String], io: &Streams) -> i32 {
+        match builtins::find(&words[0]) {
+            Some(builtin) => builtins::run(self, builtin, words, io),
+            None => self.fresh().external(words, io),
+        }
+    }
+
+    fn call(&mut self, body: &Command, words: &[String], io: &mut Streams) -> i32 {
+        let arguments = [&self.arguments[..1], &words[1..]].concat();
+        let arguments = std::mem::replace(&mut self.arguments, arguments);
+        let (line, loops) = (self.line, std::mem::take(&mut self.loops));
+        self.calls.push(Call { name: words[0].clone(), hidden: Hidden::new() });
+        let status = self.command(body, io);
+        if let Some(call) = self.calls.pop() {
+            self.put_back(call.hidden);
+        }
+        (self.arguments, self.line, self.loops) = (arguments, line, loops);
+        self.returned(status)
+    }
+
+    /// After a function or a sourced file: `return` got here.
+    pub fn returned(&mut self, status: i32) -> i32 {
+        let Some(Leave::Return(status)) = self.leave else { return status };
+        self.leave = None;
         status
     }
 
     fn redirect(&mut self, redirects: &[Redirect], io: &Streams) -> Result<Streams, String> {
         let mut streams = io.clone();
         for Redirect { fd, to } in redirects {
-            let mut open = |word: &Word, options: &mut OpenOptions| {
-                let name = self.text(word, io);
-                let file = options.open(self.path(&name)).map_err(|error| format!("{name}: {}", why(&error)))?;
-                Ok::<_, String>(Arc::new(file))
-            };
             let output = match to {
                 Target::Read(word) => {
-                    streams.input = Input::File(open(word, OpenOptions::new().read(true))?);
+                    let name = self.text(word, io)?;
+                    streams.input = Input::File(self.open(&name, OpenOptions::new().read(true))?);
                     continue;
                 }
                 Target::Text(word) => {
                     streams.input = Input::File(Arc::new(self.document(word, io)?));
                     continue;
                 }
-                Target::Write(word) => Output::File(open(word, OpenOptions::new().write(true).create(true).truncate(true))?),
-                Target::Append(word) => Output::File(open(word, OpenOptions::new().append(true).create(true))?),
+                Target::Output(list) => {
+                    streams.input = Input::File(Arc::new(self.output(list, io)?));
+                    continue;
+                }
                 Target::Same(1) => streams.out.clone(),
                 Target::Same(_) => streams.err.clone(),
+                Target::Write(word) | Target::Append(word) => match self.text(word, io)?.as_str() {
+                    // Of the whole process, these would be somewhere else.
+                    "/dev/stdout" => streams.out.clone(),
+                    "/dev/stderr" => streams.err.clone(),
+                    name if matches!(to, Target::Append(_)) => Output::File(self.open(name, OpenOptions::new().append(true).create(true))?),
+                    name => Output::File(self.open(name, OpenOptions::new().write(true).create(true).truncate(true))?),
+                },
             };
-            match fd {
-                1 => streams.out = output,
-                2 => streams.err = output,
-                _ => return Err("input cannot be written to".into()),
-            }
+            if *fd == 1 { streams.out = output } else { streams.err = output }
         }
         Ok(streams)
     }
 
+    fn open(&self, name: &str, options: &OpenOptions) -> Result<Arc<File>, String> {
+        options.open(self.path(name)).map(Arc::new).map_err(|error| format!("{name}: {}", why(&error)))
+    }
+
     /// A pipe that a here-document comes out of. It may be longer than a pipe holds.
-    fn document(&mut self, word: &Word, io: &Streams) -> Result<std::fs::File, String> {
-        let text = self.text(word, io);
+    fn document(&mut self, word: &Word, io: &Streams) -> Result<File, String> {
+        let text = self.text(word, io)?;
         let (reader, mut writer) = pipe().map_err(|error| why(&error))?;
         thread::spawn(move || drop(writer.write_all(text.as_bytes())));
+        Ok(reader)
+    }
+
+    /// `< <(...)`: a pipe that these commands write to.
+    fn output(&self, list: &List, io: &Streams) -> Result<File, String> {
+        let (reader, writer) = pipe().map_err(|error| why(&error))?;
+        let (mut shell, list) = (self.clone(), list.clone());
+        let mut streams = Streams { out: Output::File(Arc::new(writer)), ..io.clone() };
+        let run = move || {
+            shell.run(&list.0, &mut streams);
+            shell.finish(&streams);
+        };
+        thread::Builder::new().stack_size(STACK).spawn(run).map_err(|error| why(&error))?;
         Ok(reader)
     }
 }
@@ -481,7 +873,7 @@ mod tests {
     fn background_jobs() {
         check("background", &[
             ("sleep 60 & /bin/sleep 60 & jobs | cut -d ' ' -f 1-4", 0, "[1] running  sleep\n[2] running  /bin/sleep\n"),
-            ("kill %1 %2; wait; echo $?", 0, "143\n"),
+            ("kill %1 $!; wait %1 %2; echo $?; wait; echo $?; kill %1", 1, "143\n0\nkill: %1: no such job\n"),
             ("(exit 3) & wait %3; echo $?", 0, "3\n"),
         ]);
     }

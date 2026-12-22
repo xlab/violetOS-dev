@@ -21,7 +21,7 @@ fn text() {
         ("echo hi | tee a b | cat - a; cat b", 0, "hi\nhi\nhi\n"),
         ("printf '%05.1f|%-4s|%x|%3d%%\\n' 2.25 ab 255 7", 0, "002.2|ab  |ff|  7%\n"),
         ("printf '%s-%s\\n' a b c", 0, "a-b\nc-\n"),
-        ("echo -e 'a\\tb\\x21\\c'; echo -n x", 0, "a\tb!\\c\nx"),
+        ("echo -e 'a\\tb\\x21\\c'; echo -n x", 0, "a\tb!x"),
     ]);
 }
 
@@ -64,7 +64,7 @@ fn session() {
         ("printf 'a b  c\\nrest\\n' | { read x y; echo \"$y,$x\"; cat; }", 0, "b  c,a\nrest\n"),
         ("sh -c 'echo $0 $1; exit 4' me you; echo $?", 0, "me you\n4\n"),
         ("ls -Z", 1, "ls: no option -Z\n"),
-        ("[ 1 -lt 2 -a a != b ] && test ! -e /nowhere && echo yes; [ 1 -lt x ]; [ a", 1, "yes\n[: x is not a number\n[: needs a ] at the end\n"),
+        ("[ 1 -lt 2 -a a != b ] && test ! -e /nowhere && echo yes; [ 1 -lt x ]; [ a", 2, "yes\n[: \"x\" is not a number\n[: needs a ] at the end\n"),
         ("help cut", 0, "cut -d CHARACTER -f LIST | -c LIST  [FILE]..\n"),
     ]);
 }

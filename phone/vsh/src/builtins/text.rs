@@ -2,6 +2,7 @@
 
 use super::regex::{Regex, literal};
 use super::{Builtin, Call, Options, number, pager, pause, usage};
+use crate::glob::CLASSES;
 use crate::streams::{Input, Reader};
 use std::collections::VecDeque;
 use std::ffi::CString;
@@ -441,16 +442,7 @@ fn set(text: &str) -> Vec<char> {
     let mut chars: VecDeque<char> = text.chars().collect();
     while let Some(c) = chars.pop_front() {
         let rest: String = std::iter::once(c).chain(chars.iter().copied()).collect();
-        let class = [
-            ("[:alpha:]", (|c| c.is_ascii_alphabetic()) as fn(&char) -> bool),
-            ("[:digit:]", |c| c.is_ascii_digit()),
-            ("[:alnum:]", |c| c.is_ascii_alphanumeric()),
-            ("[:upper:]", |c| c.is_ascii_uppercase()),
-            ("[:lower:]", |c| c.is_ascii_lowercase()),
-            ("[:space:]", |c| c.is_ascii_whitespace() || *c == '\x0b'),
-            ("[:punct:]", |c| c.is_ascii_punctuation()),
-        ];
-        if let Some((name, is)) = class.into_iter().find(|(name, _)| rest.starts_with(name)) {
+        if let Some((name, is)) = CLASSES.into_iter().find(|(name, _)| rest.starts_with(name)) {
             chars.drain(..name.len() - 1);
             out.extend((0..128u8).map(char::from).filter(is));
             continue;

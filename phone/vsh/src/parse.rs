@@ -1,8 +1,12 @@
-//! The shell's language: words, quotes, `$name`, `$(...)`, pipelines, redirects,
-//! `; & && ||`, `if`, `while`, `until`, `for`, `{ }`, `( )`, here-documents.
-//! No functions, no arithmetic, no `case`: python3 is there for programs.
+//! The shell's language, as a tree. lex.rs makes the tokens.
 
+mod braces;
+pub mod escape;
+mod lex;
+
+use lex::{Lexer, Token, Tokens, unquoted};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Word(pub Vec<Part>);
@@ -10,9 +14,53 @@ pub struct Word(pub Vec<Part>);
 #[derive(Debug, Clone, PartialEq)]
 pub enum Part {
     Text { text: String, quoted: bool },
-    /// `$name`, or `${name:-other}`.
-    Variable { name: String, other: Option<Word>, quoted: bool },
+    Variable { parameter: Box<Parameter>, quoted: bool },
     Command { list: List, quoted: bool },
+    /// `$((...))`
+    Sum { expression: Word, quoted: bool },
+}
+
+/// `$name`, or `${name[index]change}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parameter {
+    pub name: String,
+    pub index: Option<Index>,
+    pub change: Option<Change>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Index {
+    /// `[@]`: all, in quotes each a word of its own. `$@` is this too.
+    Each,
+    /// `[*]`: all, in quotes one word.
+    Joined,
+    At(Word),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    /// `${#name}`
+    Length,
+    /// `${!name}`: the variable that it names. `${!name[@]}`: the indexes.
+    Named,
+    /// `${name:-word}`; `or_empty` is the colon.
+    Default { operator: char, or_empty: bool, word: Word },
+    Trim { from_end: bool, most: bool, pattern: Word },
+    /// `edge`: `#` or `%`, only at the start or the end.
+    Replace { every: bool, edge: Option<char>, pattern: Word, with: Word },
+    Slice { from: Word, length: Option<Word> },
+    Case { upper: bool, every: bool },
+}
+
+impl Parameter {
+    pub fn named(name: String) -> Parameter {
+        let index = match name.as_str() {
+            "@" => Some(Index::Each),
+            "*" => Some(Index::Joined),
+            _ => None,
+        };
+        Parameter { name, index, change: None }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -24,6 +72,9 @@ pub struct Item {
     /// (true for `&&`, what follows it)
     pub rest: Vec<(bool, Pipeline)>,
     pub background: bool,
+    /// Nothing follows it on its line.
+    pub ends_line: bool,
+    pub line: usize,
     pub source: String,
 }
 
@@ -42,12 +93,71 @@ pub struct Command {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Body {
-    Simple { assignments: Vec<(String, Word)>, words: Vec<Word> },
+    Simple(Simple),
     If { arms: Vec<(List, List)>, otherwise: Option<List> },
     Loop { until: bool, test: List, body: List },
     For { name: String, words: Vec<Word>, body: List },
+    /// `for ((start; test; step))`
+    Count { start: Word, test: Word, step: Word, body: List },
+    Case { word: Word, arms: Vec<Arm> },
     Group(List),
     Subshell(List),
+    Condition(Condition),
+    Sum(Word),
+    Function { name: String, body: Arc<Command> },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Simple {
+    pub assignments: Vec<Assignment>,
+    pub words: Vec<Word>,
+    /// Of `local a=(x y)` and its like: the name is in `words` too.
+    pub arrays: Vec<(String, Vec<Word>)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assignment {
+    pub name: String,
+    pub index: Option<Word>,
+    /// `+=`
+    pub append: bool,
+    pub value: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Text(Word),
+    Array(Vec<Word>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Arm {
+    pub patterns: Vec<Word>,
+    pub body: List,
+    pub next: Next,
+}
+
+/// What comes after the commands of a `case` arm.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Next {
+    /// `;;`
+    Leave,
+    /// `;&`: the next arm's commands.
+    Run,
+    /// `;;&`: the next arm that matches.
+    Match,
+}
+
+/// `[[ ]]`
+#[derive(Debug, Clone, PartialEq)]
+pub enum Condition {
+    Not(Box<Condition>),
+    Both(Box<Condition>, Box<Condition>),
+    Either(Box<Condition>, Box<Condition>),
+    /// `-f NAME`
+    Word(String, Word),
+    /// `A == B`
+    Words(Word, String, Word),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,8 +173,10 @@ pub enum Target {
     Append(Word),
     /// `2>&1`
     Same(u8),
-    /// `<<END`: the text itself.
+    /// `<<END` and `<<<`: the text itself.
     Text(Word),
+    /// `< <(...)`: what these print.
+    Output(List),
 }
 
 #[derive(Debug, PartialEq)]
@@ -77,8 +189,13 @@ pub enum Error {
 pub type Aliases = BTreeMap<String, String>;
 
 pub fn parse(text: &str, aliases: &Aliases) -> Result<List, Error> {
-    let tokens = Lexer { text: text.chars().collect(), at: 0, documents: Vec::new() }.tokens()?;
-    let mut parser = Parser { tokens, at: 0, aliases, expanded: Vec::new(), text: text.chars().collect() };
+    let text: Vec<char> = text.chars().collect();
+    parse_tokens(Lexer::new(&text).tokens()?, &text, aliases)
+}
+
+/// `text`: what the tokens' places count in.
+pub fn parse_tokens(tokens: Tokens, text: &[char], aliases: &Aliases) -> Result<List, Error> {
+    let mut parser = Parser { tokens, at: 0, aliases, expanded: Vec::new(), text, line: (0, 1) };
     let list = parser.list()?;
     match parser.peek() {
         Token::End => Ok(list),
@@ -93,15 +210,29 @@ fn unexpected(token: &Token) -> Error {
         Token::Operator(text) => format!("unexpected {text}"),
         Token::Redirect(..) => "unexpected redirect".into(),
         Token::Word(word) => format!("unexpected {}", word.plain().unwrap_or("word")),
+        Token::Array { name, .. } => format!("unexpected {name}=( )"),
+        Token::Condition(_) => "unexpected [[".into(),
+        Token::Sum(_) => "unexpected ((".into(),
     })
 }
 
 impl Word {
-    fn plain(&self) -> Option<&str> {
+    pub fn plain(&self) -> Option<&str> {
         match self.0.as_slice() {
             [Part::Text { text, quoted: false }] => Some(text),
             _ => None,
         }
+    }
+
+    /// Split at the first `mark` that is not quoted, which is in neither half.
+    fn split(&self, mark: char) -> Option<(Word, Word)> {
+        let (at, before, after) = self.0.iter().enumerate().find_map(|(at, part)| match part {
+            Part::Text { text, quoted: false } => text.split_once(mark).map(|(before, after)| (at, before, after)),
+            _ => None,
+        })?;
+        let text = |text: &str| (!text.is_empty()).then(|| Part::Text { text: text.into(), quoted: false });
+        let before = self.0[..at].iter().cloned().chain(text(before)).collect();
+        Some((Word(before), Word(text(after).into_iter().chain(self.0[at + 1..].iter().cloned()).collect())))
     }
 }
 
@@ -110,300 +241,40 @@ pub fn is_name(text: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-// ---------------------------------------------------------------- characters to tokens
-
-#[derive(Debug, Clone, PartialEq)]
-enum Token {
-    Word(Word),
-    Operator(&'static str),
-    Redirect(u8, Target),
-    Newline,
-    End,
-}
-
-struct Lexer {
-    text: Vec<char>,
-    at: usize,
-    /// Here-documents whose text begins after the next newline: (token, end mark, quoted, strip tabs)
-    documents: Vec<(usize, String, bool, bool)>,
-}
-
-const OPERATORS: [&str; 8] = ["&&", "||", ";", "&", "|", "(", ")", "\n"];
-
-impl Lexer {
-    fn peek(&self, ahead: usize) -> Option<char> {
-        self.text.get(self.at + ahead).copied()
-    }
-
-    fn starts(&self, prefix: &str) -> bool {
-        prefix.chars().enumerate().all(|(i, c)| self.peek(i) == Some(c))
-    }
-
-    /// (token, where it starts in the text), closed by End.
-    fn tokens(&mut self) -> Result<Vec<(Token, usize)>, Error> {
-        let mut tokens = Vec::new();
-        loop {
-            while matches!(self.peek(0), Some(' ' | '\t')) || self.starts("\\\n") {
-                self.at += if self.peek(0) == Some('\\') { 2 } else { 1 };
-            }
-            if self.peek(0) == Some('#') {
-                while !matches!(self.peek(0), None | Some('\n')) {
-                    self.at += 1;
-                }
-            }
-            let start = self.at;
-            let Some(next) = self.peek(0) else { break };
-            if next == '\n' {
-                self.at += 1;
-                self.fill_documents(&mut tokens)?;
-                tokens.push((Token::Newline, start));
-            } else if let Some(redirect) = self.redirect(&mut tokens)? {
-                tokens.extend(redirect.into_iter().map(|token| (token, start)));
-            } else if let Some(operator) = OPERATORS.into_iter().find(|operator| self.starts(operator)) {
-                self.at += operator.len();
-                tokens.push((Token::Operator(operator), start));
-            } else {
-                tokens.push((Token::Word(self.word(|c| " \t\n;&|()<>".contains(c))?), start));
-            }
-        }
-        if !self.documents.is_empty() {
-            return Err(Error::Incomplete);
-        }
-        tokens.push((Token::End, self.at));
-        Ok(tokens)
-    }
-
-    fn redirect(&mut self, tokens: &mut [(Token, usize)]) -> Result<Option<Vec<Token>>, Error> {
-        let start = self.at;
-        let digit = self.peek(0).filter(|c| matches!(c, '0'..='2') && matches!(self.peek(1), Some('<' | '>')));
-        let both = self.starts("&>");
-        self.at += (digit.is_some() || both) as usize;
-        let operator = ["<<-", "<<", ">>", ">&", "<", ">"].into_iter().find(|operator| self.starts(operator));
-        let Some(operator) = operator else {
-            self.at = start;
-            return Ok(None);
-        };
-        self.at += operator.len();
-        while matches!(self.peek(0), Some(' ' | '\t')) {
-            self.at += 1;
-        }
-        let word = self.word(|c| " \t\n;&|()<>".contains(c))?;
-        if word.0.is_empty() {
-            return Err(if self.peek(0).is_none() { Error::Incomplete } else { Error::Syntax(format!("{operator} needs a name")) });
-        }
-        let fd = digit.map_or(if operator.starts_with('<') { 0 } else { 1 }, |c| c as u8 - b'0');
-        let target = match operator {
-            "<" => Target::Read(word),
-            ">" => Target::Write(word),
-            ">>" => Target::Append(word),
-            ">&" => match word.plain() {
-                Some("1") => Target::Same(1),
-                Some("2") => Target::Same(2),
-                _ => return Err(Error::Syntax(">& needs 1 or 2".into())),
-            },
-            _ => {
-                let quoted = word.0.iter().any(|part| matches!(part, Part::Text { quoted: true, .. }));
-                let mark = word.0.iter().map(|part| if let Part::Text { text, .. } = part { text.as_str() } else { "" }).collect();
-                self.documents.push((tokens.len(), mark, quoted, operator == "<<-"));
-                Target::Text(Word::default())
-            }
-        };
-        let mut out = vec![Token::Redirect(fd, target)];
-        if both {
-            out.push(Token::Redirect(2, Target::Same(1)));
-        }
-        Ok(Some(out))
-    }
-
-    fn fill_documents(&mut self, tokens: &mut [(Token, usize)]) -> Result<(), Error> {
-        for (token, mark, quoted, strip) in std::mem::take(&mut self.documents) {
-            let mut body = String::new();
-            loop {
-                if self.at >= self.text.len() {
-                    return Err(Error::Incomplete);
-                }
-                let end = self.text[self.at..].iter().position(|&c| c == '\n').map_or(self.text.len(), |n| self.at + n);
-                let line: String = self.text[self.at..end].iter().collect();
-                self.at = (end + 1).min(self.text.len());
-                let line = if strip { line.trim_start_matches('\t') } else { &line };
-                if line == mark {
-                    break;
-                }
-                body.push_str(line);
-                body.push('\n');
-            }
-            let word = if quoted {
-                Word(vec![Part::Text { text: body, quoted: true }])
-            } else {
-                Lexer { text: body.chars().collect(), at: 0, documents: Vec::new() }.quoted(None)?
-            };
-            tokens[token].0 = Token::Redirect(0, Target::Text(word));
-        }
-        Ok(())
-    }
-
-    fn word(&mut self, ends: fn(char) -> bool) -> Result<Word, Error> {
-        let mut word = Word::default();
-        while let Some(c) = self.peek(0).filter(|&c| !ends(c)) {
-            self.at += 1;
-            match c {
-                '\\' => match self.peek(0) {
-                    None => return Err(Error::Incomplete),
-                    Some('\n') => self.at += 1,
-                    Some(next) => {
-                        self.at += 1;
-                        push(&mut word, next, true);
-                    }
-                },
-                '\'' => {
-                    let length = self.text[self.at..].iter().position(|&c| c == '\'').ok_or(Error::Incomplete)?;
-                    let text = self.text[self.at..self.at + length].iter().collect();
-                    self.at += length + 1;
-                    word.0.push(Part::Text { text, quoted: true });
-                }
-                '"' => {
-                    let inner = self.quoted(Some('"'))?;
-                    if inner.0.is_empty() {
-                        word.0.push(Part::Text { text: String::new(), quoted: true });
-                    }
-                    word.0.extend(inner.0);
-                }
-                '$' => self.dollar(&mut word, false)?,
-                '`' => self.backquoted(&mut word, false)?,
-                _ => push(&mut word, c, false),
-            }
-        }
-        Ok(word)
-    }
-
-    /// Text in which only `$`, backquotes and `\` mean something, up to `end`.
-    fn quoted(&mut self, end: Option<char>) -> Result<Word, Error> {
-        let mut word = Word::default();
-        loop {
-            let c = self.peek(0);
-            self.at += 1;
-            match c {
-                c if c == end => return Ok(word),
-                None => return Err(Error::Incomplete),
-                Some('$') => self.dollar(&mut word, true)?,
-                Some('`') => self.backquoted(&mut word, true)?,
-                Some('\\') => match self.peek(0) {
-                    Some('\n') => self.at += 1,
-                    Some(next) if "$`\\".contains(next) || Some(next) == end => {
-                        self.at += 1;
-                        push(&mut word, next, true);
-                    }
-                    _ => push(&mut word, '\\', true),
-                },
-                Some(c) => push(&mut word, c, true),
-            }
-        }
-    }
-
-    /// After a `$`.
-    fn dollar(&mut self, word: &mut Word, quoted: bool) -> Result<(), Error> {
-        let variable = |name: String, other| Part::Variable { name, other, quoted };
-        match self.peek(0) {
-            Some('(') => {
-                if self.peek(1) == Some('(') {
-                    return Err(Error::Syntax("$(( )) is not supported; python3 -c does sums".into()));
-                }
-                let start = self.at + 1;
-                self.at = start;
-                self.skip_to_parenthesis()?;
-                let text: String = self.text[start..self.at - 1].iter().collect();
-                word.0.push(Part::Command { list: parse(&text, &Aliases::new())?, quoted });
-            }
-            Some('{') => {
-                self.at += 1;
-                let mut name = String::new();
-                while let Some(c) = self.peek(0).filter(|&c| c != '}' && c != ':') {
-                    name.push(c);
-                    self.at += 1;
-                }
-                let other = if self.starts(":-") {
-                    self.at += 2;
-                    Some(self.word(|c| c == '}')?)
-                } else {
-                    None
-                };
-                match self.peek(0) {
-                    None => return Err(Error::Incomplete),
-                    Some('}') if is_name(&name) || is_special(&name) => {
-                        self.at += 1;
-                        word.0.push(variable(name, other));
-                    }
-                    _ => return Err(Error::Syntax(format!("${{{name}}} is not supported"))),
-                }
-            }
-            Some(c) if is_special(&c.to_string()) => {
-                self.at += 1;
-                word.0.push(variable(c.to_string(), None));
-            }
-            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-                let mut name = String::new();
-                while let Some(c) = self.peek(0).filter(|c| c.is_ascii_alphanumeric() || *c == '_') {
-                    name.push(c);
-                    self.at += 1;
-                }
-                word.0.push(variable(name, None));
-            }
-            _ => push(word, '$', quoted),
-        }
-        Ok(())
-    }
-
-    /// Past the `)` that closes the `(` before the position.
-    fn skip_to_parenthesis(&mut self) -> Result<(), Error> {
-        let mut depth = 1;
-        while let Some(c) = self.peek(0) {
-            self.at += 1;
-            match c {
-                '(' => depth += 1,
-                ')' if depth == 1 => return Ok(()),
-                ')' => depth -= 1,
-                '\\' => self.at += 1,
-                '\'' => self.at += self.text[self.at.min(self.text.len())..].iter().position(|&c| c == '\'').ok_or(Error::Incomplete)? + 1,
-                '"' => drop(self.quoted(Some('"'))?),
-                _ => {}
-            }
-        }
-        Err(Error::Incomplete)
-    }
-
-    fn backquoted(&mut self, word: &mut Word, quoted: bool) -> Result<(), Error> {
-        let length = self.text[self.at..].iter().position(|&c| c == '`').ok_or(Error::Incomplete)?;
-        let text: String = self.text[self.at..self.at + length].iter().collect();
-        self.at += length + 1;
-        word.0.push(Part::Command { list: parse(&text, &Aliases::new())?, quoted });
-        Ok(())
-    }
-}
-
-/// `$?`, `$#`, `$@`, `$*`, `$$` and the arguments of a script.
-fn is_special(name: &str) -> bool {
-    matches!(name, "?" | "#" | "@" | "*" | "$") || (name.len() == 1 && name.as_bytes()[0].is_ascii_digit())
-}
-
-fn push(word: &mut Word, c: char, quoted: bool) {
+pub fn push(word: &mut Word, c: char, quoted: bool) {
     match word.0.last_mut() {
         Some(Part::Text { text, quoted: same }) if *same == quoted => text.push(c),
         _ => word.0.push(Part::Text { text: c.into(), quoted }),
     }
 }
 
-// ---------------------------------------------------------------- tokens to commands
+/// `~` and `~/...` become `$HOME`.
+pub fn start_at_home(word: &mut Word) {
+    let alone = word.0.len() == 1;
+    if let Some(Part::Text { text, quoted: false }) = word.0.first_mut()
+        && let Some(rest) = text.strip_prefix('~')
+        && (rest.starts_with('/') || (rest.is_empty() && alone))
+    {
+        *text = rest.into();
+        word.0.insert(0, Part::Variable { parameter: Box::new(Parameter::named("HOME".into())), quoted: true });
+    }
+}
 
 struct Parser<'a> {
-    tokens: Vec<(Token, usize)>,
+    tokens: Tokens,
     at: usize,
     aliases: &'a Aliases,
     /// Aliases already replaced in the command being read: `alias ls='ls -l'` ends.
     expanded: Vec<String>,
-    text: Vec<char>,
+    text: &'a [char],
+    /// Where the lines were last counted: (place in the text, line)
+    line: (usize, usize),
 }
 
-const CLOSING: [&str; 7] = ["then", "elif", "else", "fi", "do", "done", "}"];
+/// Words that end a list where a command could begin.
+const CLOSING: [&str; 8] = ["then", "elif", "else", "fi", "do", "done", "esac", "}"];
+/// Commands whose arguments are assignments, which are not split.
+const DECLARING: [&str; 5] = ["local", "declare", "typeset", "readonly", "export"];
 
 impl Parser<'_> {
     fn peek(&self) -> &Token {
@@ -440,17 +311,25 @@ impl Parser<'_> {
         }
     }
 
-    /// Commands up to a word or `)` that closes something, or the end.
+    fn line(&mut self, place: usize) -> usize {
+        let (from, line) = self.line;
+        let place = place.clamp(from, self.text.len());
+        self.line = (place, line + self.text[from..place].iter().filter(|&&c| c == '\n').count());
+        self.line.1
+    }
+
+    /// Commands up to something that closes them, or the end.
     fn list(&mut self) -> Result<List, Error> {
         let mut items = Vec::new();
         loop {
             self.skip_newlines();
             match self.peek() {
-                Token::End | Token::Operator(")") => break,
+                Token::End | Token::Operator(")" | ";;" | ";&" | ";;&") => break,
                 Token::Word(word) if word.plain().is_some_and(|word| CLOSING.contains(&word)) => break,
                 _ => {}
             }
             let start = self.tokens[self.at].1;
+            let line = self.line(start);
             let first = self.pipeline()?;
             let mut rest = Vec::new();
             loop {
@@ -462,7 +341,7 @@ impl Parser<'_> {
             let source = self.text[start.min(end)..end].iter().collect::<String>().trim().to_string();
             let background = self.eat("&");
             let more = background || self.eat(";") || *self.peek() == Token::Newline;
-            items.push(Item { first, rest, background, source });
+            items.push(Item { first, rest, background, ends_line: *self.peek() == Token::Newline, line, source });
             if !more {
                 break;
             }
@@ -470,12 +349,15 @@ impl Parser<'_> {
         Ok(List(items))
     }
 
-    /// A list that must not be empty, then `keyword`.
-    fn block(&mut self, keyword: &str) -> Result<List, Error> {
+    /// A list that must not be empty.
+    fn commands(&mut self) -> Result<List, Error> {
         let list = self.list()?;
-        if list.0.is_empty() {
-            return Err(unexpected(self.peek()));
-        }
+        if list.0.is_empty() { Err(unexpected(self.peek())) } else { Ok(list) }
+    }
+
+    /// The same, then `keyword`.
+    fn block(&mut self, keyword: &str) -> Result<List, Error> {
+        let list = self.commands()?;
         self.expect(keyword)?;
         Ok(list)
     }
@@ -492,8 +374,13 @@ impl Parser<'_> {
             }
         }
         loop {
-            pipeline.stages.push(self.command()?);
-            if !self.eat("|") {
+            let mut stage = self.command()?;
+            let with_errors = self.eat("|&");
+            if with_errors {
+                stage.redirects.push(Redirect { fd: 2, to: Target::Same(1) });
+            }
+            pipeline.stages.push(stage);
+            if !with_errors && !self.eat("|") {
                 return Ok(pipeline);
             }
             self.skip_newlines();
@@ -501,14 +388,16 @@ impl Parser<'_> {
     }
 
     fn command(&mut self) -> Result<Command, Error> {
+        if let Some(function) = self.function()? {
+            return Ok(Command { body: function, redirects: Vec::new() });
+        }
         self.expanded.clear();
         self.replace_alias()?;
         let body = if self.keyword("if") {
             let mut arms = Vec::new();
             let otherwise = loop {
                 let test = self.block("then")?;
-                let body = self.list()?;
-                arms.push((test, body));
+                arms.push((test, self.commands()?));
                 if self.keyword("elif") {
                     continue;
                 }
@@ -521,14 +410,22 @@ impl Parser<'_> {
             Body::Loop { until: true, test: self.block("do")?, body: self.block("done")? }
         } else if self.keyword("for") {
             self.for_loop()?
+        } else if self.keyword("case") {
+            self.case()?
         } else if self.keyword("{") {
             Body::Group(self.block("}")?)
         } else if self.eat("(") {
-            let list = self.list()?;
+            let list = self.commands()?;
             if !self.eat(")") {
                 return Err(unexpected(self.peek()));
             }
             Body::Subshell(list)
+        } else if let Token::Condition(condition) = self.peek().clone() {
+            self.at += 1;
+            Body::Condition(condition)
+        } else if let Token::Sum(text) = self.peek().clone() {
+            self.at += 1;
+            Body::Sum(unquoted(&text)?)
         } else {
             return self.simple();
         };
@@ -540,46 +437,140 @@ impl Parser<'_> {
         Ok(Command { body, redirects })
     }
 
+    /// `name() { ...; }` or `function name { ...; }`
+    fn function(&mut self) -> Result<Option<Body>, Error> {
+        let keyword = self.keyword("function");
+        let Token::Word(word) = self.peek() else {
+            return if keyword { Err(unexpected(self.peek())) } else { Ok(None) };
+        };
+        let name = word.plain().map(String::from);
+        let parentheses = matches!(self.tokens[self.at + 1..], [(Token::Operator("("), _), (Token::Operator(")"), _), ..]);
+        if !keyword && !parentheses {
+            return Ok(None);
+        }
+        let name = name.ok_or_else(|| Error::Syntax("a function needs a plain name".into()))?;
+        self.at += if parentheses { 3 } else { 1 };
+        self.skip_newlines();
+        let body = self.command()?;
+        if matches!(body.body, Body::Simple(_) | Body::Function { .. }) {
+            return Err(Error::Syntax(format!("{name}() needs {{ }} around its commands")));
+        }
+        Ok(Some(Body::Function { name, body: Arc::new(body) }))
+    }
+
     fn for_loop(&mut self) -> Result<Body, Error> {
         let name = match self.next() {
             Token::Word(word) if word.plain().is_some_and(is_name) => word.plain().unwrap().to_string(),
+            Token::Sum(text) => {
+                let parts = text.split(';').map(unquoted).collect::<Result<Vec<_>, _>>()?;
+                let Ok([start, mut test, step]) = <[Word; 3]>::try_from(parts) else {
+                    return Err(Error::Syntax("for (( )) needs three parts".into()));
+                };
+                if text.split(';').nth(1).unwrap().trim().is_empty() {
+                    push(&mut test, '1', true);
+                }
+                self.eat(";");
+                return Ok(Body::Count { start, test, step, body: self.for_body()? });
+            }
             Token::End => return Err(Error::Incomplete),
             _ => return Err(Error::Syntax("for needs a name".into())),
         };
-        self.expect("in")?;
+        self.skip_newlines();
         let mut words = Vec::new();
-        while let Token::Word(word) = self.peek().clone() {
-            self.at += 1;
-            words.push(word);
+        if self.keyword("in") {
+            while let Token::Word(word) = self.peek().clone() {
+                self.at += 1;
+                words.extend(braces::expand(word)?);
+            }
+            if !self.eat(";") && *self.peek() != Token::Newline {
+                return Err(unexpected(self.peek()));
+            }
+        } else {
+            self.eat(";");
+            words.push(Word(vec![Part::Variable { parameter: Box::new(Parameter::named("@".into())), quoted: true }]));
         }
-        if !self.eat(";") && *self.peek() != Token::Newline {
-            return Err(unexpected(self.peek()));
-        }
+        Ok(Body::For { name, words, body: self.for_body()? })
+    }
+
+    fn for_body(&mut self) -> Result<List, Error> {
         self.skip_newlines();
         self.expect("do")?;
-        Ok(Body::For { name, words, body: self.block("done")? })
+        self.block("done")
+    }
+
+    fn case(&mut self) -> Result<Body, Error> {
+        let Token::Word(word) = self.peek().clone() else { return Err(unexpected(self.peek())) };
+        self.at += 1;
+        self.skip_newlines();
+        self.expect("in")?;
+        let mut arms = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.keyword("esac") {
+                return Ok(Body::Case { word, arms });
+            }
+            self.eat("(");
+            let mut patterns = Vec::new();
+            loop {
+                let Token::Word(pattern) = self.peek().clone() else { return Err(unexpected(self.peek())) };
+                self.at += 1;
+                patterns.push(pattern);
+                if !self.eat("|") {
+                    break;
+                }
+            }
+            if !self.eat(")") {
+                return Err(unexpected(self.peek()));
+            }
+            let body = self.list()?;
+            let next = [(";;", Next::Leave), (";&", Next::Run), (";;&", Next::Match)].into_iter().find(|(mark, _)| self.eat(mark));
+            arms.push(Arm { patterns, body, next: next.map_or(Next::Leave, |(_, next)| next) });
+            if next.is_none() {
+                self.expect("esac")?;
+                return Ok(Body::Case { word, arms });
+            }
+        }
     }
 
     fn simple(&mut self) -> Result<Command, Error> {
-        let (mut assignments, mut words, mut redirects) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut simple, mut redirects) = (Simple::default(), Vec::new());
         loop {
+            let first = simple.words.is_empty();
+            let declares = simple.words.first().and_then(Word::plain).is_some_and(|name| DECLARING.contains(&name));
             match self.peek().clone() {
                 Token::Redirect(fd, to) => redirects.push(Redirect { fd, to }),
-                Token::Word(word) => match assignment(&word).filter(|_| words.is_empty()) {
-                    Some(assignment) => assignments.push(assignment),
-                    None => words.push(word),
-                },
+                Token::Array { name, append, values } if first => {
+                    simple.assignments.push(Assignment { name, index: None, append, value: Value::Array(values) });
+                }
+                Token::Array { name, append: false, values } if declares => {
+                    simple.words.push(Word(vec![Part::Text { text: name.clone(), quoted: true }]));
+                    simple.arrays.push((name, values));
+                }
+                Token::Word(word) => {
+                    if first && let Some(assignment) = assignment(&word) {
+                        simple.assignments.push(assignment);
+                    } else if let Some(name @ ("select" | "coproc")) = word.plain().filter(|_| first) {
+                        return Err(Error::Syntax(format!("{name} is not supported")));
+                    } else if declares {
+                        if word.plain().is_some_and(|flags| flags.starts_with('-') && flags.contains('A')) {
+                            return Err(Error::Syntax("an associative array (declare -A) is not supported".into()));
+                        }
+                        simple.words.push(undivided(word));
+                    } else {
+                        simple.words.extend(braces::expand(word)?);
+                    }
+                }
                 _ => break,
             }
             self.at += 1;
-            if words.is_empty() {
+            if simple.words.is_empty() {
                 self.replace_alias()?;
             }
         }
-        if assignments.is_empty() && words.is_empty() && redirects.is_empty() {
+        if simple == Simple::default() && redirects.is_empty() {
             return Err(unexpected(self.peek()));
         }
-        Ok(Command { body: Body::Simple { assignments, words }, redirects })
+        Ok(Command { body: Body::Simple(simple), redirects })
     }
 
     /// The next word begins a command: its alias takes its place, as text.
@@ -589,7 +580,7 @@ impl Parser<'_> {
             let Some(alias) = self.aliases.get(name) else { break };
             self.expanded.push(name.to_string());
             let start = *start;
-            let mut tokens = Lexer { text: alias.chars().collect(), at: 0, documents: Vec::new() }.tokens()?;
+            let mut tokens = Lexer::new(&alias.chars().collect::<Vec<_>>()).tokens()?;
             tokens.pop();
             tokens.iter_mut().for_each(|token| token.1 = start);
             self.tokens.splice(self.at..=self.at, tokens);
@@ -598,19 +589,51 @@ impl Parser<'_> {
     }
 }
 
-/// `NAME=value`: the name must be plain text.
-fn assignment(word: &Word) -> Option<(String, Word)> {
-    let Some(Part::Text { text, quoted: false }) = word.0.first() else { return None };
-    let (name, value) = text.split_once('=')?;
-    if !is_name(name) {
-        return None;
+/// `NAME=value`, `NAME+=value`, `NAME[index]=value`: the name must be plain text.
+fn assignment(word: &Word) -> Option<Assignment> {
+    let (mut target, mut value) = word.split('=')?;
+    start_at_home(&mut value);
+    let mut append = false;
+    if let Part::Text { text, quoted: false } = target.0.last_mut()?
+        && text.ends_with('+')
+    {
+        text.pop();
+        append = true;
     }
-    let mut parts = word.0.clone();
-    parts[0] = Part::Text { text: value.into(), quoted: false };
-    if value.is_empty() {
-        parts.remove(0);
+    let mut index = None;
+    if let Some((name, mut inside)) = target.split('[') {
+        let Part::Text { text, quoted: false } = inside.0.last_mut()? else { return None };
+        *text = text.strip_suffix(']')?.into();
+        (target, index) = (name, Some(inside));
     }
-    Some((name.into(), Word(parts)))
+    let name = target.plain().filter(|name| is_name(name))?.to_string();
+    Some(Assignment { name, index, append, value: Value::Text(value) })
+}
+
+/// `NAME=value` after `export` and its like: one word, whatever the value holds.
+fn undivided(word: Word) -> Word {
+    let Some(Assignment { name, index: None, append, value: Value::Text(mut value) }) = assignment(&word) else { return word };
+    quote(&mut value);
+    let text = format!("{name}{}", if append { "+=" } else { "=" });
+    value.0.insert(0, Part::Text { text, quoted: true });
+    value
+}
+
+fn quote(word: &mut Word) {
+    for part in &mut word.0 {
+        match part {
+            Part::Text { quoted, .. } | Part::Command { quoted, .. } | Part::Sum { quoted, .. } => *quoted = true,
+            Part::Variable { parameter, quoted } => {
+                *quoted = true;
+                if parameter.index == Some(Index::Each) {
+                    parameter.index = Some(Index::Joined);
+                }
+                if let Some(Change::Default { word, .. }) = &mut parameter.change {
+                    quote(word);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -625,9 +648,22 @@ mod tests {
         parse(text, &Aliases::new()).unwrap_err()
     }
 
+    fn simple(command: &Command) -> &Simple {
+        let Body::Simple(simple) = &command.body else { panic!("{command:?}") };
+        simple
+    }
+
     fn words(command: &Command) -> Vec<&str> {
-        let Body::Simple { words, .. } = &command.body else { panic!("{command:?}") };
-        words.iter().map(|word| word.plain().unwrap()).collect()
+        simple(command).words.iter().map(|word| word.plain().unwrap()).collect()
+    }
+
+    /// The first command of a text.
+    fn first(text: &str) -> Command {
+        list(text).0[0].first.stages[0].clone()
+    }
+
+    fn word(text: &str) -> Word {
+        Word(vec![Part::Text { text: text.into(), quoted: false }])
     }
 
     #[test]
@@ -644,19 +680,20 @@ mod tests {
 
     #[test]
     fn quoting_decides_what_is_special() {
-        let List(items) = list(r#"echo 'a $b'"c $d"\$e ''"" x\ y a#b"#);
-        let Body::Simple { words, .. } = &items[0].first.stages[0].body else { panic!() };
+        let command = first(r#"echo 'a $b'"c $d"\$e ''"" x\ y a#b $'\'\t'"#);
+        let words = &simple(&command).words;
         let text = |text: &str, quoted| Part::Text { text: text.into(), quoted };
         assert_eq!(words[1].0, [
             text("a $b", true),
             text("c ", true),
-            Part::Variable { name: "d".into(), other: None, quoted: true },
+            Part::Variable { parameter: Box::new(Parameter::named("d".into())), quoted: true },
             text("$", true),
             text("e", false),
         ]);
         assert_eq!(words[2].0, [text("", true), text("", true)]);
         assert_eq!(words[3].0, [text("x", false), text(" ", true), text("y", false)]);
         assert_eq!(words[4].plain(), Some("a#b"));
+        assert_eq!(words[5].0, [text("'\t", true)]);
     }
 
     #[test]
@@ -664,7 +701,6 @@ mod tests {
         let List(items) = list("a 2>&1 >>f 2 < g &>h");
         let command = &items[0].first.stages[0];
         assert_eq!(words(command), ["a", "2"]);
-        let word = |text: &str| Word(vec![Part::Text { text: text.into(), quoted: false }]);
         let seen: Vec<_> = command.redirects.iter().map(|r| (r.fd, r.to.clone())).collect();
         assert_eq!(seen, [
             (2, Target::Same(1)),
@@ -692,23 +728,94 @@ mod tests {
         let List(items) = list("for f in a b; do\n if x; then y; elif z; then w; else { v; }; fi\ndone > out; (a; b) | c");
         assert!(matches!(&items[0].first.stages[0], Command { body: Body::For { words, .. }, redirects } if words.len() == 2 && redirects.len() == 1));
         assert!(matches!(&items[1].first.stages[0].body, Body::Subshell(List(inner)) if inner.len() == 2));
-        assert!(matches!(&list("while a; do b; done").0[0].first.stages[0].body, Body::Loop { until: false, .. }));
-        assert_eq!(words(&list("echo if then fi").0[0].first.stages[0]), ["echo", "if", "then", "fi"]);
+        assert!(matches!(first("while a; do b; done").body, Body::Loop { until: false, .. }));
+        assert_eq!(words(&first("echo if then case esac [[ fi")), ["echo", "if", "then", "case", "esac", "[[", "fi"]);
     }
 
     #[test]
     fn substitution_ends_at_its_own_parenthesis() {
-        let List(items) = list(r#"echo $(a "$(b ')')" ")"; (c)) d"#);
-        let Body::Simple { words, .. } = &items[0].first.stages[0].body else { panic!() };
-        assert_eq!(words.len(), 3);
+        for text in [
+            r#"echo $(a "$(b ')')" ")"; (c)) d"#,
+            "echo $(case a in b) c;; (d) e; esac) d",
+            "echo \"$(cat <<'E'\ndon't :)\nE\n)\" d",
+            "echo $( (a); b # it's )\n) d",
+            "echo $((1 + (2))) d",
+            "echo $((a); (b)) d",
+            "echo `a \\`b\\`` d",
+        ] {
+            assert_eq!(simple(&first(text)).words.len(), 3, "{text}");
+        }
+    }
+
+    #[test]
+    fn functions_and_cases() {
+        for text in ["f() { a; }", "f ()\n{ a; }", "function f { a; }", "function f() { a; }"] {
+            let Body::Function { name, body } = first(text).body else { panic!("{text}") };
+            assert_eq!((name.as_str(), matches!(body.body, Body::Group(_))), ("f", true), "{text}");
+        }
+        let Body::Case { arms, .. } = first("case $x in a|b) c;; (esac2) ;& *) case y in z) d; esac; esac").body else { panic!() };
+        assert_eq!(arms.iter().map(|arm| (arm.patterns.len(), arm.body.0.len(), arm.next)).collect::<Vec<_>>(), [
+            (2, 1, Next::Leave),
+            (1, 0, Next::Run),
+            (1, 1, Next::Leave),
+        ]);
+    }
+
+    #[test]
+    fn assignments() {
+        let command = first("a=1 b+=2 c[i]=3 d=(x\n y) e=~/f echo g=1");
+        let Simple { assignments, words, .. } = simple(&command);
+        let seen: Vec<_> = assignments.iter().map(|a| (a.name.as_str(), a.index.is_some(), a.append)).collect();
+        assert_eq!(seen, [("a", false, false), ("b", false, true), ("c", true, false), ("d", false, false), ("e", false, false)]);
+        assert_eq!(assignments[3].value, Value::Array(vec![word("x"), word("y")]));
+        assert!(matches!(&assignments[4].value, Value::Text(Word(parts)) if parts.len() == 2));
+        assert_eq!(words.len(), 2);
+        // One word each, though `$b` may hold several.
+        let command = first("local a=$b c=(d e) -r");
+        assert!(matches!(&simple(&command).words[1].0[1], Part::Variable { quoted: true, .. }));
+        assert_eq!(simple(&command).arrays, [("c".to_string(), vec![word("d"), word("e")])]);
+        assert!(assignment(&word("1a=b")).is_none() && assignment(&word("a[b=c")).is_none() && assignment(&word("=")).is_none());
+    }
+
+    #[test]
+    fn where_commands_are() {
+        let lines: Vec<_> = list("a; b\nc <<E\nx\nE\n\nd").0.iter().map(|item| (item.line, item.ends_line)).collect();
+        assert_eq!(lines, [(1, false), (1, true), (2, true), (6, false)]);
+    }
+
+    #[test]
+    fn what_is_not_supported_is_named() {
+        for (text, what) in [
+            ("a 3>b", "descriptor 3; only 0, 1 and 2 are there: 3>"),
+            ("exec 3<&1", "descriptor 3; only 0, 1 and 2 are there: 3<&"),
+            ("a >&3", ">&3"),
+            ("a 2>&-", ">&-"),
+            ("a {b}>c", "a descriptor in {b}"),
+            ("a <>b", "<>"),
+            ("a <(b)", "<( ), other than as < <( ),"),
+            ("a > >(b)", ">( ), other than as < <( ),"),
+            ("echo ${x@Q}", "${x@Q}"),
+            ("echo ${!x*}", "${!x*}"),
+            ("echo ${x^^a}", "${x^^a}"),
+            ("ls *.+(a|b)", "a pattern with ( )"),
+            ("[[ a == @(a|b) ]]", "a pattern with ( )"),
+            ("a=([b]=c)", "[INDEX]=VALUE in ( )"),
+            ("declare -A a", "an associative array (declare -A)"),
+            ("select a in b; do c; done", "select"),
+            ("coproc a", "coproc"),
+        ] {
+            assert_eq!(error(text), Error::Syntax(format!("{what} is not supported")), "{text}");
+        }
     }
 
     #[test]
     fn what_more_lines_can_complete() {
-        for text in ["a |", "a &&", "'x", "\"x $(b", "a \\", "if a; then", "for f in 1 2; do b", "{ a;", "(a", "echo ${x", "for"] {
+        for text in ["a |", "a &&", "'x", "\"x $(b", "a \\", "if a; then", "for f in 1 2; do b", "{ a;", "(a", "echo ${x", "for",
+            "case a in b) c;;", "f() {", "f()", "[[ a", "[[ a &&\n", "((1 +", "a=(b\n", "echo $(case a in b) c", "echo $((1", "echo $'a"] {
             assert_eq!(error(text), Error::Incomplete, "{text}");
         }
-        for text in ["a | | b", "; a", "a && ;", "fi", "a )", "if ; then b; fi", "for 1 in a; do b; done", "a > ;", "${x!}", "while a; do done"] {
+        for text in ["a | | b", "; a", "a && ;", "fi", "a )", "if ; then b; fi", "for 1 in a; do b; done", "a > ;", "${x!}", "while a; do done",
+            "if a; then fi", "[[ a b ]]", "[[ -f a -a b ]]", "f() a", "a=(b;c)", "case a in b c) d;; esac", "a (b)", "a b=(c)"] {
             assert!(matches!(error(text), Error::Syntax(_)), "{text}");
         }
     }
@@ -720,6 +827,6 @@ mod tests {
         assert_eq!(run("ls ls"), ["ls -F ls"]);
         assert_eq!(run("a=1 l /x"), ["ls -F -l", "cat /x"]);
         let quoted = parse("\\ls", &aliases).unwrap();
-        assert!(matches!(&quoted.0[0].first.stages[0].body, Body::Simple { words, .. } if words.len() == 1));
+        assert_eq!(simple(&quoted.0[0].first.stages[0]).words.len(), 1);
     }
 }

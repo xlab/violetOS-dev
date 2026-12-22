@@ -60,7 +60,7 @@ fn walk(call: &mut Call, wanted: &Wanted, shown: &str, path: &Path, depth: usize
     call.check()?;
     let about = std::fs::symlink_metadata(path)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let named = wanted.names.iter().all(|(pattern, any_case)| glob::matches(pattern, &if *any_case { name.to_lowercase() } else { name.to_string() }));
+    let named = wanted.names.iter().all(|(pattern, any_case)| glob::matches(pattern, &glob::characters(&if *any_case { name.to_lowercase() } else { name.to_string() })));
     let sized = wanted.size.is_none_or(|(more, bytes)| if more { about.len() > bytes } else { about.len() < bytes });
     if named && sized && wanted.kind.is_none_or(|kind| (kind == 'd') == about.is_dir()) {
         writeln!(call.out, "{shown}")?;

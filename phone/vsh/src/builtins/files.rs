@@ -21,6 +21,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "touch", usage: "FILE..", run: touch },
     Builtin { name: "stat", usage: "PATH..", run: stat },
     Builtin { name: "du", usage: "[-s] [-h] [PATH]..", run: du },
+    Builtin { name: "basename", usage: "PATH [ENDING]", run: basename },
+    Builtin { name: "dirname", usage: "PATH..", run: dirname },
+    Builtin { name: "realpath", usage: "PATH..", run: realpath },
     Builtin { name: "sha256sum", usage: "[FILE]..", run: super::hash::sha256sum },
 ];
 
@@ -147,6 +150,58 @@ fn stat(call: &mut Call) -> io::Result<i32> {
                 let time = time_text(about.mtime(), "%Y-%m-%d %H:%M:%S %Z", &zone);
                 writeln!(call.out, "{name}\n  {} ({:04o})  {} bytes  {time}", mode(&about), about.mode() & 0o7777, about.len())?;
             }
+            Err(error) => call.complain(&format!("{name}: {}", why(&error))),
+        }
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------- names
+
+fn basename(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("a", "s")?;
+    let (names, ending) = match options.rest.as_slice() {
+        [name, ending] if !options.has('a') && options.value('s').is_none() => (std::slice::from_ref(name), ending.as_str()),
+        names => (names, options.value('s').unwrap_or("")),
+    };
+    if names.is_empty() {
+        return Err(usage("needs a path"));
+    }
+    for name in names {
+        let last = name.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+        // "/" is its own name.
+        let last = if last.is_empty() { &name[..name.len().min(1)] } else { last };
+        writeln!(call.out, "{}", last.strip_suffix(ending).filter(|rest| !rest.is_empty()).unwrap_or(last))?;
+    }
+    Ok(0)
+}
+
+fn dirname(call: &mut Call) -> io::Result<i32> {
+    if call.args.is_empty() {
+        return Err(usage("needs a path"));
+    }
+    for name in call.args.iter().filter(|arg| *arg != "--") {
+        let folder = match name.trim_end_matches('/').rsplit_once('/') {
+            Some((folder, _)) if !folder.trim_end_matches('/').is_empty() => folder.trim_end_matches('/'),
+            None if !name.starts_with('/') => ".",
+            _ => "/",
+        };
+        writeln!(call.out, "{folder}")?;
+    }
+    Ok(0)
+}
+
+fn realpath(call: &mut Call) -> io::Result<i32> {
+    let options = call.options("emq", "")?;
+    if options.rest.is_empty() {
+        return Err(usage("needs a path"));
+    }
+    for name in &options.rest {
+        let path = call.shell.path(name);
+        // The phone has no links to look through, and may refuse to look.
+        let found = fs::canonicalize(&path).or_else(|error| if path.exists() || options.has('m') { Ok(path) } else { Err(error) });
+        match found {
+            Ok(path) => writeln!(call.out, "{}", path.display())?,
             Err(error) => call.complain(&format!("{name}: {}", why(&error))),
         }
     }

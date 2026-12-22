@@ -97,8 +97,7 @@ fn run_one(shell: &mut Shell, line: &str) -> i32 {
     shell.tty.begin(&job);
     set_zone(shell);
     let io = streams(shell, Input::Empty, &job);
-    let status = shell.run_text(line, &io);
-    if let Some(Leave::Exit(status)) = shell.leave { status } else { status }
+    shell.run_text(line, &io)
 }
 
 fn converse(shell: &mut Shell) -> i32 {
@@ -107,7 +106,10 @@ fn converse(shell: &mut Shell) -> i32 {
     let _ = print("The shell of this phone. \x1b[1mhelp\x1b[0m lists its commands.\n");
     loop {
         report_background(shell);
-        let Some((text, list)) = read_command(shell) else { return shell.status };
+        let Some((text, list)) = read_command(shell) else {
+            let io = streams(shell, Input::Empty, &Job::new());
+            return shell.finish(&io);
+        };
         shell.history.add(&text);
         let list = match list {
             Ok(list) => list,
@@ -125,14 +127,14 @@ fn converse(shell: &mut Shell) -> i32 {
         let io = streams(shell, Input::Tty(tty.clone()), &job);
         tty.begin(&job);
         set_zone(shell);
-        shell.run(&list, &io);
+        shell.run_lines(&list, &io);
         tty.end();
         let edge = if tty.at_line_start() { "" } else { "\n" };
         if print(&format!("{edge}\x1b]133;D;{}\x07", shell.status)).is_err() {
             return shell.status;
         }
-        if let Some(Leave::Exit(status)) = shell.leave.take() {
-            return status;
+        if matches!(shell.leave, Some(Leave::Exit(_))) {
+            return shell.finish(&io);
         }
     }
 }
