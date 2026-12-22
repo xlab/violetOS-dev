@@ -74,7 +74,7 @@ impl Shell {
     /// Where a bare name is found, for `which` too.
     pub fn search(&self, name: &str) -> Option<PathBuf> {
         let folders = self.get("PATH").unwrap_or("/bin").split(':');
-        folders.map(|folder| self.path(folder).join(name)).find(|path| path.is_file())
+        folders.map(|folder| self.path(if folder.is_empty() { "." } else { folder }).join(name)).find(|path| path.is_file())
     }
 
     /// A script is none: it may ask this shell for what it does not know.

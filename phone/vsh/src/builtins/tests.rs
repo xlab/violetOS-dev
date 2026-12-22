@@ -64,6 +64,24 @@ fn files() {
 }
 
 #[test]
+fn names() {
+    check("names", &[
+        // An empty name is no file: a variable without a value must not mean the folder one is in.
+        ("mkdir p; cd p; echo k > keep; rm -rf \"$NO\"; rm -r ''; mv '' ../away; cp -r '' ../copy; cat keep; cd ..; ls", 0,
+            "k\np\nrm: : No such file or directory\nmv: : No such file or directory\ncp: : No such file or directory\n"),
+        ("[ -e '' ] || [ -d '' ] || echo none; mkdir -p ''; touch ''; echo x > ''", 1,
+            "none\nmkdir: : No such file or directory\ntouch: : No such file or directory\n: No such file or directory\n"),
+        ("cd p; rm -rf . .. ./ ../p/. / \"$NO/\"; mv . ../q; rmdir ..; cat keep", 0, &["k\n",
+            &["rm: .", "rm: ..", "rm: ./", "rm: ../p/.", "rm: /", "rm: /", "mv: .", "rmdir: .."].map(|name| format!("{name}: is not to be moved or removed\n")).concat()].concat()),
+        ("cd ''; pwd | grep -o 'p$'; cd ..", 0, "p\n"),
+        // A folder that is not there does not become a file that each one replaces.
+        ("echo 1 > a; echo 2 > b; for f in a b; do mv $f new/; cp $f new/; done; cat a b; ls", 0,
+            "1\n2\na\nb\np\nmv: new/ is not a folder\ncp: new/ is not a folder\nmv: new/ is not a folder\ncp: new/ is not a folder\n"),
+        ("mkdir d; cp -r p/. d; cd p; cp -r . ../e; cp a ../d/; cd ..; ls d e; mv e/ f/; cat f/keep", 0, "d:\nkeep\n\ne:\nkeep\nk\ncp: a: No such file or directory\n"),
+    ]);
+}
+
+#[test]
 fn session() {
     check("session", &[
         ("cd nowhere; cd /usr/./bin/..; pwd; cd - > /dev/null; cd -", 0, "/usr\n/usr\ncd: nowhere: No such file or directory\n"),

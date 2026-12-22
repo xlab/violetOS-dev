@@ -58,7 +58,7 @@ fn cd(call: &mut Call) -> io::Result<i32> {
         Some(name) => name,
         None => call.shell.get("HOME").unwrap_or("/"),
     };
-    let path = call.shell.path(to);
+    let path = call.shell.path(if to.is_empty() { "." } else { to });
     if let Err(error) = path.read_dir() {
         return Err(io::Error::other(format!("{to}: {}", why(&error))));
     }

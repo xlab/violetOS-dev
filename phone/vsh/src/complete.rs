@@ -99,7 +99,7 @@ fn files(shell: &Shell, word: &str, home: bool) -> (String, Vec<String>) {
         Some(rest) => format!("{}{rest}", shell.get("HOME").unwrap_or("/")),
         None => folder.into(),
     };
-    let folder = shell.path(&folder);
+    let folder = shell.path(if folder.is_empty() { "." } else { &folder });
     let mut choices = names(&folder);
     for name in &mut choices {
         if folder.join(&*name).is_dir() {

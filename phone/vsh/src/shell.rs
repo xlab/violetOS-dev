@@ -262,8 +262,12 @@ impl Shell {
         shell
     }
 
-    /// Absolute: the process has one working directory for every pane, so nothing relies on it.
+    /// Absolute: the process has one working directory for every pane, so nothing relies on it. An empty name stays
+    /// empty, so that no file has it: `rm -r "$UNSET"` must not mean the current folder.
     pub fn path(&self, name: &str) -> PathBuf {
+        if name.is_empty() {
+            return PathBuf::new();
+        }
         let mut path = PathBuf::from("/");
         for part in Path::new(&self.cwd).join(name).components() {
             match part {
