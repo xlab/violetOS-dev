@@ -1,6 +1,7 @@
 //! The shell itself: folders, variables, jobs, time.
 
 use super::printf::{echo, printf};
+use super::script::declaration;
 use super::{Builtin, Call, help, number, pause, unknown, usage};
 use crate::phone;
 use crate::pane::ending;
@@ -20,7 +21,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "echo", usage: "[-n] [-e] [TEXT]..", run: echo },
     Builtin { name: "printf", usage: "[-v NAME] FORMAT [VALUE]..  %s %b %q %c %d %x %o %f %e %g %%", run: printf },
     Builtin { name: "env", usage: "[-i] [-u NAME] [-0] [NAME=VALUE].. [COMMAND]", run: env },
-    Builtin { name: "export", usage: "[-n] [NAME[=VALUE]]..  give a variable to programs", run: export },
+    Builtin { name: "export", usage: "[-n] [-p] [NAME[=VALUE]]..  give a variable to programs", run: export },
     Builtin { name: "unset", usage: "[-f] NAME..", run: unset },
     Builtin { name: "umask", usage: "[-S] [MODE]  what new files do not allow", run: umask },
     Builtin { name: "alias", usage: "[-p] [NAME='COMMAND']..", run: alias },
@@ -116,7 +117,7 @@ fn export(call: &mut Call) -> io::Result<i32> {
     for arg in &options.rest {
         let (name, value) = arg.split_once('=').map_or((arg.as_str(), None), |(name, value)| (name, Some(value.to_string())));
         let (name, append) = name.strip_suffix('+').map_or((name, false), |name| (name, true));
-        if value.is_some() || call.shell.get(name).is_none() {
+        if value.is_some() || !(options.has('n') || call.shell.variables.contains_key(name)) {
             let value = value.unwrap_or_default();
             let value = if append { call.shell.appended(name, None, value) } else { value };
             call.shell.assign(name, None, value).map_err(|what| usage(&what))?;
@@ -125,7 +126,13 @@ fn export(call: &mut Call) -> io::Result<i32> {
             variable.exported = !options.has('n');
         }
     }
-    if options.rest.is_empty() { show_exported(call.shell, '\n', &mut call.out) } else { Ok(0) }
+    if options.rest.is_empty() {
+        // To be read back, unlike what env prints.
+        for (name, _) in call.shell.variables.iter().filter(|(_, variable)| variable.exported) {
+            writeln!(call.out, "{}", declaration(call.shell, name))?;
+        }
+    }
+    Ok(0)
 }
 
 fn unset(call: &mut Call) -> io::Result<i32> {
@@ -170,19 +177,27 @@ fn alias(call: &mut Call) -> io::Result<i32> {
     let options = call.options("p", "")?;
     for arg in &options.rest {
         match arg.split_once('=') {
+            // It would be read as something else, also from what this prints.
+            Some((name, _)) if name.is_empty() || name.contains(|c: char| c.is_whitespace() || "$`'\"\\/;&|()<>".contains(c)) => {
+                call.complain(&format!("{name} is not a name"));
+            }
             Some((name, value)) => drop(call.shell.aliases.insert(name.into(), value.into())),
             None => match call.shell.aliases.get(arg) {
-                Some(value) => writeln!(call.out, "alias {arg}={}", in_quotes(value))?,
+                Some(value) => writeln!(call.out, "{}", alias_text(arg, value))?,
                 None => call.complain(&format!("{arg}: no such alias")),
             },
         }
     }
     if options.rest.is_empty() {
         for (name, value) in &call.shell.aliases {
-            writeln!(call.out, "alias {name}={}", in_quotes(value))?;
+            writeln!(call.out, "{}", alias_text(name, value))?;
         }
     }
     Ok(0)
+}
+
+fn alias_text(name: &str, value: &str) -> String {
+    format!("alias {}{name}={}", if name.starts_with('-') { "-- " } else { "" }, in_quotes(value))
 }
 
 fn unalias(call: &mut Call) -> io::Result<i32> {

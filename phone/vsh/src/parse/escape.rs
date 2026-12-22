@@ -62,7 +62,8 @@ pub fn quote(text: &str) -> String {
                 '\t' => out += "\\t",
                 '\r' => out += "\\r",
                 '\\' | '\'' => out.extend(['\\', c]),
-                c if c.is_control() => out += &format!("\\{:03o}", c as u32),
+                c if c.is_ascii_control() => out += &format!("\\{:03o}", c as u32),
+                c if c.is_control() => out += &format!("\\u{:04x}", c as u32),
                 c => out.push(c),
             }
         }
@@ -70,7 +71,9 @@ pub fn quote(text: &str) -> String {
     }
     let mut out = String::new();
     for (at, c) in text.char_indices() {
-        if " \t\\'\"$`|;&()<>*?[]{}!^,".contains(c) || (at == 0 && "~#".contains(c)) {
+        // `~` is a home folder at the start, and in what is assigned after `:` and `=` too.
+        let starts = at == 0 || (c == '~' && text[..at].ends_with([':', '=']));
+        if " \t\\'\"$`|;&()<>*?[]{}!^,".contains(c) || (starts && "~#".contains(c)) {
             out.push('\\');
         }
         out.push(c);
@@ -92,7 +95,7 @@ mod tests {
         for (escaped, text) in [("a\\tb\\x41\\101\\0101\\q\\\\", "a\tbAAA\\q\\"), ("\\u00e9\\e", "é\x1b"), ("a\\cb", "a")] {
             assert_eq!(String::from_utf8(unescape(escaped).0).unwrap(), text, "{escaped}");
         }
-        for (text, quoted) in [("a-b/c.d", "a-b/c.d"), ("", "''"), ("a b's", "a\\ b\\'s"), ("a\nb'", "$'a\\nb\\''"), ("~", "\\~"), ("a~#", "a~#")] {
+        for (text, quoted) in [("a-b/c.d", "a-b/c.d"), ("", "''"), ("a b's", "a\\ b\\'s"), ("a\nb'", "$'a\\nb\\''"), ("~", "\\~"), ("a~#", "a~#"), ("a:~/b", "a:\\~/b"), ("\u{85}1", "$'\\u00851'")] {
             assert_eq!(quote(text), quoted);
         }
         assert_eq!(in_quotes("a b's"), "'a b'\\''s'");

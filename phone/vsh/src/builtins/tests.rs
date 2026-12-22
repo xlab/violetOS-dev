@@ -158,3 +158,18 @@ fn letters_of_arguments() {
         ("OPTIND=1; while getopts ab: o -xab c -b; do echo $o $OPTARG; done; echo $OPTIND", 0, "?\na\nb c\n?\n4\ngetopts: no option -x\ngetopts: -b needs a value\n"),
     ]);
 }
+
+#[test]
+fn what_a_shell_reads_back() {
+    check("declared", &[
+        ("export A='x; echo no' B=$'a\\nb' C='q:~/x'; export -p | grep -E ' [ABC]=' > f; cat f; unset A B C; . ./f; printf '[%s]' \"$A\" \"$B\" \"$C\"; env | grep -c '^[ABC]='", 0,
+            "declare -x A=x\\;\\ echo\\ no\ndeclare -x B=$'a\\nb'\ndeclare -x C=q:\\~/x\n[x; echo no][a\nb][q:~/x]3\n"),
+        ("declare +x A; env | grep -c ^A=; echo $A; declare -i n=3; n=2+2; declare +i n; n=$n+4; echo $n; r=1; declare +r r; r=2; echo $r", 0, "0\nx; echo no\n4+4\n2\n"),
+        ("readonly R=1 S; readonly -p | grep ' [ARS]='; declare -x | grep ' [ARSn]='; readonly R; declare -x R; env | grep ^R=; declare +x R; declare +r R", 1,
+            "declare -r R=1\ndeclare -r S=''\nR=1\ndeclare: R is readonly\n"),
+        ("declare +a A; readonly -f A; local; export -n NO; echo ${NO-unset}; f() { local; }; f", 1,
+            "unset\ndeclare: no option +a\nreadonly: no option -f\nlocal: is only for functions\nlocal: needs a NAME; declare shows all\n"),
+        ("alias a=\"it's\" 'b;c=d'; alias -- -x=y; alias a -- -x > g; cat g; unalias a; . ./g; alias a", 0, "alias a='it'\\''s'\nalias -- -x='y'\nalias a='it'\\''s'\nalias: b;c is not a name\n"),
+        ("trap 'echo \"bye\"' EXIT; trap -p EXIT > t; trap -p ERR; trap 0; trap -p; . ./t; trap - EXIT; cat t; trap -x EXIT", 1, "trap -- 'echo \"bye\"' EXIT\ntrap: no option -x\n"),
+    ]);
+}
