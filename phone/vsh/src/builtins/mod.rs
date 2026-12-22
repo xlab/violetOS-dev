@@ -114,7 +114,9 @@ pub fn run(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &
     if (!goes_on && shell.is_last()) || matches!(builtin.name, "jobs" | "kill" | "wait") {
         shell.is_more_than_a_program(io);
     }
-    shell.before(!goes_on, |shell| run_here(shell, builtin, words, io))
+    // In a job these may come to its last program, but none in them takes the place of this process.
+    let is_a_list = matches!(builtin.name, "eval" | "source" | ".");
+    shell.before(!goes_on || (is_a_list && !shell.is_last()), |shell| run_here(shell, builtin, words, io))
 }
 
 fn run_here(shell: &mut Shell, builtin: &'static Builtin, words: &[String], io: &mut Streams) -> i32 {

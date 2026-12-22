@@ -426,9 +426,6 @@ fn exec(call: &mut Call) -> io::Result<i32> {
     call.shell.changed_traps(&call.io.job);
     call.shell.called = options.value('a').map(String::from);
     call.shell.is_the_end();
-    if super::find(stands_in(&options.rest[0])).is_none() && call.shell.is_free(call.io) {
-        call.shell.become_program(&options.rest, call.io);
-    }
     let status = call.shell.invoke_own(&options.rest, call.io);
     call.shell.called = None;
     if matches!(status, NOT_RUNNABLE | NOT_FOUND) {

@@ -133,12 +133,44 @@ fn the_last_program_of_a_command() {
         lines[0] == lines[1]
     };
     let program = "/bin/sh -c 'echo $$; exit 3'";
-    for line in ["{}", "true && {}", "f() { {}; }; f", "if true; then {}; fi", "env A=1 {}", "exec env A=1 {}", "A=1 {} 2> /dev/null", "eval \"{}\""] {
+    for line in ["{}", "true && {}", "env A=1 {}", "exec env A=1 {}", "A=1 {} 2> /dev/null", "f() { exec {}; }; f"] {
         assert!(same(&format!("echo $$; {}", line.replace("{}", program))), "{line}");
     }
-    for line in ["{}; exit $?", "{} || exit 3", "trap : EXIT; {}", "set -o pipefail; {} | cat", "({}); (exit 3)", "/bin/sleep 0.1 | (sleep 0.05; exit 3) & {}; exit 3"] {
+    for line in ["{}; exit $?", "{} || exit 3", "trap : EXIT; {}", "set -o pipefail; {} | cat", "({}); (exit 3)", "/bin/sleep 0.1 | (sleep 0.05; exit 3) & {}; exit 3", "f() { {}; }; f", "if true; then {}; fi", "eval '/bin/sh -c \"echo \\$\\$; exit 3\"'"] {
         assert!(!same(&format!("echo $$; {}", line.replace("{}", program))), "{line}");
     }
+}
+
+/// The last command is not the end when its traps come after it, or another arm of its `case`.
+#[test]
+fn what_comes_after_the_last_command() {
+    let log = std::env::temp_dir().join(format!("vsh-standalone-{}-log", std::process::id()));
+    for (line, expected) in [
+        ("case x in x) /bin/echo a ;;& *) /bin/echo b;; esac", "a\nb\n"),
+        ("case x in x) echo a > \"$1\" ;& y) echo b;; esac", "b\n"),
+        ("case x in x) echo a > \"$1\" ;;& *) echo b;; esac & wait", "b\n"),
+        ("trap 'echo failed' ERR; f() { /usr/bin/false; }; main() { f; }; main", "failed\n"),
+        ("trap 'echo failed' ERR; f() { /usr/bin/false > \"$1\"; }; f \"$1\"", "failed\n"),
+        ("main() { trap 'echo tidy' EXIT; /bin/echo work; }; main > \"$1\"", "tidy\n"),
+        ("{ trap 'echo tidy' EXIT; /bin/echo work; } > \"$1\"", "tidy\n"),
+        ("eval 'trap \"echo tidy\" EXIT; /bin/echo work' > \"$1\"", "tidy\n"),
+        ("trap 'echo tidy' EXIT > /dev/null", "tidy\n"),
+        // The system finds only then that it cannot run it.
+        ("printf 'x\\0' > \"$1\"; trap 'echo tidy' EXIT; exec \"$1\" > /dev/null", "tidy\n"),
+        // What nobody reads ends the program that `env` stands for, not the shell.
+        ("{ { env echo a; sleep 0.1; env echo a; echo $? >&3; } | head -n 1 > /dev/null; } 3>&1", "141\n"),
+    ] {
+        assert_eq!(run(&["-c", line, "sh", log.to_str().unwrap()], "").1, expected, "{line}");
+    }
+    std::fs::remove_file(&log).unwrap();
+}
+
+/// A shell that calls itself more often than any script does. Whatever is on the stack of each call counts.
+#[test]
+fn a_function_that_calls_itself() {
+    let depth = if cfg!(debug_assertions) { 400 } else { 1500 };
+    let line = format!("f() {{ [ $1 -eq 0 ] && {{ echo bottom; return; }}; f $(($1 - 1)); }}; f {depth}");
+    assert_eq!(run(&["-c", &line], ""), (0, "bottom\n".into(), String::new()));
 }
 
 /// It is one for the whole process, so whoever changes it for itself puts it back.
@@ -206,6 +238,8 @@ fn signals_and_what_goes_on() {
         // What its trap stops by its PID is not a sign that everything is to stop.
         ("(/bin/sh -c 'echo $$ >&2; exec sleep 61' 2> $TMPDIR/vsh-pid-$PPID; echo over $?) & trap 'sleep 0.1; kill $(cat $TMPDIR/vsh-pid-$PPID); rm $TMPDIR/vsh-pid-$PPID; wait; exit 0' TERM; echo; sleep 61".to_string(), libc::SIGTERM, false, (0, "over 143\n")),
         ("trap 'echo t' TERM; echo; sleep 61 && echo slept || echo cut $?".to_string(), libc::SIGTERM, true, (0, "t\ncut 143\n")),
+        // Its own `cat` ends as the program beside it does.
+        ("trap 'echo t' TERM; echo; { /bin/sleep 0.4; echo no; } | cat; echo cut $?".to_string(), libc::SIGTERM, true, (0, "t\ncut 143\n")),
         ("trap 'echo t' HUP; echo; sleep 0.4 && echo slept".to_string(), libc::SIGHUP, false, (0, "t\nslept\n")),
         // Nobody stops what the shell has left in this process.
         ("(while :; do sleep 0.1; done) & trap 'exit 2' TERM; echo; sleep 61".to_string(), libc::SIGTERM, true, (2, "")),

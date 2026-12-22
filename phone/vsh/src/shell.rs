@@ -21,6 +21,7 @@ use crate::tty::Tty;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -297,6 +298,8 @@ enum Place {
     Before,
     /// Nothing comes after it: once it is a program that runs, the job needs the shell no more.
     Last,
+    /// It is in no such job either, and the last one of `bash -c`: a program takes the place of this process.
+    End,
 }
 
 /// Variables as they were, to be put back in the opposite order.
@@ -609,18 +612,35 @@ impl Shell {
     }
 
     fn place_of_a_subshell(&self) -> Place {
-        if self.place == Place::Last && !self.is_last() { Place::Before } else { self.place }
+        match self.place {
+            Place::Last if !self.is_last() => Place::Before,
+            Place::End => Place::Aside,
+            place => place,
+        }
     }
 
     /// Runs something with or without more to come after it.
     pub fn before<T>(&mut self, more: bool, run: impl FnOnce(&mut Shell) -> T) -> T {
         let place = self.place;
-        if more && place == Place::Last {
-            self.place = Place::Before;
+        if more {
+            self.is_followed();
         }
         let result = run(self);
         self.place = place;
         result
+    }
+
+    /// Until `place` is put back.
+    fn is_followed(&mut self) {
+        self.place = match self.place {
+            Place::Last => Place::Before,
+            Place::End => Place::Aside,
+            place => place,
+        };
+    }
+
+    fn is_in_a_job(&self) -> bool {
+        matches!(self.place, Place::Before | Place::Last)
     }
 
     /// The one that reads what is typed. What ends another shell ends only a line of it.
@@ -682,8 +702,13 @@ impl Shell {
     /// Nothing comes after what runs now, so that a program may take the place of this process.
     pub fn is_the_end(&mut self) {
         if self.is_the_process() {
-            self.place = Place::Last;
+            self.place = Place::End;
         }
+    }
+
+    /// Whether the program that comes now takes the place of this process.
+    pub fn ends_here(&self, io: &Streams) -> bool {
+        self.place == Place::End && !self.traps.need_the_shell() && self.is_free(io)
     }
 
     /// Whether the process that this is belongs to this shell alone.
@@ -694,6 +719,11 @@ impl Shell {
     /// Whether a signal ends the shell. The commands for those that there is a trap for run here, and what follows goes on.
     fn is_ended(&mut self, io: &mut Streams) -> bool {
         signals::settle();
+        io.job.is_cancelled() && self.sees_to_signals(io)
+    }
+
+    #[inline(never)]
+    fn sees_to_signals(&mut self, io: &mut Streams) -> bool {
         while io.job.is_cancelled() {
             if io.job.ended_by().is_some() {
                 return true;
@@ -858,6 +888,7 @@ impl Shell {
         self.status
     }
 
+    #[inline(never)]
     fn run_exit_trap(&mut self, io: &Streams) {
         let Some(commands) = self.traps.exit.take() else { return };
         // Not after `kill -9 $$`, but when the pane closed.
@@ -922,14 +953,14 @@ impl Shell {
 
     /// `$!` is not the PID of a program that this job runs.
     pub fn is_more_than_a_program(&self, io: &Streams) {
-        if self.place != Place::Aside {
+        if self.is_in_a_job() {
             io.job.is_program(None);
         }
     }
 
     /// Nor does it become one soon: a `$(...)` runs first, and that may take any time.
     pub fn substitutes(&self, io: &Streams) {
-        if self.place != Place::Aside {
+        if self.is_in_a_job() {
             io.job.substitutes();
         }
     }
@@ -961,6 +992,7 @@ impl Shell {
         ended
     }
 
+    #[inline(never)]
     fn start_background(&mut self, item: &Item, io: &Streams) -> i32 {
         if self.depth == DEEPEST {
             return self.too_deep(io);
@@ -1032,6 +1064,7 @@ impl Shell {
     }
 
     /// Every stage is a subshell on a thread of its own, but for the last one after `shopt -s lastpipe`.
+    #[inline(never)]
     fn stages(&mut self, stages: &[Command], outer: &mut Streams) -> i32 {
         if self.depth == DEEPEST {
             return self.too_deep(outer);
@@ -1101,7 +1134,11 @@ impl Shell {
         }
         self.tell_command(command);
         self.run_debug_trap(command, io);
-        let files = self.files.len();
+        let (files, place) = (self.files.len(), self.place);
+        // As in bash, only a command by itself is the end: a list may still set a trap, whose commands come after it.
+        if place == Place::End && !matches!(command.body, Body::Simple(_)) {
+            self.is_followed();
+        }
         let result = match &command.body {
             Body::Simple(simple) => self.simple(simple, &command.redirects, io),
             body if command.redirects.is_empty() => self.compound(body, io),
@@ -1122,6 +1159,7 @@ impl Shell {
                 }
             },
         };
+        self.place = place;
         for file in self.files.drain(files..) {
             let _ = std::fs::remove_file(file);
         }
@@ -1132,17 +1170,20 @@ impl Shell {
         })
     }
 
+    #[inline(never)]
+    fn run_in_a_subshell(&mut self, list: &List, io: &mut Streams) -> i32 {
+        let (mut shell, io) = (self.subshell(), self.last_streams(io));
+        let mut io = shell.inside(io);
+        shell.run(&list.0, &mut io);
+        shell.finish(&io)
+    }
+
     /// Err: an error in a word or a sum.
     fn compound(&mut self, body: &Body, io: &mut Streams) -> Result<i32, String> {
         Ok(match body {
             Body::Simple(_) => unreachable!(),
             Body::Group(list) => self.run(&list.0, io),
-            Body::Subshell(list) => {
-                let (mut shell, io) = (self.subshell(), self.last_streams(io));
-                let mut io = shell.inside(io);
-                shell.run(&list.0, &mut io);
-                shell.finish(&io)
-            }
+            Body::Subshell(list) => self.run_in_a_subshell(list, io),
             Body::If { arms, otherwise } => {
                 for (test, body) in arms {
                     let passed = self.guard(true, |shell| shell.run(&test.0, io)) == 0;
@@ -1256,7 +1297,7 @@ impl Shell {
                 run = run || glob::matches_as(&self.pattern(pattern, io)?, &text, self.options.nocasematch);
             }
             if run {
-                status = self.run(&arm.body.0, io);
+                status = self.before(arm.next != Next::Leave, |shell| shell.run(&arm.body.0, io));
                 if arm.next == Next::Leave || self.leave.is_some() {
                     break;
                 }
@@ -1436,24 +1477,30 @@ impl Shell {
         }
     }
 
-    /// The same, but not a function, and its redirects end with it.
+    /// The same for a program that runs others: not a function, and what ends it or is redirected ends with it.
     pub fn invoke_command(&mut self, words: &[String], io: &Streams) -> i32 {
-        self.invoke_own(words, &mut io.clone())
+        let mut io = Streams { job: io.job.within(new_number()), ..io.clone() };
+        let status = self.invoke_own(words, &mut io);
+        io.job.leave();
+        status
     }
 
     /// The same, but not a function.
     pub fn invoke_own(&mut self, words: &[String], io: &mut Streams) -> i32 {
         match builtins::find(stands_in(&words[0])) {
             Some(builtin) => builtins::run(self, builtin, words, io),
-            None => {
-                if self.is_last() && self.is_free(io) {
-                    self.become_program(words, io);
-                }
-                let mut shell = self.fresh();
-                shell.called = self.called.take();
-                shell.external(words, io)
-            }
+            None => self.invoke_program(words, io),
         }
+    }
+
+    #[inline(never)]
+    fn invoke_program(&mut self, words: &[String], io: &Streams) -> i32 {
+        if self.ends_here(io) {
+            self.become_program(words, io);
+        }
+        let mut shell = self.fresh();
+        shell.called = self.called.take();
+        shell.external(words, io)
     }
 
     fn define(&mut self, name: &str, function: Arc<Function>) {
@@ -1468,6 +1515,11 @@ impl Shell {
         let (line, loops) = (self.line, std::mem::take(&mut self.loops));
         self.calls.push(Call { hidden: Hidden::new(), options: None });
         self.frames.push(Frame { name: words[0].clone(), source: defined.source.clone(), line });
+        let place = self.place;
+        // The traps that are put aside here come after it.
+        if place == Place::End || self.traps.need_the_shell() {
+            self.is_followed();
+        }
         let Traps { error, returned, debug, .. } = self.traps.inherited(&self.options);
         let traps = [(&mut self.traps.error, error), (&mut self.traps.returned, returned), (&mut self.traps.debug, debug)].map(|(trap, now)| std::mem::replace(trap, now));
         let status = self.command(&defined.function.body, io);
@@ -1479,6 +1531,7 @@ impl Shell {
         } else {
             self.run_return_trap(status, io);
         }
+        self.place = place;
         // What it has set itself stays.
         let [error, returned, debug] = traps;
         for (trap, before) in [(&mut self.traps.error, error), (&mut self.traps.returned, returned), (&mut self.traps.debug, debug)] {
@@ -1493,6 +1546,7 @@ impl Shell {
         self.returned(status)
     }
 
+    #[inline(never)]
     fn run_debug_trap(&mut self, command: &Command, io: &mut Streams) {
         if let Some(commands) = self.traps.debug.clone().filter(|_| self.trapped.is_none())
             && matches!(command.body, Body::Simple(_) | Body::Condition(_) | Body::Sum(_))
@@ -1594,12 +1648,21 @@ impl Shell {
         Ok(Some(end))
     }
 
+    /// Where the file is that is opened next. With a FIFO that may take any time, and `$!` does not wait for it.
+    fn opens(&self, name: &str, io: &Streams) -> PathBuf {
+        let path = self.path(name);
+        if self.is_in_a_job() && path.metadata().is_ok_and(|about| about.file_type().is_fifo()) {
+            self.is_more_than_a_program(io);
+        }
+        path
+    }
+
     /// A file to read from, by its name.
     pub fn reads(&self, name: &str, io: &Streams) -> io::Result<Input> {
         if self.is_own_terminal(name) {
             return Ok(Input::Tty(self.tty.clone()));
         }
-        let Some(number) = descriptor(name) else { return Ok(Input::File(Arc::new(File::open(self.path(name))?))) };
+        let Some(number) = descriptor(name) else { return Ok(Input::File(Arc::new(File::open(self.opens(name, io))?))) };
         match io.get(number) {
             Ok(End::Input(input)) => Ok(input),
             _ => Err(io::Error::other("cannot be read")),
@@ -1621,7 +1684,7 @@ impl Shell {
             }
             let mut options = OpenOptions::new();
             if append { options.append(true) } else { options.write(true).truncate(true) };
-            return Ok(Output::File(Arc::new(options.create(true).open(self.path(name))?)));
+            return Ok(Output::File(Arc::new(options.create(true).open(self.opens(name, io))?)));
         };
         match io.get(number) {
             Ok(End::Output(output)) => Ok(output),
@@ -2182,7 +2245,7 @@ mod tests {
             ("v=out; f() { local -n v=$1; v=in; }; f v; echo $v; f() { local -n r=$1; r=5; echo $r; }; f 1x; f ''", 0, "in\n5\n5\nlocal: r cannot be a name for \"1x\"\nlocal: r cannot be a name for \"\"\n"),
             ("a=(1 2); unset 'a[@]'; echo ${#a[@]}; a+=(x); declare -p a; declare -A m=([@]=1 [k]=2); unset 'm[@]'; echo ${!m[@]}; s=1; unset 's[*]'; echo $s", 0,
                 "0\ndeclare -a a=([0]=x)\nk\n1\nunset: s: no such array\n"),
-            ("declare -n a=b b=a; echo $a no\n[[ -R a ]] && echo is; unset -n a b; declare -n a=a", 1, "is\na: references that go round in a circle\ndeclare: a cannot be a name for \"a\"\n"),
+            ("declare -n a=b b=a; echo ${a:-none} $a yes; [[ -R a ]] && echo is; unset -n a b; declare -n a=a", 1, "none yes\nis\na: references that go round in a circle\na: references that go round in a circle\ndeclare: a cannot be a name for \"a\"\n"),
         ]);
     }
 

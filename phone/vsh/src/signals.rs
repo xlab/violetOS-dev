@@ -178,7 +178,14 @@ pub fn give_up<T>(job: &Job, exec: impl FnOnce() -> T) -> Option<T> {
 }
 
 pub fn kill(pid: i32, signal: i32) -> io::Result<()> {
-    if unsafe { libc::kill(pid, signal) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    if unsafe { libc::kill(pid, signal) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Some systems take a moment to end this process.
+    if signal == libc::SIGKILL && pid == std::process::id() as i32 {
+        thread::sleep(LATER);
+    }
+    Ok(())
 }
 
 /// Signals to this process are for `job` from now on. Gives those that it ignores from the start: they stay so.
@@ -266,7 +273,8 @@ pub fn settle() {
 }
 
 /// The program `pid` of `job` has ended, of `signal` or in its own way. When that signal came to this process too, whoever
-/// sent it has sent it to all: then it is also for the shell that ran the program, a subshell or a job in the background.
+/// sent it has sent it to all: then it is also for the shell that ran the program, a subshell or a job in the background,
+/// and for those beside it. In `program | cat` the shell's own `cat` would not end of it otherwise.
 pub fn after(pid: i32, signal: Option<i32>, job: &Job) {
     settle();
     let was_killed = KILLED.lock().unwrap().extract_if(.., |killed| *killed == pid).count() > 0;
@@ -285,7 +293,7 @@ pub fn after(pid: i32, signal: Option<i32>, job: &Job) {
     settle();
     count = count.or_else(share);
     if let Some(count) = count {
-        job.hear(signal, count, false);
+        job.root().hear_all(signal, count);
         job.is_for_all(signal);
     }
 }

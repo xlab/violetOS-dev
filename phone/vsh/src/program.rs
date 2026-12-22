@@ -234,7 +234,12 @@ impl Shell {
         {
             let mut command = self.command_of(&path, self.called.as_deref(), &[&before[..], &words[1..]].concat());
             command.stdin(input).stdout(out).stderr(err);
+            // By then the program's descriptors are in the place of the shell's.
+            let own = [0, 1, 2].map(|fd| (fd, unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) }));
             signals::give_up(&io.job, || command.exec());
+            for (fd, copy) in own.into_iter().filter(|(_, copy)| *copy >= 0) {
+                unsafe { (libc::dup2(copy, fd), libc::close(copy)) };
+            }
             let _ = std::env::set_current_dir("/");
         }
     }

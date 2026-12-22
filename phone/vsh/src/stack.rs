@@ -6,7 +6,7 @@ use std::io;
 use std::thread::{Builder, JoinHandle, Scope, ScopedJoinHandle};
 
 /// As much as a program's first thread has. The phone gives memory for it only as far as it is used. A call within a
-/// call takes 4 to 27 KiB, in a debug build 9 to 47.
+/// call takes 3 to 8 KiB, in a debug build 12 to 25: what is seldom needed is not inlined where commands hold others.
 const SIZE: usize = 8 << 20;
 /// Kept for what looks no further: a built-in, starting a program, copying and dropping commands (parse.rs).
 const SPARE: usize = 2 << 20;

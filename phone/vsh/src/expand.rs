@@ -189,7 +189,15 @@ impl Shell {
         if let Some(Change::Unknown(what)) = change {
             return Err(format!("{what} is not supported"));
         }
-        let (name, element) = if *through { (Cow::Borrowed(name.as_str()), None) } else { self.meant(name)? };
+        let called = name;
+        let (name, element) = match if *through { Ok((Cow::Borrowed(name.as_str()), None)) } else { self.meant(name) } {
+            // As in bash it is not set then, and what follows goes on.
+            Err(error) if self.referred(name).is_err() => {
+                self.complain(io, &error);
+                (Cow::Borrowed(""), None)
+            }
+            found => found?,
+        };
         let name = name.as_ref();
         let many = element.is_none() && matches!(index, Some(Index::Each | Index::Joined));
         let key = if let Some(Index::At(word)) = index { Some(self.key_of(name, word, io)?) } else { element };
@@ -213,14 +221,14 @@ impl Shell {
                 }
                 ('?', true) => {
                     let what = self.text(word, io)?;
-                    return Err(self.fatal(format!("{name}: {}", if what.is_empty() { "not set" } else { &what })));
+                    return Err(self.fatal(format!("{called}: {}", if what.is_empty() { "not set" } else { &what })));
                 }
                 _ => {}
             }
             return Ok(Found::Values(values));
         }
         if values.is_empty() && !many && self.options.nounset {
-            return Err(self.unbound(name));
+            return Err(self.unbound(called));
         }
         if let Some(Change::As(how @ ('A' | 'a'))) = change {
             return Ok(Found::Values(self.told(name, many, values, *how == 'a')));

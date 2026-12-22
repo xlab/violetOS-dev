@@ -210,7 +210,7 @@ fn env(call: &mut Call) -> io::Result<i32> {
                 None => {
                     call.out.flush()?;
                     let command = &call.args[call.args.len() - rest.len() - 1..];
-                    if super::find(stands_in(arg)).is_none() && call.shell.is_last() && call.shell.is_free(call.io) {
+                    if super::find(stands_in(arg)).is_none() && call.shell.ends_here(call.io) {
                         shell.become_program(command, call.io);
                     }
                     return Ok(shell.invoke_command(command, call.io));
