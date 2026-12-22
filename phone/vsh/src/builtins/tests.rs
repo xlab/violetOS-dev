@@ -43,6 +43,15 @@ fn characters() {
     ]);
 }
 
+/// What one command leaves in a file is there for the next.
+#[test]
+fn input_that_is_shared() {
+    check("shared", &[
+        ("printf 'id\\nb\\na\\n' > t; { head -n1; sort; } < t; seq 10000 > big; (head -n 1 > /dev/null; wc -l) < big | tr -d ' '", 0, "id\na\nb\n9999\n"),
+        ("{ head -n 0; read a; head -n 2; head -c 2; grep -q 7; tail -n +3 | head -n 1; } < big; echo $a", 0, "2\n3\n4\n10\n1\n"),
+    ]);
+}
+
 #[test]
 fn arguments_from_the_input() {
     check("xargs", &[

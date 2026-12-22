@@ -196,8 +196,14 @@ impl Options {
         self.flags.contains(letter)
     }
 
+    /// The last one counts. Where each does, there is `all`.
     pub fn value(&self, letter: char) -> Option<&str> {
         self.values.iter().rev().find(|(l, _)| *l == letter).map(|(_, value)| value.as_str())
+    }
+
+    /// Every value of any of these letters, in the order given.
+    pub fn all(&self, letters: &str) -> impl DoubleEndedIterator<Item = (char, &str)> {
+        self.values.iter().filter(move |(letter, _)| letters.contains(*letter)).map(|(letter, value)| (*letter, value.as_str()))
     }
 
     pub fn number(&self, letter: char) -> io::Result<Option<usize>> {

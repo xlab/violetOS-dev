@@ -13,8 +13,8 @@ use std::time::Duration;
 pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "cat", usage: "[-n] [FILE]..", run: cat },
     Builtin { name: "less", usage: "[FILE]  a page at a time: space b j k g G / n q", run: pager::less },
-    Builtin { name: "head", usage: "[-n LINES | -c BYTES] [FILE]..", run: head },
-    Builtin { name: "tail", usage: "[-n LINES | -n +LINE | -c BYTES] [-f] [FILE]..", run: tail },
+    Builtin { name: "head", usage: "[-n LINES | -c BYTES] [FILE]..  -n -5: all but the last 5", run: head },
+    Builtin { name: "tail", usage: "[-n LINES | -c BYTES] [-f] [FILE]..  -n +5: from the fifth on", run: tail },
     Builtin { name: "grep", usage: "[-E|-F] [-i] [-v] [-w] [-r] [-n] [-c] [-l|-L] [-o] [-q] [-h|-H] PATTERN [FILE]..", run: grep },
     Builtin { name: "sort", usage: "[-n] [-r] [-u] [-f] [-k FIELD] [-t CHARACTER] [FILE]..", run: sort },
     Builtin { name: "uniq", usage: "[-c] [-d] [-u] [FILE]", run: uniq },
@@ -40,7 +40,19 @@ fn each_line(reader: Reader, mut each: impl FnMut(&[u8]) -> io::Result<bool>) ->
     while reader.read_until(b'\n', &mut line)? > 0 && each(&line)? {
         line.clear();
     }
+    leave_rest(&reader);
     Ok(())
+}
+
+/// What was read ahead is for whoever reads next: a file goes back, as POSIX says, and typed text is typed again.
+/// A pipe cannot.
+fn leave_rest(reader: &BufReader<Reader>) {
+    let rest = reader.buffer();
+    match &reader.get_ref().from {
+        Input::File(file) if !rest.is_empty() => drop((&**file).seek(SeekFrom::Current(-(rest.len() as i64)))),
+        Input::Tty(tty) => tty.unread(rest),
+        _ => {}
+    }
 }
 
 fn without_newline(line: &[u8]) -> &[u8] {
@@ -90,12 +102,17 @@ fn cat(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
-/// "-20" as "-n 20", for head and tail.
+/// "-20" as "-n 20", for head and tail, unless it is what -n or -c needs.
 fn with_count(call: &Call, flags: &str) -> io::Result<Options> {
-    let args: Vec<String> = call.args.iter().flat_map(|arg| match arg.strip_prefix('-') {
-        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => vec!["-n".to_string(), digits.into()],
-        _ => vec![arg.clone()],
-    }).collect();
+    let mut args: Vec<String> = Vec::new();
+    for arg in call.args {
+        let digits = arg.strip_prefix('-').filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+        let wanted = args.last().is_some_and(|last| last.starts_with('-') && last.ends_with(['n', 'c']));
+        match digits.filter(|_| !wanted) {
+            Some(digits) => args.extend(["-n".to_string(), digits.into()]),
+            None => args.push(arg.clone()),
+        }
+    }
     super::parse_options(&args, flags, "nc", false)
 }
 
@@ -108,48 +125,71 @@ fn title(call: &mut Call, options: &Options, name: &str, first: bool) -> io::Res
 
 fn head(call: &mut Call) -> io::Result<i32> {
     let options = with_count(call, "q")?;
-    let (lines, bytes) = (options.number('n')?.unwrap_or(10), options.number('c')?);
+    let (unit, count) = options.all("nc").next_back().unwrap_or(('n', "10"));
+    let without_last = count.starts_with('-');
+    let count = number(count.strip_prefix('-').unwrap_or(count))?;
     let mut first = true;
-    call.each_file(&options.rest, |call, name, reader| {
+    call.each_file(&options.rest, |call, name, mut reader| {
         title(call, &options, name, std::mem::take(&mut first))?;
-        if let Some(bytes) = bytes {
-            return io::copy(&mut reader.take(bytes as u64), &mut call.out).map(drop);
-        }
-        let mut reader = BufReader::new(reader);
-        let mut line = Vec::new();
-        for _ in 0..lines {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
-                break;
+        match unit {
+            'c' if without_last => {
+                let mut all = Vec::new();
+                reader.read_to_end(&mut all)?;
+                call.out.write_all(&all[..all.len().saturating_sub(count)])
             }
-            call.out.write_all(&line)?;
+            'c' => io::copy(&mut reader.take(count as u64), &mut call.out).map(drop),
+            _ if without_last => {
+                let mut kept = VecDeque::new();
+                each_line(reader, |line| {
+                    kept.push_back(line.to_vec());
+                    if kept.len() > count {
+                        call.out.write_all(&kept.pop_front().unwrap())?;
+                    }
+                    Ok(true)
+                })
+            }
+            _ if count == 0 => Ok(()),
+            _ => {
+                let mut left = count;
+                each_line(reader, |line| {
+                    left -= 1;
+                    call.out.write_all(line).map(|()| left > 0)
+                })
+            }
         }
-        Ok(())
     })?;
     Ok(0)
 }
 
 fn tail(call: &mut Call) -> io::Result<i32> {
     let options = with_count(call, "fq")?;
-    let from_line = options.value('n').and_then(|value| value.strip_prefix('+')).map(number).transpose()?;
-    let lines = if from_line.is_some() { 0 } else { options.number('n')?.unwrap_or(10) };
-    let bytes = options.number('c')?;
+    let (unit, count) = options.all("nc").next_back().unwrap_or(('n', "10"));
+    // "+3": from the third on.
+    let from = count.strip_prefix('+').map(number).transpose()?;
+    let count = if from.is_some() { 0 } else { number(count.strip_prefix('-').unwrap_or(count))? };
+    if options.has('f') && options.rest.len() > 1 {
+        return Err(unknown("-f is for one file"));
+    }
     let mut first = true;
     call.each_file(&options.rest, |call, name, mut reader| {
         title(call, &options, name, std::mem::take(&mut first))?;
-        if let Some(bytes) = bytes {
+        if unit == 'c' {
+            if let Some(from) = from {
+                io::copy(&mut (&mut reader).take(from.saturating_sub(1) as u64), &mut io::sink())?;
+                return io::copy(&mut reader, &mut call.out).map(drop);
+            }
             let mut all = Vec::new();
             reader.read_to_end(&mut all)?;
-            return call.out.write_all(&all[all.len().saturating_sub(bytes)..]);
+            return call.out.write_all(&all[all.len().saturating_sub(count)..]);
         }
         let (mut kept, mut number) = (VecDeque::new(), 0);
         each_line(reader, |line| {
             number += 1;
-            if from_line.is_some_and(|from| number >= from) {
+            if from.is_some_and(|from| number >= from) {
                 call.out.write_all(line)?;
-            } else if from_line.is_none() {
+            } else if from.is_none() {
                 kept.push_back(line.to_vec());
-                if kept.len() > lines {
+                if kept.len() > count {
                     kept.pop_front();
                 }
             }
@@ -157,8 +197,8 @@ fn tail(call: &mut Call) -> io::Result<i32> {
         })?;
         kept.iter().try_for_each(|line| call.out.write_all(line))
     })?;
-    if options.has('f') {
-        let name = options.rest.first().ok_or_else(|| usage("-f needs a file"))?;
+    // The input ended above: nothing comes after that.
+    if let Some(name) = options.rest.first().filter(|name| options.has('f') && *name != "-") {
         follow(call, name)?;
     }
     Ok(0)
