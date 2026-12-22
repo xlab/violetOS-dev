@@ -111,3 +111,8 @@ build with `VITE_PACKS_BASE_URL`. The page shares memory between threads, so eve
 - The phone's disk lives in the browser (OPFS). Clearing site data erases it.
 - Not here from the Mac app: building and installing apps, attachments and voice, syncing with a real phone, downloadable
   games, the leaderboard.
+
+## Licence
+
+[Apache License 2.0](LICENSE). What comes from other projects keeps its own licence: the VioletOS artwork and texts, the
+fonts and the libraries are listed in [licenses.txt](webapp/public/licenses.txt), and each submodule brings its own.
