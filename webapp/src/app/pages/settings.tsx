@@ -106,7 +106,7 @@ function Erase() {
 }
 
 function About() {
-  const pack = useJson<{os?: {version?: string; commit?: string}}>(manifestUrl());
+  const pack = useJson<{os?: {version?: string; commit?: string}; notices?: string}>(manifestUrl());
   const vm = useJson<{commit?: string}>('/vm/tinyarm-build.json');
   return (
     <>
@@ -119,6 +119,14 @@ function About() {
         <OutLink className="app-pill h32" href={REPOSITORY}>
           VioletOS on GitHub
         </OutLink>
+        <OutLink className="app-pill h32" href="/licenses.txt">
+          Licences of this page
+        </OutLink>
+        {pack?.notices && (
+          <OutLink className="app-pill h32" href={new URL(pack.notices, manifestUrl()).href}>
+            Licences of the phone’s image
+          </OutLink>
+        )}
       </p>
     </>
   );

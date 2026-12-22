@@ -31,7 +31,7 @@ function localPacks(): Plugin {
       return;
     }
     const json = file.endsWith('.json');
-    res.setHeader('Content-Type', json ? 'application/json; charset=utf-8' : 'application/octet-stream');
+    res.setHeader('Content-Type', json ? 'application/json; charset=utf-8' : file.endsWith('.txt') ? 'text/plain; charset=utf-8' : 'application/octet-stream');
     res.setHeader('Cache-Control', json ? 'no-store' : 'no-cache');
     res.setHeader('ETag', `"${stat.size.toString(16)}-${stat.mtimeMs.toString(16)}"`);
     if (req.headers['if-none-match'] === res.getHeader('ETag')) {

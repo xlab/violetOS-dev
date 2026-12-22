@@ -28,11 +28,12 @@ const BUCKET = process.env.R2_BUCKET || 'violetos-images';
 const FOR_GOOD = {'Content-Type': 'application/octet-stream', 'Content-Encoding': 'br', 'Cache-Control': 'public, max-age=31536000, immutable'};
 const FOR_A_MINUTE = {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=60'};
 
-async function prepare(image) {
-  const file = `${image.sha256.slice(0, 16)}/${image.file}`;
+/** Writes a compressed copy and returns its place in the bucket. */
+async function prepare(name) {
+  const bytes = readFileSync(join(FROM, name));
+  const file = `${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}/${name}`;
   const path = join(TO, file);
   if (!existsSync(path)) {
-    const bytes = readFileSync(join(FROM, image.file));
     const small = await promisify(brotliCompress)(bytes, {
       params: {[constants.BROTLI_PARAM_QUALITY]: 11, [constants.BROTLI_PARAM_LGWIN]: 24, [constants.BROTLI_PARAM_SIZE_HINT]: bytes.length},
     });
@@ -41,7 +42,7 @@ async function prepare(image) {
     renameSync(`${path}.part`, path);
     console.log(`${file}  ${bytes.length} -> ${small.length}`);
   }
-  return {...image, file};
+  return file;
 }
 
 async function login() {
@@ -71,10 +72,14 @@ function put({store, user}, file, headers) {
 }
 
 const manifest = JSON.parse(readFileSync(join(FROM, 'manifest.json'), 'utf8'));
-manifest.images = await Promise.all(manifest.images.map(prepare));
+// Only an image built here comes with the licences of what is in it, and none goes out without.
+if (!manifest.notices) throw new Error('this is the image of the Mac app: run `make image pack`');
+manifest.images = await Promise.all(manifest.images.map(async image => ({...image, file: await prepare(image.file)})));
+manifest.notices = await prepare(manifest.notices);
 writeFileSync(join(TO, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 if (process.argv.includes('--upload')) {
   const bucket = await login();
   for (const {file} of manifest.images) put(bucket, file, FOR_GOOD);
+  put(bucket, manifest.notices, {...FOR_GOOD, 'Content-Type': 'text/plain; charset=utf-8'});
   put(bucket, 'manifest.json', FOR_A_MINUTE);
 }

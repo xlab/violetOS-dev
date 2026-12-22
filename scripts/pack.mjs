@@ -137,6 +137,7 @@ function pack() {
     entry: plan.entry,
     images: [image(plan.image, plan.load, kernel), image('initfs.cpio', INITFS_ADDR, packed)],
     shell: true,
+    ...(existsSync(join(SOURCE, NOTICES)) && {notices: NOTICES}),
   };
 
   // Built beside the old pack and renamed, so that nothing reads half a file.
@@ -153,7 +154,7 @@ function pack() {
   };
   put(plan.image, path => linkSync(join(SOURCE, plan.image), path));
   put('initfs.cpio', path => writeFileSync(path, packed));
-  if (existsSync(join(SOURCE, NOTICES))) put(NOTICES, path => copyFileSync(join(SOURCE, NOTICES), path));
+  if (manifest.notices) put(NOTICES, path => copyFileSync(join(SOURCE, NOTICES), path));
   put('manifest.json', path => writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`));
   for (const name of old) rmSync(join(OUT, name), {force: true});
   return manifest;
