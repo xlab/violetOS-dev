@@ -487,6 +487,9 @@ fn sort(call: &mut Call) -> io::Result<i32> {
 
 fn uniq(call: &mut Call) -> io::Result<i32> {
     let options = call.options("cdui", "")?;
+    if options.rest.len() > 1 {
+        return Err(unknown("writes to no file"));
+    }
     let lines = all_lines(call, &options.rest)?;
     let same = |a: &Vec<u8>, b: &Vec<u8>| if options.has('i') { a.eq_ignore_ascii_case(b) } else { a == b };
     for group in lines.chunk_by(same) {
@@ -725,6 +728,9 @@ fn tee(call: &mut Call) -> io::Result<i32> {
 
 fn wc(call: &mut Call) -> io::Result<i32> {
     let options = call.options("lwcm", "")?;
+    if options.has('c') && options.has('m') {
+        return Err(unknown("counts bytes or characters, not both"));
+    }
     let all = !"lwcm".chars().any(|letter| options.has(letter));
     let mut total = [0; 3];
     let print = |call: &mut Call, counts: [usize; 3], name: &str| {
@@ -759,6 +765,9 @@ fn wc(call: &mut Call) -> io::Result<i32> {
 
 fn xxd(call: &mut Call) -> io::Result<i32> {
     let options = call.options("", "ls")?;
+    if options.rest.len() > 1 {
+        return Err(unknown("writes to no file"));
+    }
     let start = options.number('s')?.unwrap_or(0);
     let most = options.number('l')?.unwrap_or(usize::MAX);
     call.each_file(&options.rest, |call, _, mut reader| {
@@ -781,11 +790,11 @@ fn xxd(call: &mut Call) -> io::Result<i32> {
 }
 
 fn seq(call: &mut Call) -> io::Result<i32> {
-    let integer = |text: &String| text.parse::<i64>().map_err(|_| usage(&format!("{text} is not a number")));
+    let integer = |text: &String| text.parse::<i64>().map_err(|_| unknown(&format!("{text} is not a whole number")));
     let (first, last) = match call.args {
         [last] => (1, integer(last)?),
         [first, last] => (integer(first)?, integer(last)?),
-        _ => return Err(usage("needs [FIRST] LAST")),
+        _ => return Err(unknown("needs [FIRST] LAST")),
     };
     for i in first..=last {
         writeln!(call.out, "{i}")?;

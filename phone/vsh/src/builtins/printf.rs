@@ -22,10 +22,11 @@ pub fn echo(call: &mut Call) -> io::Result<i32> {
 
 pub fn printf(call: &mut Call) -> io::Result<i32> {
     let (name, args) = match call.args {
-        [flag, name, rest @ ..] if flag == "-v" => (Some(name), rest),
-        [flag, rest @ ..] if flag == "--" => (None, rest),
+        [flag, name, rest @ ..] if flag == "-v" => (Some(name.as_str()), rest),
+        [flag, rest @ ..] if flag.starts_with("-v") => (Some(&flag[2..]), rest),
         args => (None, args),
     };
+    let args = if args.first().is_some_and(|arg| arg == "--") { &args[1..] } else { args };
     let (format, mut values) = args.split_first().ok_or_else(|| usage("needs a format"))?;
     let mut out = Vec::new();
     loop {

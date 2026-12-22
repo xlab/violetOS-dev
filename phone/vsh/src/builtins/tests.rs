@@ -69,6 +69,24 @@ fn input_that_is_shared() {
     ]);
 }
 
+/// What the command in the shell does not know is for the program of the same name, never something else.
+#[test]
+fn options_of_the_programs() {
+    check("options", &[
+        ("echo x > f; for c in touch stat rmdir id dirname which pwd hostname uptime free sha256sum; do $c -y f 2> /dev/null && echo $c; done; ls", 0, "f\n"),
+        ("touch -c nofile; TZ=UTC0 touch -t 200102030405 old; ls; TZ=UTC0 ls -l old | grep -o '2001-02-03 04:05'", 0, "f\nold\n2001-02-03 04:05\n"),
+        ("mkdir -p a/b; rmdir -p a/b; ls -d a; seq 1 2 7; seq -w 8 10; [ $(id -u) = $(/usr/bin/id -u) ] && [ $(id -un) = $(/usr/bin/id -un) ] && id -g | grep -c '^[0-9]*$'", 0,
+            "1\n3\n5\n7\n08\n09\n10\n1\nls: a: No such file or directory\n"),
+        ("date +%Y 2001 > g 2> /dev/null; echo $?; cat g; sleep 0 0; echo $?; date +%% | cat; date \"+$(seq -s ' ' 300 2> /dev/null)\" | grep -c 299", 0, "1\n0\n%\n1\n"),
+        ("printf abcdef | tail -c +3; printf '\\na\\nb\\nc\\n' | tail -n -2; seq 5 | head -n -3; echo abcdef | head -c -3; echo; seq 5 | head -2; seq 9 | tail -f -1", 0,
+            "cdefb\nc\n1\n2\nabcd\n1\n2\n9\n"),
+        ("echo a > in; uniq in out; cat out; printf 'b1\\na2\\n' | sort -k1.2; basename foo-a -a; basename a b c; cd / /; less f f", 1,
+            "a\nb1\na2\nfoo\nbasename: needs -a for several paths\ncd: goes to one folder\nless: shows one file\n"),
+        ("chmod 755 f; mkdir d; ls -F; realpath -q no/file; echo $?; realpath d/new | grep -o d/new; type -a cat | wc -l | tr -d ' '", 0, "d/\nf*\ng\nin\nold\nout\n1\nd/new\n2\n"),
+        ("env -u HOME -u TERM env | grep -cE '^(HOME|TERM)='; shopt -p | grep -c nullglob; shopt -s", 1, "0\n1\nshopt: -s and -u need a NAME\n"),
+    ]);
+}
+
 #[test]
 fn arguments_from_the_input() {
     check("xargs", &[
@@ -173,5 +191,14 @@ fn what_a_shell_reads_back() {
             "unset\ndeclare: no option +a\nreadonly: no option -f\nlocal: is only for functions\nlocal: needs a NAME; declare shows all\n"),
         ("alias a=\"it's\" 'b;c=d'; alias -- -x=y; alias a -- -x > g; cat g; unalias a; . ./g; alias a", 0, "alias a='it'\\''s'\nalias -- -x='y'\nalias a='it'\\''s'\nalias: b;c is not a name\n"),
         ("trap 'echo \"bye\"' EXIT; trap -p EXIT > t; trap -p ERR; trap 0; trap -p; . ./t; trap - EXIT; cat t; trap -x EXIT", 1, "trap -- 'echo \"bye\"' EXIT\ntrap: no option -x\n"),
+    ]);
+}
+
+#[test]
+fn reading_a_part() {
+    check("reading", &[
+        ("printf 'hello world\\nmore' | { read -N 12 a b; echo \"[$a][$b]\"; read -N 9; echo $? $REPLY; }", 0, "[hello world\n][]\n1 more\n"),
+        ("printf 'x\\ny\\n' > f; { read -t 0 && read a; read b; echo $a $b; } < f; sleep 0.5 | { read -t 0; echo $?; }", 0, "x y\n1\n"),
+        ("printf -vx '%s-' 1 2; printf -v y -- %s z; echo $x$y", 0, "1-2-z\n"),
     ]);
 }
