@@ -1,6 +1,7 @@
 //! `printf` and `echo`.
 
 use super::{Call, usage};
+use crate::bytes::{byte, decode, encode};
 use crate::parse::escape::{quote, unescape};
 use std::ffi::CString;
 use std::io::{self, Write};
@@ -10,7 +11,7 @@ pub fn echo(call: &mut Call) -> io::Result<i32> {
     let flags = call.args.iter().take_while(is_flags).count();
     let has = |letter| call.args[..flags].iter().any(|arg| arg.contains(letter));
     let text = call.args[flags..].join(" ");
-    let (text, ended) = if has('e') { unescape(&text) } else { (text.into_bytes(), false) };
+    let (text, ended) = if has('e') { unescape(&text) } else { (encode(&text).into_owned(), false) };
     call.out.write_all(&text)?;
     if !has('n') && !ended {
         call.out.write_all(b"\n")?;
@@ -38,7 +39,7 @@ pub fn printf(call: &mut Call) -> io::Result<i32> {
         }
     }
     if let Some(name) = name {
-        call.shell.assign(name, None, String::from_utf8_lossy(&out).into_owned()).map_err(|what| usage(&what))?;
+        call.shell.assign(name, None, decode(&out)).map_err(|what| usage(&what))?;
     }
     Ok(0)
 }
@@ -73,9 +74,9 @@ fn format_once(call: &mut Call, format: &str, values: &mut &[String], out: &mut 
                 let value = next().unwrap_or("");
                 let (text, ended) = match kind {
                     'b' => unescape(value),
-                    'q' => (quote(value).into_bytes(), false),
-                    'c' => (value.chars().take(1).collect::<String>().into_bytes(), false),
-                    _ => (value.as_bytes().to_vec(), false),
+                    'q' => (encode(&quote(value)).into_owned(), false),
+                    'c' => (encode(&value.chars().take(1).collect::<String>()).into_owned(), false),
+                    _ => (encode(value).into_owned(), false),
                 };
                 pad(&spec, &text, out)?;
                 if ended {
@@ -115,7 +116,7 @@ fn pad(spec: &str, text: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
 /// A number, `0x1f`, `017`, or `'A` for a character's. Another text is a mistake, and 0.
 fn integer(call: &mut Call, text: &str) -> i64 {
     if let Some(quoted) = text.strip_prefix(['\'', '"']) {
-        return quoted.chars().next().map_or(0, |c| c as i64);
+        return quoted.chars().next().map_or(0, |c| byte(c).map_or(c as i64, i64::from));
     }
     let digits = text.trim().trim_start_matches(['-', '+']);
     let value = if let Some(digits) = digits.strip_prefix("0x").or(digits.strip_prefix("0X")) {

@@ -2,6 +2,7 @@
 //! in the shell takes no process.
 
 use super::{Call, parse_options};
+use crate::bytes::decode;
 use crate::parse::escape::quote;
 use crate::streams::{Input, Streams};
 use std::io::{self, Read, Write};
@@ -15,13 +16,13 @@ pub fn xargs(call: &mut Call) -> io::Result<i32> {
     let options = parse_options(own, "0rtx", VALUED)?;
     let mut bytes = Vec::new();
     call.input().read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes);
+    let text = decode(&bytes);
     let placeholder = options.value('I');
     let by_line = placeholder.is_some() || options.value('L').is_some();
     let items: Vec<String> = if options.has('0') {
         text.split_terminator('\0').map(String::from).collect()
     } else if let Some(end) = options.value('d') {
-        let end = String::from_utf8_lossy(&crate::parse::escape::unescape(end).0).into_owned();
+        let end = decode(&crate::parse::escape::unescape(end).0);
         text.split_terminator(end.as_str()).map(String::from).collect()
     } else if by_line {
         text.lines().map(str::trim_start).filter(|line| !line.is_empty()).map(String::from).collect()

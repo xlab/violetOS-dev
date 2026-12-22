@@ -2,6 +2,7 @@
 
 use super::test::test;
 use super::{Builtin, Call, Options, number, usage};
+use crate::bytes::{self, decode, encode, from_os};
 use crate::parse::escape::{in_quotes, quote};
 use crate::shell::Leave;
 use crate::streams::{End, Input, Reader};
@@ -323,7 +324,7 @@ fn command(call: &mut Call) -> io::Result<i32> {
         match found {
             _ if how == "-V" => writeln!(call.out, "{name} is {}", found.description())?,
             Found::Alias(text) => writeln!(call.out, "alias {name}={}", in_quotes(&text))?,
-            Found::Program(path) => writeln!(call.out, "{}", path.display())?,
+            Found::Program(path) => writeln!(call.out, "{}", from_os(path))?,
             _ => writeln!(call.out, "{name}")?,
         }
     }
@@ -345,7 +346,7 @@ impl Found {
             Found::Keyword => "a word of the shell's language".into(),
             Found::Function => "a function".into(),
             Found::Builtin => "in the shell".into(),
-            Found::Program(path) => path.display().to_string(),
+            Found::Program(path) => from_os(path),
         }
     }
 }
@@ -391,7 +392,7 @@ fn kind(call: &mut Call) -> io::Result<i32> {
             writeln!(call.out, "{kind}")?;
         } else if options.has('p') || options.has('P') {
             if let Found::Program(path) = found {
-                writeln!(call.out, "{}", path.display())?;
+                writeln!(call.out, "{}", from_os(path))?;
             }
         } else {
             writeln!(call.out, "{name} is {}", found.description())?;
@@ -478,7 +479,7 @@ fn read(call: &mut Call) -> io::Result<i32> {
     if let Some(prompt) = options.value('p')
         && matches!(call.io.input, Input::Tty(_))
     {
-        call.io.err.write(prompt.as_bytes(), None)?;
+        call.io.err.write(&encode(prompt), None)?;
     }
     let mut from = input(call, &options)?;
     if let Some(seconds) = options.value('t') {
@@ -548,8 +549,13 @@ fn read_line(input: &mut Reader, end: u8, most: usize, escapes: bool) -> io::Res
         count += (byte[0] & 0xc0 != 0x80) as usize;
         ended = count == most;
     }
-    let text = String::from_utf8_lossy(&bytes);
-    Ok((text.char_indices().map(|(at, c)| (c, kept.contains(&at))).collect(), ended))
+    let mut at = 0;
+    let marked = |c: char| {
+        let start = at;
+        at += if bytes::byte(c).is_some() { 1 } else { c.len_utf8() };
+        (c, kept.contains(&start))
+    };
+    Ok((decode(&bytes).chars().map(marked).collect(), ended))
 }
 
 /// The first value of a line, and what comes after its separator.
@@ -576,7 +582,7 @@ fn mapfile(call: &mut Call) -> io::Result<i32> {
     let end = options.value('d').map_or('\n', |text| text.chars().next().unwrap_or('\0'));
     let mut bytes = Vec::new();
     input(call, &options)?.read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = decode(&bytes);
     let lines = text.split_inclusive(end).map(|line| if options.has('t') { line.strip_suffix(end).unwrap_or(line) } else { line }.to_string());
     let name = options.rest.first().map_or("MAPFILE", String::as_str);
     call.shell.assign_array(name, lines.collect()).map_err(wrong)?;

@@ -1,5 +1,6 @@
 //! From words as written to the strings a command gets.
 
+use crate::bytes;
 use crate::glob::{self, Pattern};
 use crate::parse::{Body, Change, Command, Index, List, Parameter, Part, Pipeline, Target, Word, is_name, unquoted};
 use crate::shell::{Leave, Shell, describe, why};
@@ -240,7 +241,7 @@ impl Shell {
             self.substituted = shell.finish(&streams);
         }
         let output = std::mem::take(&mut *output.lock().unwrap());
-        Ok(String::from_utf8_lossy(&output).trim_end_matches('\n').replace('\0', ""))
+        Ok(bytes::decode(&output).trim_end_matches('\n').replace('\0', ""))
     }
 }
 

@@ -2,6 +2,7 @@
 
 use super::printf::{echo, printf};
 use super::{Builtin, Call, help, number, pause, unknown, usage};
+use crate::bytes::{self, from_os};
 use crate::phone;
 use crate::pane::ending;
 use crate::parse::escape::in_quotes;
@@ -62,7 +63,7 @@ fn cd(call: &mut Call) -> io::Result<i32> {
     if let Err(error) = path.read_dir() {
         return Err(io::Error::other(format!("{to}: {}", why(&error))));
     }
-    let path = path.to_string_lossy().into_owned();
+    let path = from_os(path);
     let before = std::mem::replace(&mut call.shell.cwd, path.clone());
     call.shell.export("OLDPWD", before);
     call.shell.export("PWD", path.clone());
@@ -225,7 +226,7 @@ fn sh(call: &mut Call) -> io::Result<i32> {
 
 fn source(call: &mut Call) -> io::Result<i32> {
     let (file, arguments) = call.args.split_first().ok_or_else(|| usage("needs a file"))?;
-    let text = String::from_utf8_lossy(&call.read(file).map_err(|error| io::Error::other(format!("{file}: {}", why(&error))))?).into_owned();
+    let text = call.read(file).and_then(|text| bytes::script(&text)).map_err(|error| io::Error::other(format!("{file}: {}", why(&error))))?;
     let before = (!arguments.is_empty()).then(|| {
         let arguments = [&call.shell.arguments[..1], arguments].concat();
         std::mem::replace(&mut call.shell.arguments, arguments)
@@ -247,7 +248,7 @@ fn which(call: &mut Call) -> io::Result<i32> {
         } else if super::find(name).is_some() {
             writeln!(call.out, "{name}: in the shell")?;
         } else if let Some(path) = call.shell.search(name) {
-            writeln!(call.out, "{}", path.display())?;
+            writeln!(call.out, "{}", from_os(path))?;
         } else {
             status = 1;
         }

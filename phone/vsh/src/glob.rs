@@ -1,8 +1,9 @@
 //! `*`, `?` and `[a-z]` in names. A pattern is characters with a mark: quoted
 //! ones stand for themselves.
 
+use crate::bytes::{byte, from_os, to_os};
 use crate::shell::Options;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub type Pattern = Vec<(char, bool)>;
 
@@ -92,7 +93,8 @@ fn set(pattern: &[(char, bool)], c: char) -> Option<(bool, usize)> {
         }
         let class = CLASSES.iter().find(|(name, _)| rest.len() > name.len() && name.chars().zip(rest).all(|(c, &(wanted, _))| c == wanted));
         if let Some((name, is)) = class {
-            found |= is(&c);
+            // A byte that is no character is none of these.
+            found |= is(&c) && byte(c).is_none();
             at += name.len();
         } else if let Some(&[(_, _), ('-', false), (to, quoted), ..]) = rest.get(..3)
             && (to != ']' || quoted)
@@ -109,6 +111,7 @@ fn set(pattern: &[(char, bool)], c: char) -> Option<(bool, usize)> {
 /// The names that match, sorted; nothing when none does. `base` is where relative patterns start.
 pub fn expand(pattern: &[(char, bool)], base: &str, options: &Options) -> Vec<String> {
     let text: String = pattern.iter().map(|&(c, _)| c).collect();
+    let path = |name: &str| -> PathBuf { Path::new(&to_os(base)).join(to_os(name)) };
     let mut found = vec![if text.starts_with('/') { "/".to_string() } else { String::new() }];
     let parts: Vec<&[(char, bool)]> = pattern.split(|&(c, _)| c == '/').filter(|part| !part.is_empty()).collect();
     for (i, part) in parts.iter().enumerate() {
@@ -116,8 +119,8 @@ pub fn expand(pattern: &[(char, bool)], base: &str, options: &Options) -> Vec<St
         let mut next = Vec::new();
         if options.globstar && **part == [('*', false); 2] {
             while let Some(folder) = found.pop() {
-                for name in names(&Path::new(base).join(&folder)).filter(|name| options.dotglob || !name.starts_with('.')) {
-                    if Path::new(base).join(&folder).join(&name).is_dir() {
+                for name in names(&path(&folder)).filter(|name| options.dotglob || !name.starts_with('.')) {
+                    if path(&folder).join(to_os(&name)).is_dir() {
                         found.push(format!("{folder}{name}/"));
                     }
                     if last {
@@ -132,16 +135,16 @@ pub fn expand(pattern: &[(char, bool)], base: &str, options: &Options) -> Vec<St
             continue;
         }
         for prefix in found {
-            let directory = Path::new(base).join(&prefix);
+            let directory = path(&prefix);
             if !is_pattern(part) {
                 let name: String = part.iter().map(|&(c, _)| c).collect();
-                if directory.join(&name).symlink_metadata().is_ok() {
+                if directory.join(to_os(&name)).symlink_metadata().is_ok() {
                     next.push(prefix + &name);
                 }
             } else {
                 for name in names(&directory) {
                     let hidden = name.starts_with('.') && part[0].0 != '.' && !options.dotglob;
-                    if !hidden && matches(part, &characters(&name)) && (last || directory.join(&name).is_dir()) {
+                    if !hidden && matches(part, &characters(&name)) && (last || directory.join(to_os(&name)).is_dir()) {
                         next.push(format!("{prefix}{name}"));
                     }
                 }
@@ -153,7 +156,7 @@ pub fn expand(pattern: &[(char, bool)], base: &str, options: &Options) -> Vec<St
         found = next;
     }
     if text.ends_with('/') {
-        found.retain(|name| Path::new(base).join(name).is_dir());
+        found.retain(|name| path(name).is_dir());
         found.iter_mut().for_each(|name| name.push('/'));
     }
     found.sort();
@@ -161,7 +164,7 @@ pub fn expand(pattern: &[(char, bool)], base: &str, options: &Options) -> Vec<St
 }
 
 fn names(folder: &Path) -> impl Iterator<Item = String> {
-    folder.read_dir().into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned())
+    folder.read_dir().into_iter().flatten().flatten().map(|entry| from_os(entry.file_name()))
 }
 
 pub fn characters(text: &str) -> Vec<char> {

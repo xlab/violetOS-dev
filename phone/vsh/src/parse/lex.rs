@@ -2,6 +2,7 @@
 //! own: `[[ ]]`, `(( ))`, `NAME=( )`.
 
 use crate::builtins::{BINARY_TESTS, is_unary_test};
+use crate::bytes;
 use crate::parse::braces;
 use crate::parse::escape::unescape;
 use crate::parse::{Aliases, Change, Condition, Element, Error, Index, List, Parameter, Part, Target, Word, is_name, parse, parse_tokens, push, start_at_home};
@@ -407,7 +408,7 @@ impl<'a> Lexer<'a> {
             }
             let text: String = self.text[start..self.at].iter().collect();
             self.at += 1;
-            let text = String::from_utf8_lossy(&unescape(&text.replace("\\'", "'").replace("\\\"", "\"")).0).into_owned();
+            let text = bytes::decode(&unescape(&text.replace("\\'", "'").replace("\\\"", "\"")).0);
             word.0.push(Part::Text { text, quoted: true });
         } else if let Some(name) = self.name() {
             word.0.push(Part::Variable { parameter: Box::new(Parameter::named(name)), quoted });

@@ -1,6 +1,7 @@
 //! Programs outside the shell: finding them, starting them, and joining their
 //! pipes to the pane. Each takes one of the phone's few app slots.
 
+use crate::bytes::{self, from_os, to_os};
 use crate::job::Job;
 use crate::shell::{Shell, stands_in, why};
 use crate::streams::{Input, Output, Streams, arrives, pipe};
@@ -58,7 +59,7 @@ impl Shell {
 
     /// Runs a file of shell commands with its own arguments; variables stay in it.
     pub fn script(&mut self, path: &Path, words: &[String], io: &Streams) -> i32 {
-        let text = match std::fs::read_to_string(path) {
+        let text = match std::fs::read(path).and_then(|text| bytes::script(&text)) {
             Ok(text) => text,
             Err(error) => {
                 self.complain(io, &format!("{}: {}", words[0], why(&error)));
@@ -74,7 +75,7 @@ impl Shell {
     /// Where a bare name is found, for `which` too.
     pub fn search(&self, name: &str) -> Option<PathBuf> {
         let folders = self.get("PATH").unwrap_or("/bin").split(':');
-        folders.map(|folder| self.path(if folder.is_empty() { "." } else { folder }).join(name)).find(|path| path.is_file())
+        folders.map(|folder| self.path(if folder.is_empty() { "." } else { folder }).join(to_os(name))).find(|path| path.is_file())
     }
 
     /// A script is none: it may ask this shell for what it does not know.
@@ -116,13 +117,13 @@ impl Shell {
         let Some(program) = Some(PathBuf::from(&interpreter)).filter(|path| path.is_file()).or_else(|| self.search(base)) else {
             return Err((NOT_RUNNABLE, format!("the phone has no {interpreter}")));
         };
-        Ok(Found::Program(program, words.chain([path.to_string_lossy().into_owned()]).collect()))
+        Ok(Found::Program(program, words.chain([from_os(path)]).collect()))
     }
 
     fn start(&self, name: &str, path: &Path, arguments: &[String], console: bool, io: &Streams) -> std::io::Result<i32> {
         let mut command = Command::new(path);
-        command.args(arguments).env_clear();
-        command.envs(self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (name, &variable.value)));
+        command.args(arguments.iter().map(|word| to_os(word))).env_clear();
+        command.envs(self.variables.iter().filter(|(_, variable)| variable.exported).map(|(name, variable)| (to_os(name), to_os(&variable.value))));
         let (cols, rows) = self.tty.size();
         command.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string());
 

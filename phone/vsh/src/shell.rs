@@ -5,6 +5,7 @@ pub mod sum;
 pub mod variables;
 
 use crate::builtins;
+use crate::bytes::{encode, from_os, to_os};
 use crate::parse::escape::quote;
 use crate::glob::{self, characters};
 use crate::history::History;
@@ -230,7 +231,7 @@ pub struct Shell {
 impl Shell {
     pub fn new(tty: Arc<Tty>, history: Arc<History>, home: &str, environment: impl IntoIterator<Item = (String, String)>) -> Shell {
         let mut shell = Shell {
-            cwd: if Path::new(home).is_dir() { home.into() } else { "/".into() },
+            cwd: if Path::new(&to_os(home)).is_dir() { home.into() } else { "/".into() },
             variables: BTreeMap::new(),
             functions: BTreeMap::new(),
             aliases: Aliases::from([("ll".into(), "ls -l".into()), ("la".into(), "ls -la".into())]),
@@ -285,7 +286,7 @@ impl Shell {
             return PathBuf::new();
         }
         let mut path = PathBuf::from("/");
-        for part in Path::new(&self.cwd).join(name).components() {
+        for part in Path::new(&to_os(&self.cwd)).join(to_os(name)).components() {
             match part {
                 Component::ParentDir => drop(path.pop()),
                 Component::Normal(name) => path.push(name),
@@ -296,7 +297,7 @@ impl Shell {
     }
 
     pub fn complain(&self, io: &Streams, text: &str) {
-        let _ = io.err.write(format!("{text}\n").as_bytes(), None);
+        let _ = io.err.write(&encode(&format!("{text}\n")), None);
     }
 
     /// Runs a script's text, or a line that is known to be whole, and ends the shell.
@@ -845,14 +846,14 @@ impl Shell {
         let mut streams = Streams { out: Output::File(Arc::new(file)), ..io.clone() };
         shell.run(&list.0, &mut streams);
         shell.finish(&streams);
-        Ok(path.to_string_lossy().into_owned())
+        Ok(from_os(path))
     }
 
     /// A pipe that a here-document comes out of. It may be longer than a pipe holds.
     fn document(&mut self, word: &Word, io: &Streams) -> Result<File, String> {
         let text = self.text(word, io)?;
         let (reader, mut writer) = pipe().map_err(|error| why(&error))?;
-        thread::spawn(move || drop(writer.write_all(text.as_bytes())));
+        thread::spawn(move || drop(writer.write_all(&encode(&text))));
         Ok(reader)
     }
 
@@ -988,6 +989,21 @@ mod tests {
             ("cat <<E | tr a-z A-Z\nhi $(echo you)\nE", 0, "HI YOU\n"),
             ("echo x > no/where; echo $?", 0, "1\nno/where: No such file or directory\n"),
             ("nosuch; echo $?", 0, "127\nnosuch: not found\n"),
+        ]);
+    }
+
+    /// Bytes that are not UTF-8 come out as they went in, and count as characters.
+    #[test]
+    fn bytes_of_any_encoding() {
+        check("bytes", &[
+            ("printf 'a\\351 b\\\\\\377c\\n' > f; x=$(cat f); echo \"$x\" | cmp - f && read -r y < f && [ \"$x\" = \"$y\" ] && cat <<< $y | cmp - f && mapfile z < f && printf %s \"$z\" | cmp - f && echo ${#x} ${#z}", 0, "7 8\n"),
+            ("read x < f; echo $x | xxd; for w in $(<f); do echo ${#w}; done; [[ $x == a?' b'?c ]] && [[ $x =~ a(.) ]] && [ ${BASH_REMATCH[1]} = $'\\351' ] && echo ${x%?' b'*}", 0,
+                "00000000: 61e9 2062 ff63 0a                        a. b.c.\n2\n4\na\n"),
+            ("export X=$'\\351'; /bin/sh -c 'printf \"$X$1\"' - $'\\377' | xxd; echo \"${X/$X/ok}\" ${X#$X}. $(printf %d \"'$X\"); case $X in [[:print:]]) ;; [$X]) echo in;; esac", 0,
+                "00000000: e9ff                                     ..\nok . 233\nin\n"),
+            // Not every system has such names.
+            ("n=$'\\351'; mkdir d; { echo in > d/$n; } 2> /dev/null || { n=e; echo in > d/$n; }; for f in d/*; do cat $f; done; cp -r d c; find c -type f | xargs cat; cd c; [ \"$(ls)$(echo ?)\" = $n$n ] && rm $n && ls", 0, "in\nin\n"),
+            ("printf 'echo x\\0\\n' > s; sh s; . ./s", 1, "s: is not a script\n.: ./s: is not a script\n"),
         ]);
     }
 

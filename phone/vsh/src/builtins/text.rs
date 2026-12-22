@@ -2,6 +2,7 @@
 
 use super::regex::{Regex, literal};
 use super::{Builtin, Call, Options, number, pager, pause, usage};
+use crate::bytes::{decode, encode, from_os};
 use crate::glob::CLASSES;
 use crate::streams::{Input, Reader};
 use std::collections::VecDeque;
@@ -230,7 +231,7 @@ impl Search {
         let mut names: Vec<_> = path.read_dir()?.flatten().map(|entry| entry.file_name()).collect();
         names.sort();
         for inside in names {
-            let shown = format!("{}/{}", name.trim_end_matches('/'), inside.to_string_lossy());
+            let shown = format!("{}/{}", name.trim_end_matches('/'), from_os(&inside));
             self.folder(call, &shown, &path.join(&inside))?;
         }
         Ok(())
@@ -304,16 +305,16 @@ impl Search {
 
     /// The line with its matches marked, or with -o only them.
     fn show(&self, call: &mut Call, line: &CString, before: &str, first: Option<(usize, usize)>, tty: bool) -> io::Result<()> {
-        let bytes = line.as_bytes();
+        let (bytes, before) = (line.as_bytes(), &*encode(before));
         let only = self.options.has('o');
         if !only {
-            call.out.write_all(before.as_bytes())?;
+            call.out.write_all(before)?;
         }
         let (mark, unmark): (&[u8], &[u8]) = if tty { (b"\x1b[1;31m", b"\x1b[0m") } else { (b"", b"") };
         let (mut shown, mut next) = (0, first);
         while let Some((start, end)) = next.filter(|_| only || tty) {
             if end > start {
-                call.out.write_all(if only { before.as_bytes() } else { &bytes[shown..start] })?;
+                call.out.write_all(if only { before } else { &bytes[shown..start] })?;
                 for part in [mark, &bytes[start..end], unmark, if only { b"\n" } else { b"" }] {
                     call.out.write_all(part)?;
                 }
@@ -341,7 +342,7 @@ fn leading_number(text: &[u8]) -> f64 {
 
 fn sort(call: &mut Call) -> io::Result<i32> {
     let options = call.options("nruf", "kt")?;
-    let separator = options.value('t').map(|value| value.bytes().next().unwrap_or(b' '));
+    let separator = options.value('t').map(|value| encode(value).first().copied().unwrap_or(b' '));
     // "2", "2n", "2,2": from field 2 on, or that field alone.
     let field = options.value('k').map(|key| {
         let (first, last) = key.split_once(',').map_or((key, None), |(first, last)| (first, Some(last)));
@@ -419,7 +420,7 @@ fn cut(call: &mut Call) -> io::Result<i32> {
     let separator = options.value('d').unwrap_or("\t").to_string();
     call.each_file(&options.rest, |call, _, reader| {
         each_line(reader, |line| {
-            let line = String::from_utf8_lossy(without_newline(line)).into_owned();
+            let line = decode(without_newline(line));
             let kept: String = if by_field.is_none() {
                 line.chars().enumerate().filter(|(at, _)| chosen(*at)).map(|(_, c)| c).collect()
             } else if !line.contains(&separator) {
@@ -604,6 +605,6 @@ fn yes(call: &mut Call) -> io::Result<i32> {
     let line = if call.args.is_empty() { "y\n".to_string() } else { call.args.join(" ") + "\n" };
     let many = line.repeat((4096 / line.len()).max(1));
     loop {
-        call.out.write_all(many.as_bytes())?;
+        call.out.write_all(&encode(&many))?;
     }
 }

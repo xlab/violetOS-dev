@@ -1,6 +1,7 @@
 //! find: names in folders below a path.
 
 use super::{Call, number, unknown};
+use crate::bytes::from_os;
 use crate::glob::{self, Pattern};
 use std::io::{self, Write};
 use std::path::Path;
@@ -62,7 +63,7 @@ fn size(text: &str) -> io::Result<(bool, u64)> {
 fn walk(call: &mut Call, wanted: &Wanted, shown: &str, path: &Path, depth: usize) -> io::Result<()> {
     call.check()?;
     let about = std::fs::symlink_metadata(path)?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = from_os(path.file_name().unwrap_or_default());
     let named = wanted.names.iter().all(|(pattern, any_case)| glob::matches(pattern, &glob::characters(&if *any_case { name.to_lowercase() } else { name.to_string() })));
     let sized = wanted.size.is_none_or(|(more, bytes)| if more { about.len() > bytes } else { about.len() < bytes });
     if named && sized && wanted.kind.is_none_or(|kind| (kind == 'd') == about.is_dir()) {
@@ -74,7 +75,7 @@ fn walk(call: &mut Call, wanted: &Wanted, shown: &str, path: &Path, depth: usize
     let mut names: Vec<_> = path.read_dir()?.flatten().map(|entry| entry.file_name()).collect();
     names.sort();
     for name in names {
-        let shown = format!("{}/{}", shown.trim_end_matches('/'), name.to_string_lossy());
+        let shown = format!("{}/{}", shown.trim_end_matches('/'), from_os(&name));
         let result = walk(call, wanted, &shown, &path.join(&name), depth + 1);
         call.about(&shown, result)?;
     }

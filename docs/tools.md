@@ -34,6 +34,10 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
 - **Shell**: `/bin/sh` and `/bin/bash` are the phone's own shell, `phone/vsh`. It takes bash's options and most of its
   language: functions, arrays with numbers or names, `[[ ]]`, `$(( ))`, `${...}`, here documents, `<(...)`, descriptors
   above 2, traps, `set -euo pipefail`. It does not know `>(...)`, `<>`, `select`, `coproc` and extended patterns, and says so.
+- **Text**: the shell takes text as UTF-8, whatever `LC_ALL` says: a character is never a byte, as it is with `LC_ALL=C`. Scripts,
+  names, variables and data may hold any other bytes and keep them. Each of these counts as one character, and is in no
+  class such as `[:alpha:]`. Two bytes that make a character only once they are joined (`$x$y`) count as two until a
+  program or a file has them.
 - **Commands**: `PATH` is `/bin:/apps/vsh`. Each command of toybox has a file there, which any program can start. The
   shell has `ls`, `grep`, `find`, `xargs` and others built in, as that saves a process; with an option that they do not
   know, the file of the same name runs.
