@@ -1,6 +1,7 @@
 //! The shell as a program, as other programs start it.
 
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -73,6 +74,26 @@ fn what_it_does_not_understand() {
     assert_eq!(run(&["-c"], "").0, 2);
     assert_eq!(run(&["--wrong"], "").0, 2);
     assert_eq!(run(&["-o", "wrong", "-c", "echo no"], "").1, "");
+}
+
+#[test]
+fn it_ends_itself() {
+    assert_eq!(run(&["-c", "trap 'echo bye' EXIT; kill $$; echo no"], ""), (143, "bye\n".into(), String::new()));
+    // With all that it has started: `kill 0` is for its process group, so it gets one of its own.
+    let mut child = shell(&["-c", "/bin/sh -c 'sleep 61 & sleep 61' & sleep 0.2; kill 0; echo no"]).process_group(0).stdout(Stdio::piped()).spawn().unwrap();
+    let mut output = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut output).unwrap();
+    assert_eq!((child.wait().unwrap().code(), output.as_str()), (Some(143), ""));
+}
+
+/// It is one for the whole process, so whoever changes it for itself puts it back.
+#[test]
+fn a_umask_of_ones_own() {
+    let folder = std::env::temp_dir().join(format!("vsh-standalone-{}-umask", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let line = "cd \"$1\"; umask 022; (umask 077; > a); > b; sh -c 'umask 077; > c'; x=$(umask 077); > d; umask 077; > e; ls -l | grep -o '^-[rwx-]*'";
+    assert_eq!(run(&["-c", line, "sh", folder.to_str().unwrap()], "").1, "-rw-------\n-rw-r--r--\n-rw-------\n-rw-r--r--\n-rw-------\n");
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]

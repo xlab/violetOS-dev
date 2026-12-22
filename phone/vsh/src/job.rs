@@ -6,7 +6,7 @@ use crate::tty::Tty;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// A ^C that no program answered for this long: the next one kills.
@@ -15,8 +15,11 @@ const PATIENCE: Duration = Duration::from_millis(500);
 const STARTING: Duration = Duration::from_secs(2);
 
 pub struct Job {
-    /// What `$!` calls it when it is more than a program. No process has such a number: a PID is below 2^22.
+    /// What `$!` calls it when it is more than a program, and `$$` when it is a script. No process has such a number:
+    /// a PID is below 2^22.
     pub number: i32,
+    /// That of the script or line which started this one as a script of its own. What ends that ends this too.
+    outer: Option<Arc<Job>>,
     /// The signal that ends it, or 0.
     ending: AtomicI32,
     /// How many threads of the shell it needs to go on.
@@ -28,6 +31,8 @@ pub struct Job {
 #[derive(Default)]
 struct State {
     pids: Vec<i32>,
+    /// The scripts in it.
+    inner: Vec<Weak<Job>>,
     /// The program that is all there is to it, or None: it is more than that.
     program: Option<Option<i32>>,
     /// The first ^C since a program last wrote something.
@@ -38,16 +43,27 @@ pub fn cancelled() -> io::Error {
     io::Error::other("cancelled")
 }
 
-/// A job, and the terminal it writes to.
-type Found = (Arc<Job>, Arc<Tty>);
-/// The jobs that `kill` finds by their number.
-static KNOWN: Mutex<BTreeMap<i32, Found>> = Mutex::new(BTreeMap::new());
+/// What `kill` finds by a number, though the system has no process for it alone.
+#[derive(Clone)]
+pub enum Process {
+    /// With the terminal it writes to.
+    Job(Arc<Job>, Arc<Tty>),
+    /// A shell that somebody types into.
+    Pane(Arc<Tty>),
+}
 
-pub fn known(number: i32) -> Option<Found> {
+static KNOWN: Mutex<BTreeMap<i32, Process>> = Mutex::new(BTreeMap::new());
+
+pub fn known(number: i32) -> Option<Process> {
     KNOWN.lock().unwrap().get(&number).cloned()
 }
 
-/// Keeps a job known.
+/// Until it is dropped.
+pub fn know(number: i32, process: Process) -> Known {
+    KNOWN.lock().unwrap().insert(number, process);
+    Known(number)
+}
+
 pub struct Known(i32);
 
 impl Drop for Known {
@@ -61,14 +77,14 @@ pub struct Busy(Arc<Job>, isize);
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        self.0.busy.fetch_sub(self.1, SeqCst);
+        self.0.root().busy.fetch_sub(self.1, SeqCst);
     }
 }
 
 impl Default for Job {
     fn default() -> Job {
         static NUMBER: AtomicI32 = AtomicI32::new(1_000_000_000);
-        Job { number: NUMBER.fetch_add(1, SeqCst), ending: 0.into(), busy: 0.into(), state: Mutex::default(), changed: Condvar::new() }
+        Job { number: NUMBER.fetch_add(1, SeqCst), outer: None, ending: 0.into(), busy: 0.into(), state: Mutex::default(), changed: Condvar::new() }
     }
 }
 
@@ -77,13 +93,39 @@ impl Job {
         Arc::default()
     }
 
-    pub fn become_known(self: &Arc<Job>, tty: &Arc<Tty>) -> Known {
-        KNOWN.lock().unwrap().insert(self.number, (self.clone(), tty.clone()));
-        Known(self.number)
+    /// One for a script in this job, or for what is done after this one (`trap ... EXIT`): only what comes from now on ends it.
+    pub fn within(self: &Arc<Job>, after: bool) -> Arc<Job> {
+        let mut state = self.state.lock().unwrap();
+        let job = Arc::new(Job { outer: Some(self.clone()), ..Job::default() });
+        if !after {
+            job.ending.store(self.ending.load(SeqCst), SeqCst);
+        }
+        state.inner.retain(|job| job.strong_count() > 0);
+        state.inner.push(Arc::downgrade(&job));
+        job
+    }
+
+    /// Itself, or what a script is run for in the end.
+    pub fn root(&self) -> &Job {
+        self.outer.as_ref().map_or(self, |outer| outer.root())
+    }
+
+    /// Changes this job and the scripts in it. Whoever waits here looks again.
+    fn all(&self, change: &mut dyn FnMut(&Job, &mut State)) {
+        let mut state = self.state.lock().unwrap();
+        change(self, &mut state);
+        for job in state.inner.iter().filter_map(Weak::upgrade) {
+            job.all(change);
+        }
+        self.changed.notify_all();
+    }
+
+    pub fn known(self: &Arc<Job>, tty: &Arc<Tty>) -> Known {
+        know(self.number, Process::Job(self.clone(), tty.clone()))
     }
 
     pub fn busy(self: &Arc<Job>, threads: isize) -> Busy {
-        self.busy.fetch_add(threads, SeqCst);
+        self.root().busy.fetch_add(threads, SeqCst);
         Busy(self.clone(), threads)
     }
 
@@ -108,14 +150,19 @@ impl Job {
 
     /// A program took the ^C and went on, or ended in its own way: the line goes on too.
     pub fn resume(&self) {
-        let _ = self.ending.compare_exchange(libc::SIGINT, 0, SeqCst, SeqCst);
+        if self.ending.load(SeqCst) == libc::SIGINT {
+            self.root().all(&mut |job, _| {
+                let _ = job.ending.compare_exchange(libc::SIGINT, 0, SeqCst, SeqCst);
+            });
+        }
         self.answer();
     }
 
     /// Says whether a program is all there is to it. Only the first call counts.
     pub fn is_program(&self, pid: Option<i32>) {
-        self.state.lock().unwrap().program.get_or_insert(pid);
-        self.changed.notify_all();
+        let root = self.root();
+        root.state.lock().unwrap().program.get_or_insert(pid);
+        root.changed.notify_all();
     }
 
     /// The program that is all there is to it, if it is one. It may have ended.
@@ -136,18 +183,21 @@ impl Job {
     }
 
     pub fn pids(&self) -> Vec<i32> {
-        self.state.lock().unwrap().pids.clone()
+        let mut pids = Vec::new();
+        self.all(&mut |_, state| pids.extend(&state.pids));
+        pids
     }
 
     pub fn interrupt(&self) {
         let first = *self.state.lock().unwrap().unanswered.get_or_insert_with(Instant::now);
+        self.all(&mut |_, state| state.unanswered = Some(first));
         self.signal(if first.elapsed() >= PATIENCE { libc::SIGKILL } else { libc::SIGINT });
     }
 
     /// A program wrote something.
     pub fn answer(&self) {
-        if self.state.lock().unwrap().unanswered.take().is_some() {
-            self.changed.notify_all();
+        if self.state.lock().unwrap().unanswered.is_some() {
+            self.root().all(&mut |_, state| state.unanswered = None);
         }
     }
 
@@ -173,14 +223,15 @@ impl Job {
     }
 
     pub fn signal(&self, signal: i32) {
-        let state = self.state.lock().unwrap();
-        if matches!(signal, libc::SIGHUP | libc::SIGINT | libc::SIGQUIT | libc::SIGKILL | libc::SIGTERM) {
-            self.ending.store(signal, SeqCst);
-        }
-        for &pid in &state.pids {
-            kill(pid, signal);
-        }
-        self.changed.notify_all();
+        let ends = !matches!(signal, 0 | libc::SIGCHLD | libc::SIGCONT | libc::SIGWINCH | libc::SIGTSTP | libc::SIGSTOP);
+        self.all(&mut |job, state| {
+            if ends {
+                job.ending.store(signal, SeqCst);
+            }
+            for &pid in &state.pids {
+                kill(pid, signal);
+            }
+        });
     }
 
     pub fn sleep(&self, time: Duration) -> io::Result<()> {

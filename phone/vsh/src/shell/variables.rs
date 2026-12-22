@@ -221,11 +221,11 @@ impl Shell {
     fn own(&self, name: &str) -> Option<String> {
         Some(match name {
             "?" => self.status.to_string(),
-            "$" => std::process::id().to_string(),
+            "$" => self.process().to_string(),
             "#" => (self.arguments.len() - 1).to_string(),
             "!" => return self.last_job.as_ref().map(|job| job.process().to_string()),
             "-" => self.options.letters(self.interactive),
-            "PPID" => unsafe { libc::getppid() }.to_string(),
+            "PPID" => self.processes.iter().nth_back(1).copied().unwrap_or_else(|| unsafe { libc::getppid() }).to_string(),
             "UID" | "EUID" => unsafe { libc::getuid() }.to_string(),
             "OSTYPE" => "linux".into(),
             "BASH" => "/bin/bash".into(),

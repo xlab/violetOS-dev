@@ -67,8 +67,7 @@ impl Shell {
         };
         let mut shell = self.subshell();
         shell.arguments = words.to_vec();
-        let status = shell.run_text(&text, &mut io.clone());
-        if let Some(crate::shell::Leave::Exit(status)) = shell.leave { status } else { status }
+        shell.run_apart(&text, io)
     }
 
     /// Where a bare name is found, for `which` too.

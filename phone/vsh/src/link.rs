@@ -309,6 +309,31 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_that_ends_itself_ends_no_other() {
+        let mut page = Page::new();
+        for pane in [1, 2] {
+            page.open(pane, "");
+            page.until(pane, PROMPT);
+        }
+        for (line, shows) in [
+            ("kill $$; kill -INT $$; kill 0; echo $?", "0"),
+            ("sh -c 'kill $$'; echo $?", "143"),
+            ("sh -c 'kill 0'; echo $?", "143"),
+            ("sh -c $'set -u\\necho $a\\necho no' 2> /dev/null; echo $?", "1"),
+        ] {
+            page.send(DATA, 1, format!("{line}\r").as_bytes());
+            let shown = page.until(1, PROMPT);
+            assert!(shown.contains(&format!("\x07{shows}\r\n")), "{shown:?}");
+        }
+        page.send(DATA, 1, b"kill -9 $$\r");
+        page.next(EXIT, 1);
+        page.send(DATA, 2, b"echo here\r");
+        assert!(page.until(2, PROMPT).contains("\x07here\r\n"));
+        page.open(3, "kill $$; echo no");
+        assert_eq!(page.rest(3), ("".into(), 143));
+    }
+
+    #[test]
     fn closing_a_pane_that_waits_for_a_pipe() {
         let mut page = Page::new();
         page.open(1, "");

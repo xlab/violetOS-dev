@@ -3,7 +3,7 @@
 //! interpreter is this program (scripts/pack.mjs), so their name comes first.
 
 use crate::history::History;
-use crate::job::Job;
+use crate::job::{Job, Process, know};
 use crate::link::Outbox;
 use crate::phone;
 use crate::shell::{Leave, Options, Shell, why};
@@ -40,6 +40,8 @@ pub fn run(arguments: Vec<String>) -> i32 {
 
     let job = Job::new();
     pass_signals_on(&job);
+    // `kill $$` ends the shell now, not when the signal comes.
+    let _known = know(shell.process(), Process::Job(job.clone(), shell.tty.clone()));
     let file = |fd| Arc::new(File::from(unsafe { OwnedFd::from_raw_fd(fd) }));
     let mut io = Streams::new(Input::File(file(0)), Output::File(file(1)), Output::File(file(2)), job);
     let text = match request.from {

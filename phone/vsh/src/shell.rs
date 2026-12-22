@@ -8,7 +8,7 @@ use crate::builtins;
 use crate::parse::escape::quote;
 use crate::glob::{self, characters};
 use crate::history::History;
-use crate::job::Job;
+use crate::job::{Job, Process, know};
 use crate::parse::{Aliases, Arm, Assignment, Body, Command, Element, Error, Function, Item, List, Next, Pipeline, Redirect, Simple, TOO_DEEP, Target, Value, Word, parse};
 use crate::stack;
 use crate::streams::{End, Input, Output, Streams, descriptor, pipe};
@@ -65,6 +65,8 @@ pub struct Background {
     pub number: usize,
     /// The shell that started it.
     owner: Weak<()>,
+    /// The scripts that it belongs to.
+    pub processes: Vec<i32>,
     pub source: String,
     pub job: Arc<Job>,
     status: Arc<Mutex<Option<i32>>>,
@@ -196,13 +198,16 @@ pub struct Call {
     hidden: Hidden,
 }
 
-/// The commands of `trap`. A subshell has none of its parent's, but takes no notice of the same signals.
+/// The commands of `trap`, and what else is done at the end. A subshell has none of its parent's, but takes no notice
+/// of the same signals.
 #[derive(Default)]
 pub struct Traps {
     pub exit: Option<String>,
     pub error: Option<String>,
     /// `trap '' PIPE`: writing where nobody reads any more is an error, not the end.
     pub pipe: bool,
+    /// The mode of the whole process before this shell changed it, for when this one ends.
+    pub umask: Option<libc::mode_t>,
 }
 
 impl Clone for Traps {
@@ -252,6 +257,8 @@ pub struct Shell {
     /// What `<(...)` wrote for the commands that run now.
     files: Vec<PathBuf>,
     family: Family,
+    /// `$$` last, before it `$PPID`: a script has a number of its own (job.rs).
+    pub processes: Vec<i32>,
     /// Of the whole pane: when it closes, all of them end.
     pub background: Arc<Mutex<Vec<Background>>>,
     /// The last `&`.
@@ -287,6 +294,7 @@ impl Shell {
             letter: 0,
             files: Vec::new(),
             family: Family::default(),
+            processes: vec![std::process::id() as i32],
             background: Arc::default(),
             last_job: None,
             tty,
@@ -311,8 +319,21 @@ impl Shell {
             shell.variables.insert("PATH".into(), path.clone());
         }
         (shell.cwd, shell.depth, shell.background, shell.traps) = (self.cwd.clone(), self.depth, self.background.clone(), self.traps.clone());
-        shell.place = self.place_of_a_subshell();
+        (shell.place, shell.processes) = (self.place_of_a_subshell(), self.processes.clone());
         shell
+    }
+
+    /// `$$`: the script that this shell belongs to.
+    pub fn process(&self) -> i32 {
+        *self.processes.last().unwrap()
+    }
+
+    /// Runs a script in this fresh shell. `kill` takes it for a process.
+    pub fn run_apart(mut self, text: &str, io: &Streams) -> i32 {
+        let mut io = Streams { job: io.job.within(false), ..io.clone() };
+        let _known = io.job.known(&self.tty);
+        self.processes.push(io.job.number);
+        self.run_text(text, &mut io)
     }
 
     pub fn subshell(&self) -> Shell {
@@ -410,11 +431,20 @@ impl Shell {
 
     /// The shell ends: `trap '...' EXIT` runs, and may say what the status is.
     pub fn finish(&mut self, io: &Streams) -> i32 {
-        let status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { self.status };
+        let mut status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { self.status };
         self.status = status;
-        if let Some(commands) = self.traps.exit.take() {
+        // Not after `kill -9 $$`, but when the pane closed.
+        let killed = io.job.cancelled_status() == Some(128 + libc::SIGKILL) && !io.job.root().is_cancelled();
+        if let Some(commands) = self.traps.exit.take().filter(|_| !killed) {
             // Also after ^C, which would end what it runs.
-            self.include(&commands, &mut Streams { job: Job::new(), ..io.clone() });
+            let job = io.job.within(true);
+            // For `trap 'kill 0' EXIT`
+            let _known = (self.family.0.len() == 1).then(|| know(self.process(), Process::Job(job.clone(), self.tty.clone())));
+            self.include(&commands, &mut Streams { job: job.clone(), ..io.clone() });
+            status = job.cancelled_status().unwrap_or(status);
+        }
+        if let Some(mode) = self.traps.umask.take() {
+            unsafe { libc::umask(mode) };
         }
         self.status = if let Some(Leave::Exit(status)) = self.leave.take() { status } else { status };
         self.status
@@ -508,7 +538,7 @@ impl Shell {
         let (mut shell, item_) = (Shell { place: Place::Last, ..self.apart() }, Item { background: false, ..item.clone() });
         let mut streams = Streams { input: Input::Empty, job: job.clone(), ..io.clone() };
         let done = status.clone();
-        let (known, busy) = (job.become_known(&self.tty), job.busy(1));
+        let (known, busy) = (job.known(&self.tty), job.busy(1));
         let started = stack::spawn(move || {
             shell.run(&[item_], &mut streams);
             *done.lock().unwrap() = Some(shell.finish(&streams));
@@ -520,7 +550,7 @@ impl Shell {
             self.complain(io, "no room for another job");
             return 1;
         }
-        let background = Background { number, owner: Arc::downgrade(self.family.0.last().unwrap()), source: item.source.clone(), job, status };
+        let background = Background { number, owner: Arc::downgrade(self.family.0.last().unwrap()), processes: self.processes.clone(), source: item.source.clone(), job, status };
         self.last_job = Some(background.clone());
         let mut jobs = self.background.lock().unwrap();
         // Nobody can ask any more for one that ended when its shell has.
@@ -1272,6 +1302,20 @@ mod tests {
             ("f() { while true; do /bin/sleep 0.01; done; }; f & kill -9 $!; wait; f | cat & kill $!; wait $!; echo $?", 0, "143\n"),
             ("/bin/sh -c 'trap \"exit 5\" HUP; echo on; while :; do sleep 0.01; done' & sleep 0.3; kill -HUP $!; wait $!; echo $?", 0, "on\n5\n"),
             ("cd / && env X=1 /bin/sleep 60 & [ $! -lt 100000000 ] && /bin/kill $!; wait $!; echo $?; cd; /bin/sleep 60 & kill -9 $!; wait $!; echo $?", 0, "143\n137\n"),
+        ]);
+    }
+
+    /// A script is a process of its own to `kill`, though it runs in this one.
+    #[test]
+    fn scripts_that_end_themselves() {
+        check("themselves", &[
+            ("sh -c 'echo in; kill $$; echo no'; echo $?", 0, "in\n143\n"),
+            ("echo 'trap \"echo bye\" EXIT; (kill -HUP $$); echo no' > s; sh s; echo $?; chmod +x s; ./s; echo $?", 0, "bye\n129\nbye\n129\n"),
+            ("sh -c 'trap \"echo no\" EXIT; kill -s KILL $$'; echo $?; sh -c 'kill -0 -- $$ && echo there'", 0, "137\nthere\n"),
+            ("sh -c '(sleep 0.1; kill $$) & while true; do :; done; echo no'; sh -c '(sleep 0.1; kill $$) & /bin/sleep 60; echo no'; echo $? $((SECONDS < 9))", 0, "143 1\n"),
+            ("sh -c 'sh -c \"kill \\$PPID; echo no\"; echo no'; echo $?", 0, "143\n"),
+            ("p=$(sh -c 'trap \"kill 0\" EXIT; (/bin/sleep 60 > /dev/null & echo $!)'); echo $?; sleep 0.1; kill -0 $p 2> /dev/null; echo $?", 0, "143\n1\n"),
+            ("a=$(sh -c 'echo $$ $PPID'); b=$(sh -c 'echo $$ $PPID'); [ ${a% *} != ${b% *} ] && [ ${a#* } = $$ ] && [ $(echo $$) = $$ ] && echo own", 0, "own\n"),
         ]);
     }
 

@@ -4,7 +4,7 @@ use crate::complete;
 use crate::editor::{Editor, Step};
 use crate::frame::{EXIT, OPENED, Open};
 use crate::history::History;
-use crate::job::Job;
+use crate::job::{Job, Process, know};
 use crate::link::{Outbox, Panes};
 use crate::parse::{Error, List, parse};
 use crate::phone;
@@ -95,6 +95,8 @@ fn run_one(shell: &mut Shell, line: &str) -> i32 {
     let job = Job::new();
     shell.tty.begin(&job);
     set_zone(shell);
+    let _known = job.known(&shell.tty);
+    shell.processes.push(job.number);
     let mut io = streams(shell, Input::Empty, &job);
     shell.run_text(line, &mut io)
 }
@@ -106,6 +108,8 @@ fn converse(shell: &mut Shell) -> i32 {
     let _ = print("The shell of this phone. \x1b[1mhelp\x1b[0m lists its commands.\n");
     // Kept from line to line: `exec > file` is for all that follow.
     let mut io = streams(shell, Input::Tty(tty.clone()), &Job::new());
+    let _known = know(io.job.number, Process::Pane(tty.clone()));
+    shell.processes.push(io.job.number);
     loop {
         report_background(shell);
         let Some((text, list)) = read_command(shell) else {
