@@ -1,5 +1,6 @@
 //! From words as written to the strings a command gets.
 
+use crate::builtins;
 use crate::bytes;
 use crate::glob::{self, Pattern};
 use crate::parse::escape::{always_quoted, unescape_text};
@@ -9,7 +10,7 @@ use crate::shell::{Leave, Shell, describe, why};
 use crate::stack;
 use crate::streams::{Output, Reader, Streams};
 use crate::shell::sum;
-use crate::shell::variables::{Key, SPACES, in_brackets};
+use crate::shell::variables::{Key, SPACES, Variable, in_brackets};
 use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
@@ -186,6 +187,9 @@ impl Shell {
             _ if *through => vec![self.referred(name)?.into_owned()],
             _ => self.element(name, key.as_ref()).into_iter().collect(),
         };
+        if let Some(Change::As(how @ ('A' | 'a'))) = change {
+            return Ok(Found::Values(self.told(name, many, values, *how == 'a')));
+        }
         if let Some(Change::Default { operator, or_empty, word }) = change {
             let missing = values.is_empty() || (*or_empty && values.iter().all(String::is_empty));
             match (operator, missing) {
@@ -249,6 +253,21 @@ impl Shell {
         Ok(Found::Values(values))
     }
 
+    /// `${name@A}`, a command that makes the variable, and `${name@a}`, its letters of `declare`, for each element.
+    fn told(&self, name: &str, many: bool, values: Vec<String>, letters: bool) -> Vec<String> {
+        let variable = self.variables.get(name);
+        let is = variable.map(Variable::letters).unwrap_or_default();
+        let quoted = || values.iter().map(|value| always_quoted(value)).collect::<Vec<_>>().join(" ");
+        match variable {
+            _ if letters => vec![is; if many { values.len() } else { 1 }],
+            _ if many && matches!(name, "@" | "*") => vec![format!("set -- {}", quoted())],
+            Some(variable) if variable.array.is_some() && (many || values.is_empty()) => vec![builtins::declaration(self, name)],
+            Some(_) if !is.is_empty() => vec![format!("declare -{is} {name}={}", quoted())],
+            Some(_) => vec![format!("{name}={}", quoted())],
+            None => Vec::new(),
+        }
+    }
+
     pub fn unbound(&mut self, name: &str) -> String {
         self.fatal(format!("{name}: unbound variable"))
     }
@@ -287,7 +306,7 @@ impl Shell {
     }
 }
 
-fn change_case(value: &mut String, upper: bool, every: bool, is_meant: impl Fn(char) -> bool) {
+pub fn change_case(value: &mut String, upper: bool, every: bool, is_meant: impl Fn(char) -> bool) {
     let mut changed = String::with_capacity(value.len());
     for (i, c) in value.chars().enumerate() {
         match c {

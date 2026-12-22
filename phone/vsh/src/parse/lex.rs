@@ -188,9 +188,6 @@ impl<'a> Lexer<'a> {
                 match plain {
                     "case" if *command && !in_pattern => open.push(Open::Pattern),
                     "esac" if in_pattern || (*command && open.last() == Some(&Open::Arm)) => drop(open.pop()),
-                    _ if plain.strip_prefix('{').and_then(|name| name.strip_suffix('}')).is_some_and(is_name) && (self.starts("<") || self.starts(">")) => {
-                        return unsupported(&format!("a descriptor in {plain}"));
-                    }
                     _ => {}
                 }
                 // The options of `time` are before a command too.
@@ -274,6 +271,14 @@ impl<'a> Lexer<'a> {
         }
         let digits: String = self.text[start..].iter().take_while(|c| c.is_ascii_digit()).collect();
         self.at += digits.len();
+        let mut name = None;
+        if self.eat("{") {
+            name = self.name().filter(|name| is_name(name) && self.eat("}"));
+            if name.is_none() {
+                self.at = start;
+                return Ok(None);
+            }
+        }
         let both = digits.is_empty() && self.starts("&>") && self.eat("&");
         let Some(operator) = REDIRECTS.into_iter().find(|operator| self.eat(operator)) else {
             self.at = start;
@@ -289,7 +294,7 @@ impl<'a> Lexer<'a> {
         }
         self.skip_blanks();
         if operator == "<" && self.eat("<(") {
-            return Ok(Some(vec![Token::Redirect(Redirect { fd, to: Target::Output(self.commands()?) })]));
+            return Ok(Some(vec![Token::Redirect(Redirect { fd, name, to: Target::Output(self.commands()?) })]));
         }
         if self.starts(">(") || (operator == ">" && self.starts("(")) {
             return unsupported(">( )");
@@ -319,9 +324,9 @@ impl<'a> Lexer<'a> {
                 Target::Text(Word::default())
             }
         };
-        let mut out = vec![Token::Redirect(Redirect { fd, to: target })];
+        let mut out = vec![Token::Redirect(Redirect { fd, name, to: target })];
         if both {
-            out.push(Token::Redirect(Redirect { fd: 2, to: Target::Same(1) }));
+            out.push(Token::Redirect(Redirect { fd: 2, name: None, to: Target::Same(1) }));
         }
         Ok(Some(out))
     }
@@ -349,9 +354,10 @@ impl<'a> Lexer<'a> {
                 body.push('\n');
             };
             let word = if quoted { Word(vec![Part::Text { text: body, quoted: true }]) } else { self.unquoted(&body)? };
-            if let Token::Redirect(Redirect { fd, .. }) = tokens[token].0 {
+            if let Token::Redirect(Redirect { fd, name, .. }) = &mut tokens[token].0 {
+                let (fd, name) = (*fd, name.take());
                 let source = self.text[start..end].iter().collect::<String>() + &mark;
-                tokens[token].0 = Token::Document { redirect: Redirect { fd, to: Target::Text(word) }, source, start };
+                tokens[token].0 = Token::Document { redirect: Redirect { fd, name, to: Target::Text(word) }, source, start };
             }
         }
         Ok(())
@@ -526,7 +532,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn change(&mut self, quoted: bool) -> Result<Option<Change>, Error> {
-        if self.starts("@") && self.peek(2) == Some('}') && let Some(how) = self.peek(1).filter(|c| "QEUuL".contains(*c)) {
+        if self.starts("@") && self.peek(2) == Some('}') && let Some(how) = self.peek(1).filter(|c| "QEUuLAa".contains(*c)) {
             self.at += 2;
             return Ok(Some(Change::As(how)));
         }

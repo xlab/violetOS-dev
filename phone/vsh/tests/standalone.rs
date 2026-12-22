@@ -114,8 +114,8 @@ fn it_ends_itself() {
 fn a_umask_of_ones_own() {
     let folder = std::env::temp_dir().join(format!("vsh-standalone-{}-umask", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
-    let line = "cd \"$1\"; umask 022; (umask 077; > a); > b; sh -c 'umask 077; > c'; x=$(umask 077); > d; umask 077; > e; ls -l | grep -o '^-[rwx-]*'";
-    assert_eq!(run(&["-c", line, "sh", folder.to_str().unwrap()], "").1, "-rw-------\n-rw-r--r--\n-rw-------\n-rw-r--r--\n-rw-------\n");
+    let line = "cd \"$1\"; umask 022; (umask 077; > a); > b; sh -c 'umask 077; > c'; x=$(umask 077); > d; umask 077; > e; ls -l | grep -o '^-[rwx-]*'; umask u=rwx,g=rx,o=; umask; umask g=u,o+r-x; umask";
+    assert_eq!(run(&["-c", line, "sh", folder.to_str().unwrap()], "").1, "-rw-------\n-rw-r--r--\n-rw-------\n-rw-r--r--\n-rw-------\n0027\n0003\n");
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

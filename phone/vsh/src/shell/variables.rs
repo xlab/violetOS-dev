@@ -1,5 +1,6 @@
 //! A shell's variables, and the names that stand for something it knows itself.
 
+use crate::expand::change_case;
 use crate::parse::is_name;
 use crate::shell::{Frame, Options, Shell};
 use crate::shell::sum;
@@ -49,10 +50,22 @@ pub struct Variable {
     pub readonly: bool,
     /// `declare -i`: what is assigned is a sum.
     pub integer: bool,
+    /// `declare -u`, or `-l` where it is false: what is assigned gets large or small letters.
+    pub upper: Option<bool>,
     /// `declare -n`: `value` names another variable or an element of one, and this name is one more for that.
     pub reference: bool,
     /// Of `OPTIND`: how far `getopts` is in an argument that holds several letters. Any new value starts again.
     pub letter: usize,
+}
+
+impl Variable {
+    /// Those of `declare` that make it what it is.
+    pub fn letters(&self) -> String {
+        let is_array = self.array.is_some();
+        let of_values = [('i', self.integer), ('l', self.upper == Some(false)), ('n', self.reference), ('r', self.readonly), ('u', self.upper == Some(true))];
+        let all = [('a', is_array && !self.named), ('A', self.named)].into_iter().chain(of_values).chain([('x', self.exported)]);
+        all.filter(|(_, is)| *is).map(|(letter, _)| letter).collect()
+    }
 }
 
 /// What `IFS` is at first: the characters that split `$name`.
@@ -132,9 +145,7 @@ impl Shell {
             self.last_word = value;
             return Ok(());
         }
-        if self.variables.get(name).is_some_and(|variable| variable.integer) {
-            value = sum::evaluate(&value, self)?.to_string();
-        }
+        value = self.converted(name, value)?;
         if key.is_none() && self.variables.get(name).is_some_and(|variable| variable.reference) {
             let target = in_brackets(&value).map_or(value.as_str(), |(name, _)| name);
             if !is_name(target) || target == name {
@@ -162,7 +173,19 @@ impl Shell {
         Ok(())
     }
 
-    fn is_named(&self, name: &str) -> bool {
+    /// What a value becomes in a variable that takes only sums, or only large or small letters.
+    fn converted(&mut self, name: &str, mut value: String) -> Result<String, String> {
+        let Some(&Variable { integer, upper, .. }) = self.variables.get(name) else { return Ok(value) };
+        if integer {
+            value = sum::evaluate(&value, self)?.to_string();
+        }
+        if let Some(upper) = upper {
+            change_case(&mut value, upper, true, |_| true);
+        }
+        Ok(value)
+    }
+
+    pub fn is_named(&self, name: &str) -> bool {
         self.variables.get(name).is_some_and(|variable| variable.named)
     }
 
@@ -189,10 +212,17 @@ impl Shell {
         let variable = self.variables.entry(name.into()).or_default();
         // No program can be given an array.
         (variable.array, variable.exported, variable.reference) = (Some(before), false, false);
-        for (index, value) in elements {
+        // `(NAME VALUE NAME VALUE)`
+        let pairs = named && elements.first().is_some_and(|(index, _)| index.is_none());
+        let mut elements = elements.into_iter();
+        while let Some((mut index, mut value)) = elements.next() {
+            if pairs && index.is_none() {
+                let given = elements.next().map(|(_, value)| value);
+                (index, value) = (Some(value), given.unwrap_or_default());
+            }
             let key = match index {
                 Some(index) => self.key(name, &index)?,
-                None if named => return Err(format!("{name} needs [NAME]=VALUE")),
+                None if named => return Err(format!("{name}: {value} has no [NAME]= before it")),
                 None => Key::Number(next),
             };
             if let Key::Number(number) = key {
@@ -206,6 +236,7 @@ impl Shell {
     pub fn assign_array(&mut self, name: &str, values: Vec<String>) -> Result<(), String> {
         let (name, _) = self.meant(name)?;
         self.check(&name)?;
+        let values = values.into_iter().map(|value| self.converted(&name, value)).collect::<Result<_, _>>()?;
         self.set_array(&name, values);
         Ok(())
     }

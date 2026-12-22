@@ -28,8 +28,8 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "printf", usage: "[-v NAME] FORMAT [VALUE]..  %s %b %q %c %d %x %o %f %e %g %%", run: printf },
     Builtin { name: "env", usage: "[-i] [-u NAME] [-0] [NAME=VALUE].. [COMMAND]", run: env },
     Builtin { name: "export", usage: "[-n] [-p] [-f] [NAME[=VALUE]]..  give a variable to programs, or with -f a function", run: export },
-    Builtin { name: "unset", usage: "[-f] NAME..", run: unset },
-    Builtin { name: "umask", usage: "[-S] [MODE]  what new files do not allow", run: umask },
+    Builtin { name: "unset", usage: "[-f|-n] NAME..", run: unset },
+    Builtin { name: "umask", usage: "[-Sp] [MODE]  what new files do not allow, as 022 or u=rwx,go=rx", run: umask },
     Builtin { name: "alias", usage: "[-p] [NAME='COMMAND']..", run: alias },
     Builtin { name: "unalias", usage: "[-a] NAME..", run: unalias },
     Builtin { name: "history", usage: "[-c | N]  lines typed before; -c forgets them", run: history },
@@ -266,22 +266,69 @@ fn unset(call: &mut Call) -> io::Result<i32> {
 
 /// Of the whole process: the phone keeps no other.
 fn umask(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("S", "")?;
+    let options = call.options("Sp", "")?;
+    let before = unsafe { libc::umask(0o22) };
+    unsafe { libc::umask(before) };
+    let mut mask = before as u32;
     if let Some(mode) = options.rest.first() {
-        let mode = u32::from_str_radix(mode, 8).ok().filter(|mode| *mode <= 0o777).ok_or_else(|| usage(&format!("{mode} is not a mode such as 022")))?;
-        let before = unsafe { libc::umask(mode as libc::mode_t) };
+        let number = mode.starts_with(|c: char| c.is_ascii_digit());
+        let wanted = if number { u32::from_str_radix(mode, 8).ok().filter(|mode| *mode <= 0o777) } else { symbolic_mask(mode, mask) };
+        mask = wanted.ok_or_else(|| usage(&format!("{mode} is not a mode such as 022 or u=rwx,go=rx")))?;
+        unsafe { libc::umask(mask as libc::mode_t) };
         call.shell.traps.umask.get_or_insert(before);
-        return Ok(0);
+        if !options.has('S') {
+            return Ok(0);
+        }
     }
-    let mode = unsafe { libc::umask(0o22) };
-    unsafe { libc::umask(mode) };
+    let start = if options.has('p') { "umask " } else { "" };
     if options.has('S') {
-        let allowed = |shift: u32| "rwx".chars().zip([4, 2, 1]).filter(|(_, bit)| mode as u32 >> shift & bit == 0).map(|(letter, _)| letter).collect::<String>();
-        writeln!(call.out, "u={},g={},o={}", allowed(6), allowed(3), allowed(0))?;
+        let allowed = |shift: u32| "rwx".chars().zip([4, 2, 1]).filter(|(_, bit)| mask >> shift & bit == 0).map(|(letter, _)| letter).collect::<String>();
+        writeln!(call.out, "{}u={},g={},o={}", start.replace(' ', " -S "), allowed(6), allowed(3), allowed(0))?;
     } else {
-        writeln!(call.out, "{mode:04o}")?;
+        writeln!(call.out, "{start}{mask:04o}")?;
     }
     Ok(0)
+}
+
+/// `u=rwx,g-w` says what is allowed, the mask what is not.
+fn symbolic_mask(text: &str, mask: u32) -> Option<u32> {
+    let mut allowed = !mask & 0o777;
+    for clause in text.split(',') {
+        let mut rest = clause.trim_start_matches(['u', 'g', 'o', 'a']);
+        let who = &clause[..clause.len() - rest.len()];
+        let of_these = |all: &str| who.is_empty() || who.contains(|c| all.contains(c));
+        let whose = [("ua", 0o700), ("ga", 0o070), ("oa", 0o007)].into_iter().filter(|(all, _)| of_these(all)).fold(0, |sum, (_, bits)| sum | bits);
+        if rest.is_empty() {
+            return None;
+        }
+        while let Some(after) = rest.strip_prefix(['+', '-', '=']) {
+            let (letters, next) = after.split_at(after.find(['+', '-', '=']).unwrap_or(after.len()));
+            let mut bits = 0;
+            for letter in letters.chars() {
+                bits |= match letter {
+                    'r' => 0o444,
+                    'w' => 0o222,
+                    'x' => 0o111,
+                    'X' if allowed & 0o111 != 0 => 0o111,
+                    'X' | 's' | 't' => 0,
+                    'u' => (allowed >> 6) * 0o111,
+                    'g' => (allowed >> 3 & 7) * 0o111,
+                    'o' => (allowed & 7) * 0o111,
+                    _ => return None,
+                };
+            }
+            allowed = match rest.as_bytes()[0] {
+                b'+' => allowed | bits & whose,
+                b'-' => allowed & !(bits & whose),
+                _ => allowed & !whose | bits & whose,
+            };
+            rest = next;
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+    }
+    Some(!allowed & 0o777)
 }
 
 fn alias(call: &mut Call) -> io::Result<i32> {
@@ -338,7 +385,8 @@ fn history(call: &mut Call) -> io::Result<i32> {
 }
 
 fn sh(call: &mut Call) -> io::Result<i32> {
-    let request = match Request::read(&[&[call.name.to_string()], call.args].concat()) {
+    let name = call.shell.called.take().unwrap_or(call.name.into());
+    let request = match Request::read(&[&[name], call.args].concat()) {
         Ok(request) => request,
         Err(what) => {
             call.complain(&what);

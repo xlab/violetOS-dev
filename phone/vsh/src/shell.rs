@@ -407,6 +407,8 @@ pub struct Shell {
     pub started: Instant,
     /// When this shell started: `printf '%(%T)T' -2`
     pub born: SystemTime,
+    /// `exec -a`: what the program that starts next is told that it is called.
+    pub called: Option<String>,
     /// What `<(...)` wrote for the commands that run now.
     files: Vec<PathBuf>,
     family: Family,
@@ -451,6 +453,7 @@ impl Shell {
             promised: BTreeSet::new(),
             started: Instant::now(),
             born: SystemTime::now(),
+            called: None,
             files: Vec::new(),
             family: Family::default(),
             processes: vec![std::process::id() as i32],
@@ -1122,9 +1125,12 @@ impl Shell {
                 self.give(assignment, io)?;
             }
             self.last_word.clear();
-            if let Err(error) = self.redirect(redirects, io) {
-                self.complain(io, &error);
-                return Ok(1);
+            match self.redirect(redirects, io) {
+                Ok((streams, changed)) => io.follow(streams, &changed),
+                Err(error) => {
+                    self.complain(io, &error);
+                    return Ok(1);
+                }
             }
             return Ok(self.substituted);
         }
@@ -1137,7 +1143,8 @@ impl Shell {
         let io = &mut *outer;
         let mut arrays = Vec::new();
         for (name, values) in &simple.arrays {
-            arrays.push((name, self.elements(values, io)?));
+            let named = self.is_named(name) || words.iter().any(|word| word.starts_with('-') && word.contains('A'));
+            arrays.push((name, self.elements(values, named, io)?));
         }
         // To where the shell writes, not the command: `$(command 2>&1)` is without it.
         let trace = |shell: &Shell, io: &Streams| {
@@ -1197,7 +1204,7 @@ impl Shell {
         let key = index.as_ref().map(|index| self.key_of(&name, index, io)).transpose()?.or(element);
         match value {
             Value::Array(words) => {
-                let elements = self.elements(words, io)?;
+                let elements = self.elements(words, self.is_named(&name), io)?;
                 self.check(&name)?;
                 self.set_elements(&name, *append, elements)
             }
@@ -1220,12 +1227,13 @@ impl Shell {
         self.key(name, &text)
     }
 
-    /// The words of `NAME=(...)`.
-    fn elements(&mut self, elements: &[Element], io: &Streams) -> Result<Elements, String> {
+    /// The words of `NAME=(...)`. Those of one whose elements have names are one word each.
+    fn elements(&mut self, elements: &[Element], named: bool, io: &Streams) -> Result<Elements, String> {
         let mut out = Elements::new();
         for Element { index, word } in elements {
             match index {
                 Some(index) => out.push((Some(self.text(index, io)?), self.text(word, io)?)),
+                None if named => out.push((None, self.text(word, io)?)),
                 None => out.extend(self.words(std::slice::from_ref(word), io)?.into_iter().map(|value| (None, value))),
             }
         }
@@ -1274,7 +1282,11 @@ impl Shell {
     pub fn invoke_own(&mut self, words: &[String], io: &mut Streams) -> i32 {
         match builtins::find(stands_in(&words[0])) {
             Some(builtin) => builtins::run(self, builtin, words, io),
-            None => self.fresh().external(words, io),
+            None => {
+                let mut shell = self.fresh();
+                shell.called = self.called.take();
+                shell.external(words, io)
+            }
         }
     }
 
@@ -1310,7 +1322,7 @@ impl Shell {
     /// Also gives the descriptors that are others now.
     fn redirect(&mut self, redirects: &[Redirect], io: &Streams) -> Result<(Streams, Vec<u8>), String> {
         let (mut streams, mut changed) = (io.clone(), Vec::new());
-        for Redirect { fd, to } in redirects {
+        for Redirect { fd, name, to } in redirects {
             let end = match to {
                 Target::Read(word) => {
                     let name = self.name_of_a_file(word, io)?;
@@ -1333,8 +1345,23 @@ impl Shell {
                 }
                 Target::Close => None,
             };
-            streams.set(*fd, end)?;
-            changed.push(*fd);
+            let Some(name) = name else {
+                streams.set(*fd, end)?;
+                changed.push(*fd);
+                continue;
+            };
+            let fd = match &end {
+                Some(_) => (10..=u8::MAX).find(|fd| !streams.more.contains_key(fd)),
+                None => {
+                    let (name, key) = self.meant(name)?;
+                    self.element(&name, key.as_ref()).and_then(|fd| fd.parse().ok())
+                }
+            };
+            let fd = fd.ok_or_else(|| format!("{name} has no descriptor"))?;
+            if end.is_some() {
+                self.assign_to(name, fd.to_string())?;
+            }
+            streams.set(fd, end)?;
         }
         Ok((streams, changed))
     }
@@ -1767,7 +1794,7 @@ mod tests {
             ("declare -A m=([a]=1 [\"b c\"]='x y'); m[a]+=2; echo ${m[a]} \"${m[b c]}\" ${#m[@]} \"${!m[@]}\" ${m[z]-none}", 0, "12 x y 2 a b c none\n"),
             ("k='b c'; unset 'm[a]'; [[ -v m[$k] && ! -v m[a] ]] && echo ${!m[*]}; m+=([d]=); declare -p m", 0, "b c\ndeclare -A m=([b\\ c]=x\\ y [d]='')\n"),
             ("declare -A n; for w in a b a; do ((n[$w]++, n[\"$w\"]++)); done; echo ${n[a]} ${n[b]}; o=(1); declare -A o", 1, "4 2\ndeclare: o has numbers already, not names\n"),
-            ("m=(x)", 1, "m needs [NAME]=VALUE\n"),
+            ("m=([a]=1 x)", 1, "m: x has no [NAME]= before it\n"),
             ("f() { local -A in=([k]=v); echo ${in[k]}; }; f; echo ${in-gone}", 0, "v\ngone\n"),
             ("a=([3]=c [1]=a d); echo ${!a[@]} ${a[-1]} ${a[a[1]=3]}; a[-9]=x", 1, "1 2 3 c c\na: no such index\n"),
             ("readonly r=(p q); echo ${r[1]}; r[0]=x", 1, "q\nr is readonly\n"),
@@ -1898,6 +1925,14 @@ mod tests {
             ("a=(1 2); unset 'a[@]'; echo ${#a[@]}; a+=(x); declare -p a; declare -A m=([@]=1 [k]=2); unset 'm[@]'; echo ${!m[@]}; s=1; unset 's[*]'; echo $s", 0,
                 "0\ndeclare -a a=([0]=x)\nk\n1\nunset: s: no such array\n"),
             ("declare -n a=b b=a; echo $a no\n[[ -R a ]] && echo is; unset -n a b; declare -n a=a", 1, "is\na: references that go round in a circle\ndeclare: a cannot be a name for \"a\"\n"),
+        ]);
+    }
+
+    #[test]
+    fn descriptors_with_names() {
+        check("naming", &[
+            ("exec {out}> f {in}< /dev/null; echo hi >&$out; echo $((out >= 10 && in != out)); (echo sub >&$out); exec {out}>&-; cat f; echo no >&$out", 1, "1\nhi\nsub\n10: no such descriptor\n"),
+            ("while read -u $n x; do echo $x; done {n}<<E\na\nb\nE\nf() { echo x{y} {y}>&2 >&$y; }; f 2>&1; echo {1}> f; cat f; exec {none}>&-", 1, "a\nb\nx{y}\n{1}\nnone has no descriptor\n"),
         ]);
     }
 

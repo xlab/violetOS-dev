@@ -215,6 +215,8 @@ pub enum Condition {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Redirect {
     pub fd: u8,
+    /// `{name}>file`: the variable gets a free descriptor, which stays open after the command, or has the one to close.
+    pub name: Option<String>,
     pub to: Target,
 }
 
@@ -603,7 +605,7 @@ impl<'a> Parser<'a, '_> {
             let mut stage = self.command()?;
             let with_errors = self.eat("|&");
             if with_errors {
-                stage.redirects.push(Redirect { fd: 2, to: Target::Same(1) });
+                stage.redirects.push(Redirect { fd: 2, name: None, to: Target::Same(1) });
             }
             pipeline.stages.push(stage);
             if !with_errors && !self.eat("|") {
@@ -1091,7 +1093,6 @@ mod tests {
     #[test]
     fn what_is_not_supported_is_named() {
         for (text, what) in [
-            ("a {b}>c", "a descriptor in {b}"),
             ("a <>b", "<>"),
             ("a > >(b)", ">( )"),
             ("a >(b)", ">( )"),
