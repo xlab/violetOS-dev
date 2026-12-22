@@ -61,12 +61,21 @@ fn is_only_of_the_shell(name: &str) -> bool {
     is_of_the_shell(name) && !["[", "echo", "false", "kill", "printf", "pwd", "test", "true"].contains(&name)
 }
 
+/// `wifi` and the like, which are no programs anywhere.
+fn is_of_the_phone(name: &str) -> bool {
+    violet::BUILTINS.iter().any(|builtin| builtin.name == name)
+}
+
 /// The file that runs when a name is taken for a program's. Of one that the shell stands in for, the phone may have no
 /// file, but by this path the shell runs it too.
 fn program(shell: &Shell, name: &str) -> Option<PathBuf> {
+    shell.executable(name).or_else(|| is_program(name).then(|| Path::new("/bin").join(to_os(name))))
+}
+
+/// Whether the shell runs a program of its own by this name or path where the phone has no file.
+fn is_program(name: &str) -> bool {
     let base = stands_in(name);
-    let stands_in = || find(base).is_some() && !is_only_of_the_shell(base);
-    shell.executable(name).or_else(|| stands_in().then(|| Path::new("/bin").join(to_os(name))))
+    find(base).is_some() && !is_only_of_the_shell(base) && !is_of_the_phone(base)
 }
 
 /// One run of a built-in.

@@ -356,7 +356,10 @@ impl Shell {
             "BASH_VERSION" => BASH_VERSION.into(),
             "LINENO" => self.line.to_string(),
             "EPOCHSECONDS" => since_1970().as_secs().to_string(),
-            "EPOCHREALTIME" => format!("{}.{:06}", since_1970().as_secs(), since_1970().subsec_micros()),
+            "EPOCHREALTIME" => {
+                let now = since_1970();
+                format!("{}.{:06}", now.as_secs(), now.subsec_micros())
+            },
             "SECONDS" => self.started.elapsed().as_secs().to_string(),
             "RANDOM" => (random() & 0x7fff).to_string(),
             "SRANDOM" => (random() as u32).to_string(),

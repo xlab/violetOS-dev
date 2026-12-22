@@ -328,7 +328,12 @@ fn declare(call: &mut Call) -> io::Result<i32> {
         }
         if let Some(value) = value {
             let value = if append { call.shell.appended(name, None, value.into()) } else { value.into() };
-            call.shell.assign(name, element, value).map_err(wrong)?;
+            let assigned = call.shell.assign(name, element, value);
+            if assigned.is_err() && refers && let Some(variable) = call.shell.variables.get_mut(name) {
+                // It refers to nothing then, and is a variable like any other.
+                variable.reference = false;
+            }
+            assigned.map_err(wrong)?;
         }
         if let Some(variable) = call.shell.variables.get_mut(name) {
             variable.exported = exported || (variable.exported && !off.contains('x'));
@@ -496,7 +501,7 @@ fn look(call: &Call, name: &str) -> Vec<Found> {
     found.extend(KEYWORDS.contains(&name).then_some(Found::Keyword));
     found.extend(call.shell.functions.contains_key(name).then_some(Found::Function));
     // Of the others here a script asks for the file: `[ -x "$(command -v sort)" ]`.
-    found.extend(super::is_of_the_shell(stands_in(name)).then_some(Found::Builtin));
+    found.extend((super::is_of_the_shell(stands_in(name)) || super::is_of_the_phone(name)).then_some(Found::Builtin));
     found.extend(super::program(call.shell, name).map(Found::Program));
     found
 }

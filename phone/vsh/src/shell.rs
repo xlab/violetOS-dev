@@ -148,6 +148,8 @@ pub struct Options {
     pub nocasematch: bool,
     /// The last part of a pipeline is no subshell.
     pub lastpipe: bool,
+    /// A `&` in `${name/pattern/&}` is no more than that: `patsub_replacement` is off.
+    pub plain_replacement: bool,
 }
 
 impl Options {
@@ -236,6 +238,8 @@ impl Options {
     pub fn turn(&mut self, name: &str, on: bool) -> Result<(), String> {
         match self.extra(name) {
             Some(option) => *option = on,
+            None if name == "patsub_replacement" => self.plain_replacement = !on,
+            None if !on && Self::FIXED.contains(&name) => return Err(format!("{name} is always on here")),
             None if on && Self::MISSING.contains(&name) => return Err(format!("{name} is not supported")),
             None if !Self::known().contains(&name) => return Err(format!("no option {name}")),
             None => {}
@@ -245,22 +249,26 @@ impl Options {
 
     /// Whether `shopt` has it on.
     pub fn is_on(&self, name: &str) -> bool {
-        self.clone().extra(name).map_or(Self::ALWAYS.contains(&name), |option| *option)
+        let usual = Self::FIXED.contains(&name) || Self::ALWAYS.contains(&name) || (name == "patsub_replacement" && !self.plain_replacement);
+        self.clone().extra(name).map_or(usual, |option| *option)
     }
 
     /// What `shopt` lists.
     pub fn known() -> Vec<&'static str> {
-        let here = ["dotglob", "expand_aliases", "failglob", "globstar", "inherit_errexit", "lastpipe", "nocaseglob", "nocasematch", "nullglob"];
-        let mut all = [&here[..], &Self::ALWAYS, &Self::IDLE, &Self::MISSING].concat();
+        let here = [
+            "dotglob", "expand_aliases", "failglob", "globstar", "inherit_errexit", "lastpipe", "nocaseglob", "nocasematch", "nullglob",
+            "patsub_replacement",
+        ];
+        let mut all = [&here[..], &Self::FIXED, &Self::ALWAYS, &Self::IDLE, &Self::MISSING].concat();
         all.sort();
         all
     }
 
-    /// How it is here anyway,
-    const ALWAYS: [&str; 13] = [
-        "checkwinsize", "cmdhist", "complete_fullquote", "extquote", "force_fignore", "globasciiranges", "globskipdots", "hostcomplete",
-        "interactive_comments", "patsub_replacement", "progcomp", "promptvars", "sourcepath",
-    ];
+    /// How it is here, whatever a script would like,
+    const FIXED: [&str; 5] = ["extquote", "globasciiranges", "globskipdots", "interactive_comments", "sourcepath"];
+    /// the same for what only matters to those who type,
+    const ALWAYS: [&str; 7] =
+        ["checkwinsize", "cmdhist", "complete_fullquote", "force_fignore", "hostcomplete", "progcomp", "promptvars"];
     /// what makes no difference to a script, and
     const IDLE: [&str; 21] = [
         "array_expand_once", "assoc_expand_once", "autocd", "cdspell", "checkhash", "checkjobs", "direxpand", "dirspell", "gnu_errfmt",
@@ -1139,14 +1147,15 @@ impl Shell {
                 })?
             }
             Body::Count { start, test, step, body } => {
-                self.command_sum(start, io)?;
                 let mut first = true;
-                self.repeat(body, io, |shell, io| {
+                let mut more = |shell: &mut Shell, io: &mut Streams| {
                     if !std::mem::take(&mut first) {
                         shell.command_sum(step, io)?;
                     }
                     Ok(shell.command_sum(test, io)? != 0)
-                })?
+                };
+                let status = self.command_sum(start, io).and_then(|_| self.repeat(body, io, &mut more));
+                self.or_complain(status, io)
             }
             Body::Case { word, arms, head } => {
                 if self.options.xtrace {
@@ -1155,13 +1164,10 @@ impl Shell {
                 self.case(word, arms, io)?
             }
             Body::Condition(condition) => self.condition(condition, io)?,
-            Body::Sum(expression) => match self.command_sum(expression, io) {
-                Ok(value) => (value == 0) as i32,
-                Err(error) => {
-                    self.complain(io, &error);
-                    1
-                }
-            },
+            Body::Sum(expression) => {
+                let status = self.command_sum(expression, io).map(|value| (value == 0) as i32);
+                self.or_complain(status, io)
+            }
             Body::Function { name, function } => {
                 self.define(name, function.clone());
                 0
@@ -1176,6 +1182,14 @@ impl Shell {
             self.trace(&format!("(( {} ))", text.trim()), io);
         }
         sum::evaluate(&text, self)
+    }
+
+    /// A mistake in a sum is a failure, and what follows goes on.
+    fn or_complain(&self, status: Result<i32, String>, io: &Streams) -> i32 {
+        status.unwrap_or_else(|error| {
+            self.complain(io, &error);
+            1
+        })
     }
 
     fn repeat(&mut self, body: &List, io: &mut Streams, more: impl FnMut(&mut Shell, &mut Streams) -> Result<bool, String>) -> Result<i32, String> {
@@ -1255,7 +1269,12 @@ impl Shell {
         let io = &mut *outer;
         let mut arrays = Vec::new();
         for (name, values) in &simple.arrays {
-            let named = self.is_named(name) || words.iter().any(|word| word.starts_with('-') && word.contains('A'));
+            let has = |letter| words.iter().any(|word| word.starts_with('-') && word.contains(letter));
+            // In a function these make another one, whatever the one outside is.
+            let is_new = matches!(words[0].as_str(), "local" | "declare" | "typeset")
+                && !has('g')
+                && self.calls.last().is_some_and(|call| !call.locals().any(|local| local == name.as_str()));
+            let named = has('A') || (!is_new && self.is_named(name));
             arrays.push((name, self.elements(values, named, io)?));
         }
         // To where the shell writes, not the command: `$(command 2>&1)` is without it.
@@ -1771,6 +1790,20 @@ mod tests {
             ("[[ $((1/0)) = 0 ]]; echo no", 1, "1/0: division by zero\n"),
             ("set -u; [[ nope -eq 0 ]]; echo no", 1, "nope: unbound variable\n"),
             ("set -u; echo ${nope@A}; echo no", 1, "nope: unbound variable\n"),
+            ("n='0 0'; for ((i = 0; i < n; i++)); do echo no; done 2> /dev/null; echo $?; for ((i = 0 0;;)); do echo no; done 2> /dev/null || echo failed", 0, "1\nfailed\n"),
+        ]);
+    }
+
+    /// Only a `&` or another one takes a `\` from what a variable holds.
+    #[test]
+    fn what_a_replacement_holds() {
+        check("replacements", &[
+            (r#"j='{"a":"b\nc"}'; t=X@Y; echo "${t/@/$j}" ${t//@/$j}; w='C:\new\dir' q="'\''"; echo "${t/@/$w}"; s="it's"; echo "${s//\'/$q}"; re='^\s+\d$'; echo "${s/#it/$re}""#, 0,
+                "X{\"a\":\"b\\nc\"}Y X{\"a\":\"b\\nc\"}Y\nXC:\\new\\dirY\nit'\\''s\n^\\s+\\d$'s\n"),
+            (r#"t() { echo "${x/1/$1}" ${x/1/$1}; }; x=1; t 'a\&b&'; t 'a\\b&'; t '\\&'; t '&\'; v='a&b'; echo "${x/1/"$v"}" "${x/1/\&}" "${x/1/&&}""#, 0,
+                "a&b1 a&b1\na\\b1 a\\b1\n\\1 \\1\n1\\ 1\\\na&b & 11\n"),
+            (r#"shopt -u patsub_replacement; shopt patsub_replacement; v='R&D\&' x=a@; echo "${x/@/$v}" "${x/@/&}"; shopt -s patsub_replacement; echo "${x/@/&&}"; shopt -u sourcepath"#, 1,
+                "patsub_replacement  \toff\naR&D\\& a&\na@@\nshopt: sourcepath is always on here\n"),
         ]);
     }
 
@@ -1967,6 +2000,7 @@ mod tests {
             ("f() { local -A in=([k]=v); echo ${in[k]}; }; f; echo ${in-gone}", 0, "v\ngone\n"),
             ("a=([3]=c [1]=a d); echo ${!a[@]} ${a[-1]} ${a[a[1]=3]}; a[-9]=x", 1, "1 2 3 c c\na: no such index\n"),
             ("readonly r=(p q); echo ${r[1]}; r[0]=x", 1, "q\nr is readonly\n"),
+            ("touch p.t q.t; declare -A m=([k]=v); f() { local m=(*.t); echo ${m[@]}; m=(1 2); echo ${#m[@]}; }; f; g() { local -A m=([z]=1); m+=([y]=2); echo ${!m[@]}; }; g; echo ${m[k]}", 0, "p.t q.t\n2\ny z\nv\n"),
             ("e[9223372036854775807]=1; e+=(x); echo ${#e[@]} ${e[-1]-none}; set -- ${e[@]}; echo $#", 0, "2 none\n2\n"),
             ("for ((i = 0; i < 20000; i++)); do b[${#b[@]}]=$i; done; echo ${#b[@]} ${#b[*]} ${#none[@]}; set a b; echo ${#@}", 0, "20000 20000 0\n2\n"),
         ]);
@@ -2115,7 +2149,7 @@ mod tests {
             ("declare -n r=v; r=1; ((r += 2)); r+=0; echo $r $v; read r <<< x; printf -v r y$r; export r; r=z env | grep -E '^[rv]='; echo $v; unset r; echo ${v-gone}; declare -p r; unset -n r; echo ${r-gone}", 0,
                 "30 30\nv=z\nyx\ngone\ndeclare -n r=v\ngone\n"),
             ("a=(1 2 3); declare -n r='a[1]'; r+=x; echo ${a[@]} ${!r}; unset r; echo ${!a[@]}; b=1; for r in a b; do echo $r; done; declare +n r; echo $r; unset r", 0, "1 2x 3 a[1]\n0 2\n1\n1\nb\n"),
-            ("v=out; f() { local -n v=$1; v=in; }; f v; echo $v; f() { local -n r=$1; r=5; echo no; }; f 1x", 1, "in\nlocal: r cannot be a name for \"1x\"\nr cannot be a name for \"5\"\n"),
+            ("v=out; f() { local -n v=$1; v=in; }; f v; echo $v; f() { local -n r=$1; r=5; echo $r; }; f 1x; f ''", 0, "in\n5\n5\nlocal: r cannot be a name for \"1x\"\nlocal: r cannot be a name for \"\"\n"),
             ("a=(1 2); unset 'a[@]'; echo ${#a[@]}; a+=(x); declare -p a; declare -A m=([@]=1 [k]=2); unset 'm[@]'; echo ${!m[@]}; s=1; unset 's[*]'; echo $s", 0,
                 "0\ndeclare -a a=([0]=x)\nk\n1\nunset: s: no such array\n"),
             ("declare -n a=b b=a; echo $a no\n[[ -R a ]] && echo is; unset -n a b; declare -n a=a", 1, "is\na: references that go round in a circle\ndeclare: a cannot be a name for \"a\"\n"),
@@ -2143,6 +2177,15 @@ mod tests {
                 "1\nx\n1\nno match: n*o\nno match: n*o\n"),
             ("(shopt -s lastpipe; echo a b | read x y; seq 3 | while read n; do s=$((s + n)); done; echo $x-$y $s; f() { echo | return 4; }; f; echo $?; false | true; echo ${PIPESTATUS[@]}; seq 99999 | exit 5)", 5,
                 "a-b 6\n4\n1 0\n"),
+        ]);
+    }
+
+    /// `[ -x "$(command -v less)" ]`: the phone has no file for some of what the shell runs.
+    #[test]
+    fn programs_without_a_file() {
+        check("nofile", &[
+            ("PATH=/none; p=$(command -v less); echo $p; [ -x $p ] && [[ -e $p && -f $p ]] && echo there; type wifi cd; [ -e /bin/wifi ] || [ -e /bin/cd ] || [ -e less ] || [ -d /bin/less ]", 1,
+                "/bin/less\nthere\nwifi is in the shell\ncd is in the shell\n"),
         ]);
     }
 

@@ -275,7 +275,12 @@ impl Write for Writer {
     }
 }
 
+/// One at a time: the process has one working directory. And without `pipe2`, as on macOS, a program that starts just
+/// after a pipe was made would keep its ends open.
+pub static STARTING: Mutex<()> = Mutex::new(());
+
 pub fn pipe() -> io::Result<(File, File)> {
+    let _lock = cfg!(not(target_os = "linux")).then(|| STARTING.lock().unwrap());
     let (reader, writer) = io::pipe()?;
     Ok((File::from(std::os::fd::OwnedFd::from(reader)), File::from(std::os::fd::OwnedFd::from(writer))))
 }

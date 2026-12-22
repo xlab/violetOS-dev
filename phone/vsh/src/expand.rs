@@ -71,6 +71,21 @@ impl Shell {
         Ok(out)
     }
 
+    /// What `${name/pattern/word}` puts there: a `&` that nothing quotes is what was found. A `\` from a variable quotes
+    /// that or another `\`, and is one like any other before the rest: JSON and regular expressions stay what they are.
+    fn replacement(&mut self, word: &Word, io: &Streams) -> Result<Pattern, String> {
+        let (mut out, plain) = (Pattern::new(), self.options.plain_replacement);
+        self.pieces(word, io, &mut |text, quoted| {
+            for c in text.chars() {
+                match out.last_mut() {
+                    Some(last) if !quoted && !plain && matches!(c, '&' | '\\') && *last == ('\\', false) => *last = (c, true),
+                    _ => out.push((c, quoted || plain)),
+                }
+            }
+        })?;
+        Ok(out)
+    }
+
     pub fn sum(&mut self, expression: &Word, io: &Streams) -> Result<i64, String> {
         let text = self.text(expression, io)?;
         sum::evaluate(&text, self)
@@ -219,7 +234,7 @@ impl Shell {
                 values.iter_mut().for_each(|value| *value = trim(value, &pattern, *from_end, *most));
             }
             Some(Change::Replace { every, edge, pattern, with }) => {
-                let (pattern, with) = (self.pattern(pattern, io)?, self.pattern(with, io)?);
+                let (pattern, with) = (self.pattern(pattern, io)?, self.replacement(with, io)?);
                 let any_case = self.options.nocasematch;
                 values.iter_mut().for_each(|value| *value = replace(value, &pattern, &with, *every, *edge, any_case));
             }

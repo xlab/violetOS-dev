@@ -20,10 +20,13 @@ pub fn is_unary_test(operator: &str) -> bool {
 pub fn test_word(shell: &mut Shell, io: &Streams, operator: &str, word: &str) -> bool {
     let path = shell.path(word);
     let about = || path.metadata().ok().filter(|_| !word.is_empty());
+    // `[ -x "$(command -v less)" ]`: what the shell runs by this path is there for a script.
+    let is_program = || word.starts_with('/') && !path.exists() && super::is_program(word);
     let kind = |is: fn(&std::fs::FileType) -> bool| about().is_some_and(|file| is(&file.file_type()));
     match operator {
         "-n" => !word.is_empty(),
         "-z" => word.is_empty(),
+        "-e" | "-a" | "-f" | "-r" | "-x" if is_program() => true,
         "-f" => about().is_some_and(|file| file.is_file()),
         "-d" => about().is_some_and(|file| file.is_dir()),
         "-s" => about().is_some_and(|file| file.len() > 0),

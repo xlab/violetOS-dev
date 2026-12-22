@@ -6,7 +6,7 @@ use crate::job::Job;
 use crate::shell::{Shell, stands_in, why};
 use crate::signals;
 use crate::standalone::Request;
-use crate::streams::{Input, Output, Streams, arrives, pipe};
+use crate::streams::{Input, Output, STARTING, Streams, arrives, pipe};
 use crate::tty::Tty;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
@@ -241,8 +241,7 @@ fn sink(to: &Output) -> std::io::Result<(File, Option<File>)> {
 /// `pre_exec`): a fork needs a free app slot, a spawn may take one from an app
 /// in the background. So the folder is set for the whole process meanwhile.
 fn spawn(command: &mut Command, folder: &str) -> std::io::Result<Child> {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _lock = ONE_AT_A_TIME.lock().unwrap();
+    let _lock = STARTING.lock().unwrap();
     std::env::set_current_dir(folder)?;
     let child = command.spawn();
     let _ = std::env::set_current_dir("/");
