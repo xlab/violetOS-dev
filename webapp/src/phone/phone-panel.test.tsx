@@ -284,6 +284,12 @@ describe('full screen', () => {
   const size = (width: number, height: number) => {
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(width);
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(height);
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(200); // the drawer
+  };
+  const finger = (target: Element, type: string, clientX: number, timeStamp: number, pointerId = 5) => {
+    const event = new PointerEvent(type, {clientX, clientY: 100, pointerId, isPrimary: true, button: 0, bubbles: true});
+    Object.defineProperty(event, 'timeStamp', {value: timeStamp});
+    return fire(target, event);
   };
   beforeEach(() => size(393, 852));
   afterEach(() => void vi.restoreAllMocks());
@@ -410,14 +416,8 @@ describe('full screen', () => {
   test('a finger on the drawer pulls it, and is no press of the key it began on', async () => {
     await render(full());
     await set(RUNNING);
-    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(200);
     await click('Phone controls');
     const room = document.querySelector<HTMLElement>('.phone-room')!;
-    const finger = (target: Element, type: string, clientX: number, timeStamp: number) => {
-      const event = new PointerEvent(type, {clientX, clientY: 100, pointerId: 5, button: 0, bubbles: true});
-      Object.defineProperty(event, 'timeStamp', {value: timeStamp});
-      return fire(target, event);
-    };
     await finger(row('Home'), 'pointerdown', 250, 1);
     await finger(row('Home'), 'pointermove', 300, 100);
     expect(room.style.getPropertyValue('--out')).toBe('0.75');
@@ -427,5 +427,63 @@ describe('full screen', () => {
     expect(open()).toBe(false);
     expect(room.style.getPropertyValue('--out')).toBe('');
     expect(machine.home).not.toHaveBeenCalled();
+  });
+
+  test('a drag that brings no click, as on a touch screen, does not cost the next tap', async () => {
+    await render(full());
+    await click('Phone controls');
+    await finger(drawer(), 'pointerdown', 250, 1);
+    await finger(drawer(), 'pointermove', 380, 100);
+    await finger(drawer(), 'pointerup', 380, 110);
+    expect(open()).toBe(false);
+    await finger(find('Start Preview')!, 'pointerdown', 200, 500, 6);
+    await finger(find('Start Preview')!, 'pointerup', 200, 550, 6);
+    await fire(find('Start Preview')!, new MouseEvent('click', {detail: 1, bubbles: true}));
+    expect(machine.start).toHaveBeenCalledOnce();
+  });
+
+  test('full screen that goes from under a finger leaves nothing of the drag', async () => {
+    const slip = () => find('Phone controls')!;
+    const pulled = () => document.querySelector<HTMLElement>('.phone-room')!.style.getPropertyValue('--out');
+    await render(full());
+    await set(RUNNING);
+    await finger(slip(), 'pointerdown', 380, 1);
+    await finger(slip(), 'pointermove', 280, 100);
+    expect(pulled()).toBe('0.5');
+    await render(full({on: false}));
+    expect(pulled()).toBe('');
+    await finger(find('Full Screen')!, 'pointerup', 180, 200);
+    expect(document.querySelector('.phone-room')!.hasAttribute('data-open')).toBe(false);
+
+    await render(full());
+    await finger(slip(), 'pointerdown', 380, 1000, 6);
+    await finger(slip(), 'pointermove', 180, 1100, 6);
+    await finger(slip(), 'pointerup', 180, 1300, 6);
+    expect(open()).toBe(true);
+  });
+
+  test('a key at the side, where the browser gets no touch, is pressed by a tap and by nothing else', async () => {
+    await render(full());
+    const touch = async (type: string, clientX: number) => {
+      const at = [{clientX, clientY: 600}];
+      const event = Object.assign(new Event(type, {bubbles: true, cancelable: true}), {changedTouches: at, touches: at});
+      await fire(find('Start Preview')!, event);
+      return event.defaultPrevented;
+    };
+    expect(await touch('touchstart', 200)).toBe(false); // the browser's click follows
+    await touch('touchend', 200);
+    expect(await touch('touchstart', 5)).toBe(true);
+    await touch('touchend', 120);
+    expect(machine.start).not.toHaveBeenCalled();
+    await touch('touchstart', 5);
+    await touch('touchend', 6);
+    expect(machine.start).toHaveBeenCalledOnce();
+  });
+
+  test('from the menu the focus goes to the slip, as the menu is gone', async () => {
+    await render(full({on: false}));
+    await click('Preview options');
+    await render(full());
+    expect(document.activeElement).toBe(find('Phone controls'));
   });
 });

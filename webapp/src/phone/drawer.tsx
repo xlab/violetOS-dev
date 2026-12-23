@@ -44,6 +44,10 @@ export function PhoneDrawer({drawer, fullScreen, title, options, up, asleep, mut
   }, []);
 
   useEffect(() => {
+    // the "…" menu it came from is gone
+    if (on && document.activeElement === document.body) slip.current?.focus({preventScroll: true});
+  }, [on]);
+  useEffect(() => {
     if (!open) return;
     const box = sheet.current;
     const before = document.activeElement;

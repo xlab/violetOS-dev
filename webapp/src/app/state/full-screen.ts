@@ -4,7 +4,8 @@ import {fillScreen, usePref} from './prefs';
 import {COMPACT} from './shell';
 import {setBlackBars} from './theme';
 
-const TOUCH = '(hover: none) and (pointer: coarse)';
+/** Not `hover: none` as well: many browsers on Samsung's phones say that a finger can hover. */
+const TOUCH = '(pointer: coarse)';
 
 /** A phone, not a tablet: the shorter side counts, so that turning it changes nothing. */
 const isPhone = () => matchMedia(TOUCH).matches && Math.min(screen.width, screen.height) < COMPACT;
@@ -30,19 +31,28 @@ export function useFullScreen(onEnter: () => void): FullScreen | null {
   const [wanted, setWanted] = useState(false);
   const fill = usePref(fillScreen);
   const on = offered && wanted;
-  const asked = useRef(false);
+  const showing = useRef(on);
 
   useEffect(() => {
+    showing.current = on;
     if (!on) return;
     setBlackBars(true);
-    // Back on Android, or Escape: the browser has left by itself
-    const changed = () => document.fullscreenElement || setWanted(false);
+    // Back on Android, or Escape: the browser has left by itself. Before it was
+    // there, that is only the end of the last time.
+    let there = false;
+    const changed = () => {
+      if (document.fullscreenElement) there = true;
+      else if (there) setWanted(false);
+    };
     document.addEventListener('fullscreenchange', changed);
     return () => {
-      asked.current = false;
       setBlackBars(false);
       document.removeEventListener('fullscreenchange', changed);
-      (screen.orientation as Orientation)?.unlock?.();
+      try {
+        (screen.orientation as Orientation)?.unlock?.();
+      } catch {
+        // a page that is hidden may not
+      }
       if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     };
   }, [on]);
@@ -54,10 +64,9 @@ export function useFullScreen(onEnter: () => void): FullScreen | null {
   return {
     on,
     enter() {
-      asked.current = true;
       setWanted(true);
       onEnter();
-      if (document.fullscreenEnabled) void takeDisplay(asked);
+      if (document.fullscreenEnabled) void takeDisplay(showing);
     },
     leave: () => setWanted(false),
     fill,
@@ -67,10 +76,10 @@ export function useFullScreen(onEnter: () => void): FullScreen | null {
 }
 
 /** The element is the whole document, so that dialogs show over it. */
-async function takeDisplay(asked: {readonly current: boolean}) {
+async function takeDisplay(showing: {readonly current: boolean}) {
   try {
     await document.documentElement.requestFullscreen({navigationUI: 'hide'});
-    if (asked.current) await (screen.orientation as Orientation)?.lock?.('portrait');
+    if (showing.current) await (screen.orientation as Orientation)?.lock?.('portrait');
     else await document.exitFullscreen(); // left before the browser was there
   } catch {
     // refused: the page's own full screen does without
@@ -80,5 +89,5 @@ async function takeDisplay(asked: {readonly current: boolean}) {
 /** Safari on an iPhone keeps its bars. A page on the Home Screen has none. */
 function homeScreenHint(): string {
   if (document.fullscreenEnabled || !/iPhone/.test(navigator.userAgent)) return '';
-  return matchMedia('(display-mode: standalone)').matches ? '' : 'To use the whole display: Share, then Add to Home Screen.';
+  return matchMedia('(display-mode: standalone)').matches ? '' : 'To use the whole display: Safari’s page menu, Share, View More, Add to Home Screen.';
 }

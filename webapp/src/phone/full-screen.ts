@@ -1,4 +1,5 @@
 import {useEffect, useLayoutEffect, useRef, useState, type RefObject} from 'react';
+import {SLOP} from './use-drawer';
 
 /** The phone over the whole display of a real one (docs/architecture.md). The window
  *  knows which devices have it, and speaks with the browser. */
@@ -56,18 +57,33 @@ export function useFullSize(panel: RefObject<HTMLElement | null>, on: boolean, t
 const SIDE = 24;
 
 /** Keeps the browser's hands off the fingers on `stage`. Safari asks no touch-action
- *  before it goes back, forward or to the top, only a touch that is taken. */
+ *  before it goes back, forward or to the top, only a touch that is taken. Such a
+ *  touch gives no click: a key gets it from here. */
 export function useOwnTouches(stage: RefObject<HTMLElement | null>, on: boolean) {
   useEffect(() => {
     const {current} = stage;
     if (!on || !current) return;
+    let tap: {key: HTMLElement; x: number; y: number} | null = null;
     const take = (event: TouchEvent) => {
-      const {clientX: x} = event.changedTouches[0];
-      // elsewhere there are keys, and a touch that is taken gives no click
-      const free = !(event.target as Element).closest('.phone-live') && x > SIDE && x < innerWidth - SIDE;
-      if (!free && event.cancelable) event.preventDefault();
+      const {clientX: x, clientY: y} = event.changedTouches[0];
+      const target = event.target as Element;
+      const free = !target.closest('.phone-live') && x > SIDE && x < innerWidth - SIDE;
+      tap = null;
+      if (free || !event.cancelable) return;
+      event.preventDefault();
+      const key = target.closest('button');
+      if (key && event.touches.length === 1) tap = {key, x, y};
+    };
+    const end = (event: TouchEvent) => {
+      const {clientX: x, clientY: y} = event.changedTouches[0];
+      if (tap && Math.hypot(x - tap.x, y - tap.y) < SLOP) tap.key.click();
+      tap = null;
     };
     current.addEventListener('touchstart', take, {passive: false});
-    return () => current.removeEventListener('touchstart', take);
+    current.addEventListener('touchend', end);
+    return () => {
+      current.removeEventListener('touchstart', take);
+      current.removeEventListener('touchend', end);
+    };
   }, [stage, on]);
 }

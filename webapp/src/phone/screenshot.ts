@@ -18,7 +18,14 @@ export async function copyScreenshot(machine: Machine): Promise<void> {
 }
 
 export async function saveScreenshot(machine: Machine): Promise<void> {
-  const url = URL.createObjectURL(await capture(machine));
+  const picture = await capture(machine);
+  const files = [new File([picture], SCREENSHOT_NAME, {type: 'image/png'})];
+  // Opened from an iPhone's Home Screen, the page would make way for the download. The share sheet has "Save Image".
+  if ('standalone' in navigator && navigator.standalone && navigator.canShare?.({files}))
+    return navigator.share({files}).catch(error => {
+      if (error.name !== 'AbortError') throw new Error('Couldn’t save the screenshot.');
+    });
+  const url = URL.createObjectURL(picture);
   Object.assign(document.createElement('a'), {href: url, download: SCREENSHOT_NAME}).click();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }

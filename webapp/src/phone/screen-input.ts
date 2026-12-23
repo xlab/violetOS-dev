@@ -54,17 +54,20 @@ export function attachScreenInput(
   const guest = ([x, y]: Point) => toGuest(x, y, screen.getBoundingClientRect());
   const onPage = (event: MouseEvent): Point => [event.clientX, event.clientY];
   const at = (event: MouseEvent) => guest(onPage(event));
-  const edge = new EdgeSwipe({
-    press: (pointer, from) => {
-      if (machine.getState().touchReady) fingers.press(pointer, guest(from), false);
-    },
-    move: (pointer, to) => fingers.move(pointer, guest(to), false),
-    lift: pointer => fingers.lift(pointer),
-  });
   const liftWheel = () => {
     scroll.lift();
     pinch.lift();
   };
+  const press = (pointer: number, from: Point, two: boolean) => {
+    if (!machine.getState().touchReady) return false;
+    liftWheel(); // its fingers are the phone's first ones
+    return fingers.press(pointer, guest(from), two);
+  };
+  const edge = new EdgeSwipe({
+    press: (pointer, from) => void press(pointer, from, false),
+    move: (pointer, to) => fingers.move(pointer, guest(to), false),
+    lift: pointer => fingers.lift(pointer),
+  });
   const letGo = () => {
     liftWheel();
     edge.forget();
@@ -88,9 +91,7 @@ export function attachScreenInput(
       edge.hold(event.pointerId, onPage(event), performance.now(), grip);
       return capture(event.pointerId);
     }
-    if (!machine.getState().touchReady) return;
-    liftWheel();
-    if (fingers.press(event.pointerId, at(event), event.altKey)) capture(event.pointerId);
+    if (press(event.pointerId, onPage(event), event.altKey)) capture(event.pointerId);
   });
   on<PointerEvent>(screen, 'pointermove', event => {
     if (edge.move(event.pointerId, onPage(event), performance.now())) return;

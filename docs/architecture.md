@@ -51,17 +51,21 @@ wall clock and all network sockets are rings and words at fixed physical address
 
 ## On a real phone
 
-On a small touch screen (the shorter side under 700 px) a tab on the right edge gives VioletOS the whole display. A second
-tap on it, or a swipe from the right edge, opens a drawer with the phone's controls and the way out.
+On a small touch screen (`pointer: coarse`, the shorter side under 700 px) a tab on the right edge gives VioletOS the whole
+display. A second tap on it, or a swipe from the right edge, opens a drawer with the phone's controls and the way out.
+`hover` is not asked: many browsers on Samsung's phones say that a finger can hover.
 
 - **Picture.** Real displays have about the shape of the phone's, so the picture is stretched over all of it. Where that
   would widen it by over 45% or narrow it by over 25% (unfolded, lying down) it keeps its shape on black. "Fill the
   Screen" in the drawer overrules this when upright. The device's keyboard covers the picture and does not resize it.
 - **The edge.** A finger that goes down in the last 14 px is held back until it is clear whose it is: 10 px to the left,
   and it pulls the drawer; anything else, or 120 ms, and the phone gets it from the start (`webapp/src/phone/edge-swipe.ts`).
-  Where the system takes that swipe itself, as Android's Back does, the tab is the way.
+  In Android's full screen that swipe reaches the page and shows the system's bars for a moment. A second one while they
+  show is Back, which ends full screen. The tab works in every case.
 - **Browser.** The state is the page's own, and the browser's full screen comes on top. iPhones have none for pages. There
   the bars go only when the page is opened from the Home Screen (`site.webmanifest`); iOS keeps the bar with the clock.
+  When the browser ends its full screen, ours ends too. Chrome on Android does that when one goes to another app: only a
+  tap can bring it back, and the tab outside full screen is that tap.
 
 The PNG icons are `icon.svg` at their sizes, with square corners where the system rounds them itself.
 

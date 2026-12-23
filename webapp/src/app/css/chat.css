@@ -222,7 +222,9 @@
   max-height: clamp(75px, 100cqh - var(--ring) - var(--headline) - var(--under-headline) - 245px, 215px);
 }
 
+/* On a touch screen the text has 16 px (tokens.css). The hint stays in one line on a phone 390 px wide. */
 .app-composer textarea::placeholder {
+  font-size: 15.5px;
   color: var(--ink-faint);
   opacity: 1;
 }

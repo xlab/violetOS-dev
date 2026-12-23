@@ -183,6 +183,17 @@ describe('the right edge in full screen', () => {
     expect(take()).toEqual(['2:712,400:1']);
   });
 
+  test('a press on it takes over from the wheel as well, also from one that turns while it waits', () => {
+    const wheel = () => screen.dispatchEvent(new WheelEvent('wheel', {deltaY: 50, clientX: 180, clientY: 400, cancelable: true}));
+    wheel();
+    finger('pointerdown', 355, 400);
+    wheel();
+    finger('pointermove', 355, 380);
+    finger('pointerup', 355, 340);
+    input.tick(performance.now() + 1000);
+    expect(take()).toEqual(['0:360,800:1', '0:360,600:2', '0:360,600:3', '0:710,800:1', '0:710,680:2', '0:710,680:3']);
+  });
+
   test('a phone that takes no touches yet still has its drawer', () => {
     state = {touchReady: false};
     finger('pointerdown', 355, 400);
