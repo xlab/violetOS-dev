@@ -223,6 +223,12 @@ fn what_is_typed_is_neither_lost_nor_doubled() {
     page.starts("cat | ./line", "\x07");
     page.types("g\x7fh\r\x04");
     assert_eq!(page.shows(), "g\x08 \x08h\r\n<h>\r\n");
+    // Each ^D ends the input of one, whoever reads.
+    for reads in ["cat", "/bin/cat", "cat | cat", "/bin/cat | cat"] {
+        page.starts(&format!("sleep 0.3; {reads}; echo one; {reads}; echo two; /bin/cat"), "\x07");
+        page.types("a\r\x04b\r\x04c\x04\x04");
+        assert_eq!(page.shows(), "a\r\nb\r\nca\r\none\r\nb\r\ntwo\r\nc\r\n", "{reads}");
+    }
     // Keys, which were not shown.
     page.starts("./late", "on.");
     page.types("\x1b[Aecho i\r");

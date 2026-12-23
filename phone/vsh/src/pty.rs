@@ -116,7 +116,12 @@ impl Pty {
         let count = self.write(typed);
         // Until all of it has arrived. A line that is not ended yet cannot be seen, and arrives with the one before it.
         let there = &typed[..count.min(UNREAD)];
-        let whole = if before.has(libc::ICANON) { there.iter().rposition(|&byte| byte == b'\r').map_or(0, |at| at + 1) } else { there.len() };
+        let whole = match there.iter().rposition(|byte| matches!(byte, b'\r' | 4)) {
+            _ if !before.has(libc::ICANON) => there.len(),
+            // A ^D is not counted.
+            Some(last) => there[..=last].iter().filter(|&&byte| byte != 4).count(),
+            None => 0,
+        };
         let until = Instant::now() + PASSING;
         // Linux passes everything on before it says that there is nothing.
         arrives(&self.slave, Instant::now());

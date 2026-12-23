@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 /// Typed bytes kept for a command that does not read them.
 const TYPED_LIMIT: usize = 1 << 20;
 
+/// ^D: what was typed before it can be read, and if that is nothing the input ends there.
+const END: u8 = 4;
 /// ^L, and Clear in the pane's menu.
 const CLEAR: u8 = 0x0c;
 const CLEARED: &[u8] = b"\x1b[H\x1b[2J";
@@ -67,10 +69,9 @@ struct State {
     /// Between the lines: which signals the shell that is typed into has traps for, and those that came for them.
     traps: Trapped,
     kept: Vec<i32>,
-    /// Cooked: the line being typed, then whole lines.
+    /// Cooked: the line being typed, then whole lines. An `END` among these is where ^D was typed.
     line: Vec<u8>,
     ready: VecDeque<u8>,
-    end: bool,
     /// What programs have, from the first one on.
     pty: Option<Arc<Pty>>,
     /// It has what was typed.
@@ -118,7 +119,6 @@ impl Tty {
             kept: Vec::new(),
             line: Vec::new(),
             ready: VecDeque::new(),
-            end: false,
             pty: None,
             given: false,
             literal: false,
@@ -275,8 +275,7 @@ impl Tty {
         // Also from a program that goes on.
         state.hand_over();
         self.changed.notify_all();
-        state.end = false;
-        let unread: Vec<u8> = state.ready.drain(..).map(|byte| if byte == b'\n' { b'\r' } else { byte }).collect();
+        let unread: Vec<u8> = state.ready.drain(..).filter(|&byte| byte != END).map(|byte| if byte == b'\n' { b'\r' } else { byte }).collect();
         let line = std::mem::take(&mut state.line);
         state.keys = unread.into_iter().chain(line).chain(std::mem::take(&mut state.keys)).collect();
     }
@@ -398,14 +397,18 @@ impl Tty {
                 return Ok(0);
             }
             if !state.ready.is_empty() {
-                let line = state.ready.iter().position(|&byte| byte == b'\n').map_or(state.ready.len(), |at| at + 1);
-                let count = line.min(out.len());
+                let line = state.ready.iter().position(|&byte| matches!(byte, b'\n' | END)).unwrap_or(state.ready.len());
+                let count = (line + (state.ready.get(line) == Some(&b'\n')) as usize).min(out.len());
                 for (to, byte) in out.iter_mut().zip(state.ready.drain(..count)) {
                     *to = byte;
                 }
+                // It ends this line, or is all there is to it.
+                if !out[..count].ends_with(b"\n") && state.ready.front() == Some(&END) {
+                    state.ready.pop_front();
+                }
                 return Ok(count);
             }
-            if std::mem::take(&mut state.end) || state.closed {
+            if state.closed {
                 return Ok(0);
             }
             if stop() {
@@ -422,12 +425,15 @@ impl Tty {
     /// Whether there is a line to read, or the end.
     pub fn is_ready(&self) -> bool {
         let state = self.lock();
-        !state.ready.is_empty() || state.end || state.closed
+        !state.ready.is_empty() || state.closed
     }
 
     /// Lines a program was given and did not read.
     pub fn unread(&self, bytes: &[u8]) {
         let mut state = self.lock();
+        if bytes.last().is_some_and(|&byte| byte != b'\n') {
+            state.ready.push_front(END);
+        }
         for &byte in bytes.iter().rev() {
             state.ready.push_front(byte);
         }
@@ -561,9 +567,6 @@ impl State {
         if given {
             // As it was typed: a program may want the key itself.
             let mut typed: Vec<u8> = self.ready.drain(..).map(|byte| if byte == b'\n' { b'\r' } else { byte }).collect();
-            if std::mem::take(&mut self.end) || typed.last().is_some_and(|&byte| byte != b'\r') {
-                typed.push(4);
-            }
             typed.append(&mut self.line);
             if !typed.is_empty() {
                 let count = pty.write_unseen(&typed);
@@ -645,8 +648,10 @@ impl State {
                     if byte == 3 { job.interrupt() } else { job.signal(libc::SIGQUIT) }
                 }
             }
-            4 if self.line.is_empty() => self.end = true,
-            4 => self.ready.extend(self.line.drain(..)),
+            END => {
+                self.ready.extend(self.line.drain(..));
+                self.ready.push_back(END);
+            }
             b'\r' | b'\n' => {
                 echo.extend_from_slice(b"\r\n");
                 self.line.push(b'\n');
@@ -785,6 +790,12 @@ mod tests {
         tty.typed(b"more\r");
         assert!(tty.is_ready());
         assert_eq!(line(&tty), "more\n", "but not for ever");
+        tty.typed(b"one\r\x04two\x04\x04\x04three\r\x04");
+        assert_eq!([(); 7].map(|()| line(&tty)), ["one\n", "", "two", "", "", "three\n", ""], "each where it was typed");
+        assert!(!tty.is_ready());
+        tty.typed(b"four\x04five\r");
+        assert_eq!(tty.read(&mut [0; 4], &Job::new(), None, || true).unwrap(), 4);
+        assert_eq!(line(&tty), "five\n", "it was the end of a full piece");
         shown(&outbox);
         tty.set_echo(false);
         tty.typed(b"secret\r");
@@ -796,7 +807,7 @@ mod tests {
         let (tty, _outbox) = tty();
         tty.typed(b"a");
         tty.begin(&Job::new());
-        tty.typed(b"b\rls\rp");
+        tty.typed(b"b\r\x04ls\rp");
         assert_eq!(line(&tty), "ab\n");
         tty.unread(b"ab\n");
         tty.end();
