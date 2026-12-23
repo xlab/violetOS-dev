@@ -3,7 +3,7 @@
 use crate::builtins;
 use crate::bytes::{from_os, to_os};
 use crate::editor::Editor;
-use crate::shell::Shell;
+use crate::shell::{PATH, Shell};
 use crate::width;
 use std::path::Path;
 
@@ -82,7 +82,7 @@ fn commands(shell: &Shell) -> Vec<String> {
     let mut out: Vec<String> = builtins::names().map(String::from).collect();
     out.extend(shell.aliases.keys().cloned());
     out.extend(shell.functions.keys().cloned());
-    for folder in shell.get("PATH").unwrap_or("/bin").split(':') {
+    for folder in shell.get("PATH").unwrap_or(PATH).split(':') {
         out.extend(names(Path::new(folder)));
     }
     out

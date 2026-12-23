@@ -4,7 +4,7 @@
 
 use crate::bytes::{decode, from_os, to_os};
 use crate::job::Job;
-use crate::shell::{Shell, stands_in, why};
+use crate::shell::{PATH, Shell, is_usual, stands_in, why};
 use crate::signals;
 use crate::standalone::Request;
 use crate::streams::{Input, Output, STARTING, Streams, arrives, pipe, set_nonblocking};
@@ -69,7 +69,7 @@ impl Shell {
 
     /// Where a bare name is found, for `which` too.
     pub fn search(&self, name: &str) -> Option<PathBuf> {
-        let folders = self.get("PATH").unwrap_or("/bin").split(':');
+        let folders = self.get("PATH").unwrap_or(PATH).split(':');
         folders.map(|folder| self.path(if folder.is_empty() { "." } else { folder }).join(to_os(name))).find(|path| path.is_file())
     }
 
@@ -85,7 +85,11 @@ impl Shell {
     }
 
     fn find(&self, name: &str) -> Result<Found, (i32, String)> {
-        let name = stands_in(name);
+        let name = match stands_in(name) {
+            // By a path that is not there it is the phone's own shell, whatever `bash` alone is.
+            "bash" if name != "bash" => "/bin/bash",
+            name => name,
+        };
         let path = if name.contains('/') {
             self.path(name)
         } else {
@@ -112,13 +116,21 @@ impl Shell {
         let mut words = line.split_whitespace().skip_while(|word| word.ends_with("/env") || *word == "-S").map(String::from);
         let interpreter = words.next().unwrap_or_default();
         let base = interpreter.rsplit('/').next().unwrap_or_default();
-        if matches!(base, "sh" | "bash" | "ash" | "dash" | "vsh") {
+        if matches!(base, "sh" | "bash" | "ash" | "dash" | "vsh") && self.is_this_shell(&interpreter) {
             return Ok(Found::Script(path, [base.to_string()].into_iter().chain(words).collect()));
         }
         let Some(program) = Some(PathBuf::from(&interpreter)).filter(|path| path.is_file()).or_else(|| self.search(base)) else {
             return Err((NOT_RUNNABLE, format!("the phone has no {interpreter}")));
         };
         Ok(Found::Program(program, words.chain([from_os(path)]).collect()))
+    }
+
+    /// Whether the name of a shell in a script's first line means this one: by the path that shells have elsewhere, or when
+    /// the phone has no such file. Any other is that program, as GNU bash is.
+    fn is_this_shell(&self, name: &str) -> bool {
+        let path = if name.contains('/') { Some(self.path(name)) } else { self.search(name) };
+        let path = path.filter(|path| path.is_file());
+        path.is_none_or(|path| path.parent().is_some_and(|folder| is_usual(&from_os(folder))))
     }
 
     fn start(&self, name: &str, called: Option<&str>, path: &Path, mut arguments: Vec<String>, io: &Streams) -> std::io::Result<i32> {

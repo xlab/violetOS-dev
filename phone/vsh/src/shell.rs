@@ -1801,12 +1801,20 @@ fn written(elements: &Elements) -> String {
     format!("({})", elements.iter().map(word).collect::<Vec<_>>().join(" "))
 }
 
+/// Where programs are: those beside this one (scripts/pack.mjs), then those of the phone.
+pub const PATH: &str = "/apps/vsh:/bin";
+
 /// The command that a program's path stands for: `/usr/bin/env` is `env`. The phone keeps no such files.
 pub fn stands_in(name: &str) -> &str {
     match name.rsplit_once('/') {
-        Some(("/bin" | "/sbin" | "/usr/bin" | "/usr/sbin" | "/usr/local/bin", base)) if !Path::new(name).exists() => base,
+        Some((folder, base)) if is_usual(folder) && !Path::new(name).exists() => base,
         _ => name,
     }
+}
+
+/// Whether scripts for other systems look for programs there.
+pub fn is_usual(folder: &str) -> bool {
+    matches!(folder, "/bin" | "/sbin" | "/usr/bin" | "/usr/sbin" | "/usr/local/bin")
 }
 
 pub fn describe(error: &Error) -> String {
@@ -2233,6 +2241,11 @@ mod tests {
         check("own", &[
             ("printf '#!/bin/bash -e\\nfalse\\necho no\\n' > s; chmod +x s; ./s; echo $?; printf '#!/usr/bin/env -S sh -eu\\necho $1 $-\\n$nope\\necho no' > s; ./s a; echo $?", 0,
                 "1\na ehuB\n1\nnope: unbound variable\n"),
+            // Names mean what the path says: another bash is that one, and what is nowhere is this shell.
+            ("mkdir p; ln -s /bin/echo p/bash; PATH=$PWD/p:$PATH; bash 1; env bash 2; /usr/bin/env bash 3; /usr/bin/bash -c 'echo own'; type -P bash | grep -c $PWD/p", 0, "1\n2\n3\nown\n1\n"),
+            ("for by in '/usr/bin/env bash' '/usr/bin/env -S bash -x' $PWD/p/bash p/bash; do echo \"#!$by\" > s; chmod +x s; ./s a; done | sed \"s|$PWD||\"", 0,
+                "/s a\n-x /s a\n/s a\n/s a\n"),
+            ("for by in /bin/bash /bin/sh /usr/bin/bash /nowhere/bash '/usr/bin/env sh' /nowhere/dash; do printf \"#!$by\\necho own \\$1\" > s; ./s a; done | uniq -c", 0, "      6 own a\n"),
             ("printf '#!/bin/sh -Z' > s; chmod +x s; ./s; echo $?; sh -Z; echo $?; sh -c; sh -o wrong -c 'echo no'; sh -O wrong -c 'echo no'", 2,
                 "126\n2\n./s: no option -Z\nsh: no option -Z\nsh: -c needs a command\nsh: no option wrong\nsh: no option wrong\n"),
             ("mkdir b; echo 'echo ${0%/*} $1' > b/tool; chmod +x b/tool; PATH=$PWD/b:$PATH; [ \"$(tool x)\" = \"$PWD/b x\" ] && b/tool y; cd b; ./tool z", 0, "b y\n. z\n"),

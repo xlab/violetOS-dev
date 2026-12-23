@@ -9,7 +9,7 @@ use crate::job::{Job, Process, know};
 use crate::link::{Outbox, Panes};
 use crate::parse::{Error, List, parse};
 use crate::phone;
-use crate::shell::{Leave, Shell, describe};
+use crate::shell::{Leave, PATH, Shell, describe};
 use crate::stack;
 use crate::streams::{Input, Output, Streams};
 use crate::tty::{Keys, Tty};
@@ -58,8 +58,7 @@ fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
     let mut shell = Shell::new(tty.clone(), history, &home, bytes::environment());
     if phone::is_phone() {
         shell.export("TZ", phone::FIRST_ZONE.into());
-        // The tools beside this program (scripts/pack.mjs).
-        shell.export("PATH", "/bin:/apps/vsh".into());
+        shell.export("PATH", PATH.into());
     }
     // /lib/python3.12 has no compiled modules: without a place to keep them
     // every start compiles them again, for several seconds.
