@@ -8,7 +8,7 @@ missing. `phone/tools` holds the recipes of the programs that go into the image 
 | --- | --- | --- |
 | `fx` | [A coding agent](https://github.com/vercel-labs/fx): files, search, shell, skills, web pages, subagents | 9.0 MB (5.3 MB) |
 | `toybox` | [Small commands](https://github.com/landley/toybox) the shell does not have itself: `awk`, `sed`, `bc`, `diff`, `tar` ... | 0.8 MB (0.5 MB) |
-| `bash` | [GNU bash](https://www.gnu.org/software/bash/) 5.3 with its own line editing and job control. `/bin/bash` is another shell, see [below](#bash-and-htop) | 1.1 MB (0.5 MB) |
+| `bash` | [GNU bash](https://www.gnu.org/software/bash/) 5.3 with its own line editing and job control. `/bin/bash` is another shell, see [below](#gnu-bash-and-htop) | 1.1 MB (0.5 MB) |
 | `htop` | [The processes and what they use](https://github.com/htop-dev/htop) | 0.4 MB (0.2 MB) |
 
 ## Add one
@@ -45,7 +45,7 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
 - **Shell**: `/bin/sh` and `/bin/bash` are the phone's own shell, `phone/vsh`. It takes bash's options and most of its
   language: functions, arrays with numbers or names, `[[ ]]`, `$(( ))`, `${...}`, here documents, `<(...)`, descriptors
   above 2, traps, `declare -n`, `export -f`, `BASH_SOURCE`, `wait -n`, `set -euo pipefail`. It does not know `>(...)`, `<>`,
-  `select`, `coproc`, `fg` and extended patterns, and says so. Only commands of the shell itself get descriptors above 2, not
+  `select`, `coproc`, `fg`, `bg` and extended patterns, and says so; [GNU bash](#gnu-bash-and-htop) knows most of these. Only commands of the shell itself get descriptors above 2, not
   programs. `ulimit` says `unlimited`, and `complete` and `bind` do nothing.
   Of 77 scripts written to compare the two, 75 print the same as with bash 3.2. The other two ask which system they are on, and
   write `\u00E9`, which only a later bash knows. Some messages, `declare -p` and `type` have other words.
@@ -60,15 +60,26 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
   names, variables and data may hold any other bytes and keep them. Each of these counts as one character, and is in no
   class such as `[:alpha:]`. Two bytes that make a character only once they are joined (`$x$y`) count as two until a
   program or a file has them.
-- **Commands**: `PATH` is `/bin:/apps/vsh`. Each command of toybox has a file there, which any program can start. The
+- **Commands**: `PATH` is `/apps/vsh:/bin`. Each command of toybox has a file in `/apps/vsh`, which any program can start. The
   shell has `ls`, `grep`, `find`, `xargs` and others built in, as that saves a process; with an option that they do not
   know, the file of the same name runs. `command -v less` gives `/bin/less`, which the shell runs though there is no such file.
+- **Names** mean what the path says. `bash`, `env bash`, `#!/usr/bin/env bash` and `#!/apps/vsh/bash` are GNU bash. `sh`, `/bin/sh`,
+  `/bin/bash` and paths where the phone has nothing, such as `/usr/bin/bash`, are the phone's own shell, and so is the shell of a pane.
+  There is no `/usr/bin/env` either: only the phone's shell knows what `#!/usr/bin/env` means. Python cannot start such a script, nor one
+  with `#!/bin/bash`, which is a script itself; GNU bash refuses the first and runs the second by itself. `#!/apps/vsh/bash` and
+  `bash SCRIPT` work from everywhere.
 - **Network**: programs in `/apps/vsh` have it, with TLS if they bring their own. Programs elsewhere, Python among
   them, do not: VioletOS gives permissions to an app's folder. Names resolve to stand-ins in 198.18.0.0/15; the real
   address is chosen beyond the phone ([network.md](network.md)).
 - **Files**: `/data/vsh` is home and stays. `/tmp` does not. Programs run from `/apps`, `/bin` and `/tmp`, not from `/data`.
 - **Processes**: twelve for the whole phone, and VioletOS fills eleven with apps it starts in advance. These make room for
-  any program that starts. When all twelve are in use, the next one gets `EAGAIN`.
+  any program that starts, and so do apps that the user has open behind the one in front: **a program may close them**, as if memory were short.
+  When there is nothing left to close, the next program gets `EAGAIN`.
+- **Who sees and signals whom**: a process can signal itself and what it has started, its children's children too; everything else gives
+  `EPERM`, also another program of the same pane. Only a stop (SIGTSTP) reaches the whole group of the one that sends it, as job control needs that. So `kill $$` fails in a subshell of GNU bash, which is a process of its own, and `htop` can show a program but not
+  end it. `/proc` has what `ps`, `top`, `free` and `uptime` read: `stat`, `meminfo`, `loadavg` and others, and for each process `stat`, `status`,
+  `cmdline`, `task` ... Programs in `/apps/vsh` find all apps of the phone there; programs elsewhere, Python among them, only their own tree.
+  The kernel does not measure processor time, so the times are the runtime's estimate. What it does not know is 0.
 - **Scripts, subshells and background jobs** are threads of the shell that runs them, not processes. `$$` of a script or
   pane and `$!` of anything but a single program are therefore numbers from 1,000,000,000 on, which only `kill` and
   `wait` of the same app know: the first stands for that script or pane alone, the second for the whole job. `$BASHPID` is such a
@@ -82,20 +93,18 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
   size and a new one (SIGWINCH), `^C`, `^\`, `^D`, `^S`. So `vi`, `watch`, Python's console and the interactive `fx` work. `stty` shows and
   changes it. This needs an image with `/dev/ptmx`; without that a program gets pipes, and full-screen programs do not start.
   A command that the page runs by itself, for Violet, gets pipes too: nobody types there.
-  - Each program leads a session of its own, as there is no `fg`, `bg` or `^Z`: nothing on the phone can be stopped and go on later.
-    So what a program leaves behind in its own process group ends with it (SIGHUP), unless it was started with `nohup`. A job of the shell itself,
-    `COMMAND &`, goes on.
-  - In a pipeline `/dev/tty` is there for the last program only, as it is the one that asks for keys: a pager, an editor.
+  - Each program that the pane's shell starts leads a session of its own. `^Z` does nothing to it, as this shell has no `fg` to bring it
+    back, and one that stops itself goes on at once. For `^Z`, `jobs`, `bg` and `fg` start `bash`.
+  - What a program leaves behind in its own process group ends with it (SIGHUP), as on Linux when the leader of a session ends. That often hits a program
+    that makes a daemon of itself (`fork`, then `setsid`) before it has come to `setsid`. Start those with `&` or `nohup`. A job of the
+    shell, `COMMAND &`, goes on.
+  - In a pipeline `/dev/tty` is there only for the last part that may run a program, as it is the one that asks for keys: a pager, an editor.
   - When the pane closes, its programs get SIGHUP, and SIGKILL 3 s later if they are still there.
 
-## bash and htop
+## GNU bash and htop
 
-```sh
-/apps/vsh/bash script.sh
-```
-
-`/bin/bash`, `/bin/sh` and the panes stay with the phone's own shell, and as `/bin` comes first in `PATH`, `bash` alone means
-that one too. GNU bash is there for what the other one does not know, and has its price:
+`bash` in a pane starts GNU bash, with line editing, completion and job control: `^Z`, `jobs`, `bg`, `fg`. `exit` or `^D` leads back. The pane's own
+shell, `/bin/bash` and `/bin/sh` stay the phone's, because GNU bash has its price:
 
 | In ms, with TinyARM built for a Mac, not for the page | GNU bash | The phone's shell |
 | --- | --- | --- |
@@ -107,20 +116,21 @@ that one too. GNU bash is there for what the other one does not know, and has it
 
 A subshell of GNU bash is a process, with a copy of its memory, and takes one of the twelve. Home, the panes' shell and bash
 itself have three of them. So a pipeline of nine programs runs, after every other app has been closed for it. With one more bash says
-`fork: retry`, waits 1, 2, 4 and 8 seconds for a place, and then gives up; a script ends with status 254.
+`fork: retry` and tries again after 1, 2, 4 and 8 seconds, and whenever one of its children has ended. Then it gives up; a script ends with status 254.
 
-Of 16 scripts (functions, arrays, pipelines, subshells, traps, `wait`, `coproc`, `set -e`, here documents, `select`, `set -m`
-with `jobs` and `fg` ...) nine print the same on the phone as on Linux. The other seven differ because of the phone:
+16 scripts (functions, arrays, pipelines, subshells, traps, `wait`, `coproc`, `set -e`, here documents, `select`, `set -m`
+with `jobs` and `fg` ...) were compared with the same bash on Linux. What differs comes from the phone:
 
 - `<(...)` and `>(...)` do not work, as there is no `/dev/fd`. Nor do programs find `/dev/stdin`. bash itself knows
-  `/dev/stdin`, `/dev/stdout` and `/dev/stderr` after `<` and `>`.
+  `/dev/stdin`, `/dev/stdout` and `/dev/stderr` after `<` and `>`. In the phone's own shell `<(...)` works.
 - `umask` changes nothing, and `mkfifo` and `ln -s` fail. `touch`, which is toybox's here, makes no new file and does not say so.
-- Nothing stops a process: `kill -STOP` and `bg` have no effect.
+- `kill $$` in a subshell gives `Operation not permitted`, see above.
 
-Of `htop` only `--version` and `--help` work: it needs `/proc/stat`, `/proc/meminfo` and the list of processes in `/proc`. Both need a
-terminal for the rest. Line editing, completion, `^Z` and htop's screens have been tried on Linux, with the same files.
+`htop` shows every app of the phone, its memory and its share of the processors. It needs a terminal and `/proc`, so an image built with this repository's
+VioletOS. Ending or stopping a process from there (`F9`) gives `EPERM`.
 
-`phone/tools/bash/path.patch` makes `/bin:/apps/vsh` the `PATH` of a bash that is given none. bash has no translations. htop is
+Two patches in `phone/tools/bash`: `path.patch` makes `/apps/vsh:/bin` the `PATH` of a bash that is given none, and the one that `command -p` uses;
+`fork.patch` keeps bash waiting for a place when a child ends meanwhile. bash has no translations. htop is
 built without sensors, hwloc, libcap and libnl, for which there is nothing on the phone. The builder image has no autoconf, so
 `phone/tools/htop/config.h` is written by hand.
 
@@ -139,6 +149,7 @@ What it took to run, beyond building it:
 | Stops its threads with signals | A signal ends the call a thread waits in: *VioletOS* |
 | Starts itself again as the supervisor of a command | `/proc/self/exe`: *VioletOS* |
 | Finds and ends what a command started | Process groups, sessions, orphans, `/proc/PID` of its own tree: *VioletOS* |
+| Draws its own screen and reads single keys, unless it is `fx ask` | Pseudo-terminals: *VioletOS* |
 | Needs up to three processes for a command: the supervisor, the shell, a program that is not its last | Apps started in advance make room for any new process: *VioletOS* |
 | Runs commands with the login shell, which must be bash, zsh or sh, and first asks it for its functions, aliases and options | `/etc/passwd`, `/bin/bash`, and a shell that speaks bash: *this repository* |
 | Refuses pages at addresses that are not public | One line less in its list, 198.18.0.0/15: `phone/tools/fx/stand-in-addresses.patch` |
@@ -146,4 +157,4 @@ What it took to run, beyond building it:
 The changes to VioletOS are on the branch `unix-tools` of [our fork](https://github.com/xlab/VioletOS), which this repository
 pins until [pull request 377](https://github.com/Immortal-Protocols/VioletOS/pull/377) is in VioletOS itself.
 
-The interactive `fx` needs an image with `/dev/ptmx` too. Not possible on the phone yet: links (`ln`), and seeing other apps' processes.
+Not possible on the phone yet: links (`ln`).

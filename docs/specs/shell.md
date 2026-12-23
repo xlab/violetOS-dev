@@ -15,9 +15,11 @@ shell are in `host-services.md` and `phone-controller.md`.
 - The VioletOS pinned here, the branch `unix-tools` of the fork, changes tables 3.1 and 3.2. It adds statx, preadv, pwritev, getsid,
   process groups, sessions, orphans, renaming of folders, `/proc/self/exe` as a program, and `/proc/PID` for a process's own tree; a
   signal ends the call that a 64-bit thread waits in; an app that was only started in advance makes room for any new process; a read of
-  no bytes from a pipe or a socket does not wait ([tools.md](../tools.md)).
+  no bytes from a pipe or a socket does not wait ([tools.md](../tools.md)). It also has `select`, stops (SIGSTOP and SIGTSTP until SIGCONT, `wait4` with
+  WUNTRACED), and in `/proc` what `htop`, `top` and `ps` read.
 - With an image that has pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`, Linux's ioctls for them), a program that is started in a pane gets a
   real terminal: section 8.4. Without them, as in the image that this text was written for, it gets pipes.
+- `PATH` is `/apps/vsh:/bin`, so `bash` is GNU bash, a program of `phone/tools`. `/bin/bash`, `/bin/sh` and the panes are this shell.
 
 ## 0. The design in one page
 
@@ -463,13 +465,19 @@ Per pane: `cols, rows, term, cwd, env, history, state`.
 program and keeps it, with one slave descriptor open. Commands that the page gives (OPEN with a command line), `$(...)`, pipes and files stay as they are.
 
 - **Start**: `posix_spawn` with POSIX_SPAWN_SETSID, so each program leads a session and a group of its own. The one that may own the terminal opens
-  `/dev/pts/N` itself, by a file action, and has it as its controlling terminal; the others get it open. In a pipeline the last program may, in the background none.
+  `/dev/pts/N` itself, by a file action, and has it as its controlling terminal; the others get it open. In a pipeline the last part that may run a program may:
+  a program, `command less`, `$PAGER`, `{ }`, a loop. In the background none may. For `< <(PROGRAM)` it is what reads from it.
 - **^C and ^\**: the shell echoes them as ECHOCTL says, drops what is on its way (not with NOFLSH), and signals once: the terminal's front group
   (TIOCGPGRP on the master) for the program that owns it, the group of each other program, and its own job. There is no SIGKILL for a second ^C. The terminal itself never sees
-  these two, or a program would get two signals for one key.
+  these two, or a program would get two signals for one key. A program that takes the signal and goes on, or ends in its own way, keeps the rest of the line.
+- **^Z** goes through. The program leads a session, so its group is orphaned and the terminal's stop does nothing to it. A program in front that stops itself
+  (SIGSTOP) gets SIGCONT at once: its line has not ended, so there is no prompt from which anybody could continue it. GNU bash makes groups of its own within its
+  session, and its job control works as on Linux.
 - **Typed ahead**: what is typed while no program reads is with the shell, and goes to the terminal, without another echo, when a program starts. What that leaves unread the
   shell takes back from the slave end, read raw. While a built-in reads (`{ PROGRAM; read x; }`), it has the keys. Nothing is lost or comes twice;
-  only of more than 4 KB typed ahead the rest is echoed again.
+  only of more than 4 KB typed ahead the rest is echoed again. A `^D` stays where it was typed: it ends the input of one reader, and the lines after it are for the next.
+- **Left behind**: when a line has ended, the keys are the prompt's, also if a program of the line goes on, as after `read x < <(PROGRAM)`. One that starts
+  then gets `/dev/null`. One that has the terminal and reads from it goes on taking keys, as in bash.
 - **Output** goes to the page as it is: the terminal has made CR LF of LF, unless the program turned that off. After a program has ended, the shell goes on when all is
   shown that was there by then.
 - **Modes** stay as a program leaves them, and are put back if a signal ended it, together with the resets below. `stty sane` and `reset` put them in order.
@@ -493,7 +501,7 @@ program and keeps it, with one slave descriptor open. Commands that the page giv
 - **A child that a signal ended** had no chance to undo its terminal modes: `vsh` writes the resets (the other screen, margins, mouse, cursor, colours).
 - Prompt: bracketed paste on (`ESC [ ? 2004 h`) before reading a line, off before running a command.
 - The editor and the pager redraw when the window's size changes.
-- Child environment: the start environment (keep `PYTHONHOME=/`) with `TERM` from OPEN, `COLORTERM=truecolor`, `PWD`, `HOME=/data/vsh`, `PATH=/bin`.
+- Child environment: the start environment (keep `PYTHONHOME=/`) with `TERM` from OPEN, `COLORTERM=truecolor`, `PWD`, `HOME=/data/vsh`, `PATH=/apps/vsh:/bin`.
 - In a pipeline, stage N's 1 goes to stage N+1's 0. All descriptors above 2 are FD_CLOEXEC.
 - Unknown command: PATH, then `/apps/NAME` is **not** tried (another app's program would run without its caps and, if it draws, without a screen); if
   `/bin/busybox` is present, `busybox NAME args`; else "not found".
@@ -646,7 +654,8 @@ editor, the parser, the built-ins and the framing can then be tested with `cargo
 
 ## 9. What cannot work without rebuilding the OS
 
-The image that is built from the pinned VioletOS does some of it: see "As built" above.
+This is about the image that this text was written for. The one that is built from the pinned VioletOS has terminals, window sizes, `^Z` with `fg` and `bg` (in GNU
+bash), process groups, sessions, `select()`, and a `/proc` for `ps`, `top` and `htop`: see "As built" above.
 
 | Wanted | Why not |
 |---|---|
@@ -667,7 +676,7 @@ The image that is built from the pinned VioletOS does some of it: see "As built"
 Possible with only an archive patch, not proposed now: dynamically linked programs (add `lib/ld-musl-aarch64.so.1` and libraries), busybox, more Python modules,
 CA files.
 
-The smallest useful change to the OS is a pty pair in runtime/open and the terminal ioctls. `vsh` stays the shell with it: its panes, pipelines and `$(...)` are threads and take no app slot.
+The smallest useful change to the OS was a pty pair in runtime/open and the terminal ioctls. `vsh` stays the shell with it: its panes, pipelines and `$(...)` are threads and take no app slot.
 
 ## 10. Alternatives rejected
 
