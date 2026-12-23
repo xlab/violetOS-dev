@@ -140,6 +140,16 @@ def tools(machine):
         equal(run(machine, "date -u -d @0 +%Y"), (0, "1970\n"))
     if run(machine, "which fx")[0] == 0:
         contains(run(machine, "fx --version")[1], "0.")
+    if run(machine, "which htop")[0] == 0:
+        contains(run(machine, "htop --version")[1], "htop 3.")
+    if run(machine, "which bash") == (0, "/apps/vsh/bash\n"):
+        equal(run(machine, "bash -c 'x=$(echo 1 | cat); (exit 3); echo $x $? ${BASH_VERSION%%.*}; command -p date -u -d @0 +%Y'"), (0, "1 3 5\n1970\n"))
+        # Names mean what the path says.
+        equal(run(machine, "for by in '/usr/bin/env bash' /apps/vsh/bash /bin/bash /usr/bin/bash; do printf \"#!$by\\necho \\${BASH_VERSION#*-}\" > /tmp/s; "
+                           "chmod +x /tmp/s; /tmp/s; done; rm /tmp/s"), (0, "release\nrelease\nvsh\nvsh\n"))
+        # More jobs than the phone has places: a job waits for one.
+        output = run(machine, "bash -c 'for i in {1..12}; do (sleep 1; echo $i) & done; wait; echo all'")[1]
+        equal(sorted(line for line in output.splitlines() if line.isalnum()), sorted([*map(str, range(1, 13)), "all"]))
 
 
 @step
@@ -249,6 +259,64 @@ def real_terminals(machine):
     contains(pane.expect(PROMPT, 10), "\x07two\r\n")
     equal(command(pane, "stty size; stty -echo; stty | tail -1; stty sane; rm /tmp/keys"), (0, "24 80\r\n-echo\r\n"))
     equal(command(pane, "python3 -c 'print(\"a\\nb\")' | cat; python3 -c 'import sys; sys.stdout.write(\"x\" * 5000)' | wc -c"), (0, "a\r\nb\r\n5000\r\n"))
+    pane.close()
+
+
+@step
+def job_control(machine):
+    """GNU bash in a pane, where the phone has terminals and a signal can stop a program."""
+    pane = session(machine)
+    probe = "bash -c 'set -m; sleep 9 & kill -STOP $!; sleep 1; jobs; kill -KILL $!' 2>&1"
+    if command(pane, "tty")[1] == "not a tty\r\n" or "Stopped" not in command(pane, probe)[1]:
+        machine.note("no job control")
+        return pane.close()
+    # A script of the phone's own shell stops and goes on with what it runs.
+    command(pane, "printf '#!/bin/bash\\necho on; /apps/vsh/sleep 2 | cat; echo end\\n' > /tmp/job; chmod +x /tmp/job")
+    pane.type("PS1='job% ' bash --norc\r")
+    pane.expect("\x07")
+    pane.expect("job% ", 60)
+    for keys, *shows in (
+        ("cat\r", "cat\r\n"),
+        ("\x1a", "Stopped", "job% "),
+        ("jobs\r", "Stopped", "job% "),
+        ("fg\r", "fg\r\n", "cat\r\n"),
+        ("a\r", "a\r\n", "a\r\n"),
+        ("\x03", "^C", "job% "),
+        ("echo $?\r", "130\r\n", "job% "),
+        ("/tmp/job\r", "on\r\n"),
+        ("\x1a", "Stopped", "job% "),
+        ("bg\r", "/tmp/job &", "job% "),
+        ("jobs\r", "Running", "job% "),
+        ("wait\r", "end\r\n", "job% "),
+        ("rm /tmp/job; exit 5\r", "exit\r\n", "\x1b]133;D;5\x07"),
+    ):
+        pane.type(keys)
+        for text in shows:
+            pane.expect(text, 20)
+        # bash gives a program the terminal a little later than it shows the line.
+        time.sleep(0.5)
+    pane.expect(PROMPT)
+    # A program that the pane's own shell has started does not stop: nothing would continue it.
+    pane.type("python3 -c 'print(\"on\", flush=True); print([input()])'\r")
+    pane.expect("on\r\n", 60)
+    pane.type("\x1aa\r")
+    pane.expect("['a']\r\n", 20)
+    pane.expect("\x1b]133;D;0\x07", 20)
+    pane.close()
+
+
+@step
+def processes(machine):
+    """A screen of htop, where the phone has a terminal and /proc."""
+    pane = session(machine)
+    if command(pane, "tty; [ -e /proc/stat ] && which htop")[0] != 0:
+        machine.note("htop has nothing to show")
+        return pane.close()
+    pane.type("htop\r")
+    pane.expect("PID", 60)
+    pane.expect("vsh", 20)
+    pane.type("q")
+    pane.expect("\x1b]133;D;0\x07", 20)
     pane.close()
 
 
