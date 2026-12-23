@@ -288,6 +288,27 @@ fn what_is_left_of_a_line_gets_no_keys() {
 }
 
 #[test]
+fn what_a_shell_does_at_its_end_is_in_front() {
+    for (trap, end, keys, shows) in [
+        ("read x; echo \"<$x>\"", "exit 3\r", "a\r", "a\r\n<a>\r\n"),
+        ("./line; echo $?", "exit 3\r", "a\r", "a\r\n<a>0\r\n"),
+        ("sleep 60; echo no", "exit 3\r", "\x03", "^C"),
+        ("sleep 60; echo no", "\x04", "\x03", "^C"),
+        ("./line < /dev/tty", "\x04", "a\r", "a\r\n<a>"),
+    ] {
+        let (mut page, _) = pane("pty-end", &[("line", "say('<%s>' % input())")]);
+        page.run(&format!("trap '{trap}' EXIT"));
+        page.types(end);
+        page.until(1, if end == "\x04" { "exit\r\n\x1b[?2004l" } else { "\x1b]133;D;3\x07" });
+        thread::sleep(Duration::from_millis(200));
+        page.types(keys);
+        let shown = page.until(1, shows);
+        assert!(!shown.contains("no\r\n"), "{shown:?}");
+        page.next(EXIT, 1);
+    }
+}
+
+#[test]
 fn a_program_that_a_signal_ends_leaves_the_terminal_in_order() {
     let (mut page, _) = pane("pty-modes", &[
         ("raw", "tty.setraw(0)\nsay('\\x1b[?25l')\nif len(sys.argv) > 1: os.kill(os.getpid(), int(sys.argv[1]))"),

@@ -119,7 +119,7 @@ fn converse(shell: &mut Shell) -> i32 {
     loop {
         report_background(shell);
         let Some((text, list)) = read_command(shell) else {
-            return shell.finish(&Streams { input: Input::Empty, ..io });
+            return finish(shell, Streams { input: Input::Empty, ..io });
         };
         shell.history.add(&text);
         let list = match list {
@@ -145,9 +145,19 @@ fn converse(shell: &mut Shell) -> i32 {
             return shell.status;
         }
         if matches!(shell.leave, Some(Leave::Exit(_))) {
-            return shell.finish(&io);
+            return finish(shell, io);
         }
     }
+}
+
+/// The shell ends. What its `trap ... EXIT` runs is in front as a line is: it gets keys, and ^C.
+fn finish(shell: &mut Shell, io: Streams) -> i32 {
+    let (tty, io) = (shell.tty.clone(), Streams { job: Job::new(), ..io });
+    shell.changed_traps(&io.job);
+    tty.begin(&io.job);
+    let status = shell.finish(&io);
+    tty.end();
+    status
 }
 
 /// Jobs that ended since the last prompt.
