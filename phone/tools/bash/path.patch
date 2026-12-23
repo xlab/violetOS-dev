@@ -1,0 +1,15 @@
+--- a/config-top.h
++++ b/config-top.h
+@@ -60,10 +60,10 @@
+    due to EPIPE. */
+ /* #define DONT_REPORT_BROKEN_PIPE_WRITE_ERRORS */
+ 
+-/* The default value of the PATH variable. */
++/* The default value of the PATH variable: where the phone's programs are. */
+ #ifndef DEFAULT_PATH_VALUE
+ #define DEFAULT_PATH_VALUE \
+-  "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin:."
++  "/bin:/apps/vsh"
+ #endif
+ 
+ /* If you want to unconditionally set a value for PATH in every restricted
