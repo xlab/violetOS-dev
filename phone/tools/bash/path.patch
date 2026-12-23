@@ -1,6 +1,6 @@
 --- a/config-top.h
 +++ b/config-top.h
-@@ -60,10 +60,10 @@
+@@ -55,10 +55,10 @@
     due to EPIPE. */
  /* #define DONT_REPORT_BROKEN_PIPE_WRITE_ERRORS */
  
@@ -9,7 +9,16 @@
  #ifndef DEFAULT_PATH_VALUE
  #define DEFAULT_PATH_VALUE \
 -  "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin:."
-+  "/bin:/apps/vsh"
++  "/apps/vsh:/bin"
  #endif
  
  /* If you want to unconditionally set a value for PATH in every restricted
+@@ -69,7 +69,7 @@
+    the Posix.2 confstr () function, or CS_PATH define are not present. */
+ #ifndef STANDARD_UTILS_PATH
+ #define STANDARD_UTILS_PATH \
+-  "/bin:/usr/bin:/sbin:/usr/sbin"
++  "/apps/vsh:/bin"
+ #endif
+ 
+ /* The default path for enable -f */

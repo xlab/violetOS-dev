@@ -1,0 +1,15 @@
+--- a/jobs.c
++++ b/jobs.c
+@@ -2313,9 +2313,9 @@ make_child (char *command, int flags)
+       errno = EAGAIN;		/* restore errno */
+       sys_error ("fork: retry");
+ 
+-      if (sleep (forksleep) != 0)
+-	break;
+-      forksleep <<= 1;
++      /* A child that ends cuts this short, and there may be room for another then. */
++      if (sleep (forksleep) == 0)
++	forksleep <<= 1;
+ 
+       if (interrupt_state)
+ 	break;
