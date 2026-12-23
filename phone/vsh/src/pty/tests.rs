@@ -303,7 +303,8 @@ fn a_shell_in_a_pane_stops_and_continues_its_jobs() {
         // The whole shell: the one of the pane lets it go on.
         ("suspend\r", "", "% "),
         ("echo on\r", "on\r\n", "% "),
-        ("exit 7\r", "exit\r\n", "7\r\n"),
+        // Its echo ends with 7 and a new line too.
+        ("exit 7\r", "exit\r\n", "exit\r\n7\r\n"),
     ] {
         page.types(keys);
         let shown = page.until(1, last);
