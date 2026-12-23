@@ -58,6 +58,8 @@ display. A second tap on it, or a swipe from the right edge, opens a drawer with
 - **Picture.** Real displays have about the shape of the phone's, so the picture is stretched over all of it. Where that
   would widen it by over 45% or narrow it by over 25% (unfolded, lying down) it keeps its shape on black. "Fill the
   Screen" in the drawer overrules this when upright. The device's keyboard covers the picture and does not resize it.
+- **Turning.** From the Home Screen, iOS leaves a page that was turned over and back scrolled by the clock's bar: drawn
+  right, but touched too far down. The page scrolls itself back (`webapp/src/app/state/viewport.ts`).
 - **The edge.** A finger that goes down in the last 14 px is held back until it is clear whose it is: 10 px to the left,
   and it pulls the drawer; anything else, or 120 ms, and the phone gets it from the start (`webapp/src/phone/edge-swipe.ts`).
   In Android's full screen that swipe reaches the page and shows the system's bars for a moment. A second one while they

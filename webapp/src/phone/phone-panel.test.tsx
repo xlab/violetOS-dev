@@ -1,6 +1,6 @@
 import {act} from 'react';
 import {createRoot, type Root} from 'react-dom/client';
-import {afterEach, beforeEach, describe, expect, test, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, onTestFinished, test, vi} from 'vitest';
 import type {Machine, MachineState} from '../machine/types';
 import {MachineContext} from '../machine/use-machine';
 import type {FullScreen} from './full-screen';
@@ -183,6 +183,11 @@ test('shows the volume when it changes or its key is pressed, not when it is fir
   expect(shown()).toBe(false);
   await fire(find('Volume down')!, new PointerEvent('pointerdown', {button: 0, bubbles: true}));
   expect(shown()).toBe(true);
+  const level = () => document.querySelector<HTMLElement>('.phone-volume-track span')!.style.transform;
+  const loud = level();
+  await set({...RUNNING, volume: 9, muted: true});
+  expect(document.querySelector('.phone-volume')!.textContent).toBe('Volume 9 of 15, muted');
+  expect(level()).toBe(loud);
 });
 
 test('turning off says so until the phone is off, and can be asked once', async () => {
@@ -260,6 +265,10 @@ test('text from the row goes to the phone; an empty row is Return', async () => 
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'hello');
     field.dispatchEvent(new Event('input', {bubbles: true}));
   });
+  // a press that took the focus would put an iPhone's keyboard away
+  const press = new MouseEvent('mousedown', {bubbles: true, cancelable: true});
+  await fire(find('Insert')!, press);
+  expect(press.defaultPrevented).toBe(true);
   await click('Insert');
   expect(machine.type).toHaveBeenCalledWith('hello');
   expect(field.value).toBe('');
@@ -356,6 +365,12 @@ describe('full screen', () => {
     expect(document.querySelector('.phone-volume')!.hasAttribute('data-shown')).toBe(true);
     await press('Mute Sound');
     expect(machine.setMuted).toHaveBeenCalledWith(true);
+    for (const muted of [false, true]) {
+      await set({...RUNNING, muted});
+      const icon = (part: Element) => part.querySelector('svg')!.innerHTML;
+      expect(icon(drawer().querySelector('.is-volume')!)).not.toBe(icon(row(muted ? 'Unmute Sound' : 'Mute Sound')));
+    }
+    await set(RUNNING);
     expect(row('Fill the Screen').getAttribute('aria-checked')).toBe('true');
     await press('Fill the Screen');
     expect(shown.setFill).toHaveBeenCalledWith(false);
@@ -402,6 +417,16 @@ describe('full screen', () => {
     await resize(852, 393);
     expect(document.querySelector('.phone-panel')!.getAttribute('data-full')).toBe('shape');
     expect(row('Fill the Screen')).toBeUndefined();
+  });
+
+  test('an iPhone turned with its keyboard up: only the page’s parts are lower, not the phone', async () => {
+    size(393, 480);
+    const root = document.documentElement;
+    Object.defineProperty(root, 'clientHeight', {value: 852, configurable: true});
+    onTestFinished(() => void Reflect.deleteProperty(root, 'clientHeight'));
+    await render(full());
+    await set(RUNNING);
+    expect(document.querySelector<HTMLElement>('.phone-stage')!.style.height).toBe('852px');
   });
 
   test('what goes wrong is told over the picture', async () => {

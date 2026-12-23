@@ -99,7 +99,7 @@ export function PhoneDrawer({drawer, fullScreen, title, options, up, asleep, mut
               {row(House, options.home)}
               {row(asleep ? Sun : LockKeyhole, options.power)}
               <div className="phone-menu-row is-volume" role="group" aria-label="Volume">
-                <Volume2 aria-hidden="true" />
+                {muted ? <VolumeX aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
                 <span aria-hidden="true">Volume</span>
                 <VolumeKey name="volume-down" label="Volume down" Icon={Minus} enabled={up} onPress={onVolume} />
                 <VolumeKey name="volume-up" label="Volume up" Icon={Plus} enabled={up} onPress={onVolume} />

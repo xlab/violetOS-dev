@@ -116,7 +116,13 @@ export function TextEntry({onProblem, onClose}: ControlsProps & {onClose(): void
         autoComplete="off"
         readOnly={sending}
       />
-      <button type="submit" disabled={sending} title={text ? 'Insert text in Preview' : 'Press Return in Preview'}>
+      {/* The focus stays in the field: without it an iPhone puts its keyboard away. */}
+      <button
+        type="submit"
+        disabled={sending}
+        title={text ? 'Insert text in Preview' : 'Press Return in Preview'}
+        onMouseDown={event => event.preventDefault()}
+      >
         {text ? 'Insert' : 'Enter'}
       </button>
       <button type="button" aria-label="Close text entry" title="Close text entry" onClick={onClose}>

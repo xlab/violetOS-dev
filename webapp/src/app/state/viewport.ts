@@ -18,7 +18,10 @@ const KEYBOARD = 140;
 const ZOOMED = 1.1;
 
 /** Keeps the page above a phone's software keyboard: Safari lays it over the page
- *  and scrolls. Sets --view-height, and data-keyboard while one is up. */
+ *  and scrolls. Sets --view-height, and data-keyboard while one is up. Also takes
+ *  the page back to its top: from the Home Screen, iOS leaves a page that was turned
+ *  over and back scrolled by the clock's bar. It is drawn right then, but touches go
+ *  that much too far down. */
 export function useKeyboardRoom() {
   useEffect(() => {
     const view = visualViewport;
@@ -27,11 +30,12 @@ export function useKeyboardRoom() {
     const fit = () => {
       // a pinch changes the viewport as well; that is not a keyboard
       const covered = view.scale < ZOOMED ? root.clientHeight - view.height * view.scale : 0;
-      root.toggleAttribute('data-keyboard', covered > KEYBOARD);
-      if (covered > KEYBOARD) {
-        root.style.setProperty('--view-height', `${view.height}px`);
-        scrollTo(0, 0);
-      } else root.style.removeProperty('--view-height');
+      const keyboard = covered > KEYBOARD;
+      root.toggleAttribute('data-keyboard', keyboard);
+      if (keyboard) root.style.setProperty('--view-height', `${view.height}px`);
+      else root.style.removeProperty('--view-height');
+      // less than 0 is Safari's pull to refresh, and in a zoomed page a finger scrolls
+      if (keyboard || (view.scale <= 1 && scrollY > 0)) scrollTo(0, 0);
     };
     view.addEventListener('resize', fit);
     view.addEventListener('scroll', fit);

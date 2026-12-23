@@ -331,12 +331,14 @@
   pointer-events: none;
   background: rgb(23 23 23 / 0.86);
   border: 0;
-  border-radius: 18px;
   outline: none;
   opacity: 0;
 }
 
+/* Rounded only then: Chrome rounds the screen under it as little as this field once
+   that has the focus, and leaves white holes at the phone's corners. */
 .phone-typing[data-composing] {
+  border-radius: 18px;
   opacity: 1;
 }
 

@@ -25,11 +25,11 @@ export function VolumeLevel({presses}: {presses: number}) {
     return () => clearTimeout(timer);
   }, [volume, muted, presses]);
 
-  const text = muted ? 'Sound is muted' : `Volume ${volume} of ${LEVELS}`;
+  const text = `Volume ${volume} of ${LEVELS}${muted ? ', muted' : ''}`;
   return (
     <div className="phone-volume" data-shown={shown || undefined}>
       <span className="phone-volume-track" aria-hidden="true">
-        <span style={{transform: `scaleY(${muted ? 0 : (volume ?? 0) / LEVELS})`}} />
+        <span style={{transform: `scaleY(${(volume ?? 0) / LEVELS})`, opacity: muted ? 0.35 : 1}} />
       </span>
       {muted ? <VolumeX size={15} aria-hidden="true" /> : <Volume2 size={15} aria-hidden="true" />}
       <span className="phone-hidden" role="status">

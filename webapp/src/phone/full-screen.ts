@@ -18,13 +18,14 @@ export interface FullScreen {
 /** As long as a device's keyboard may take to go. */
 const KEYBOARD_GOES_MS = 500;
 
-/** The panel's size in full screen. A device's keyboard makes the page lower: while
- *  somebody types (`typing`) the phone's picture keeps its size, and the keyboard lies over it. */
+/** The panel's size in full screen, which is the page's: that of an iPhone has no keyboard
+ *  in it. Another device's keyboard makes the page lower: while somebody types (`typing`)
+ *  the phone's picture keeps its size, and the keyboard lies over it. */
 export function useFullSize(panel: RefObject<HTMLElement | null>, on: boolean, typing: boolean): {width: number; height: number} | null {
   const [size, setSize] = useState<{width: number; height: number} | null>(null);
   const keyboard = useRef(false);
   const measure = useRef(() => {
-    const {clientWidth: width, clientHeight: height} = panel.current!;
+    const {clientWidth: width, clientHeight: height} = document.documentElement;
     setSize(old => {
       const same = old?.width === width && (old.height === height || (keyboard.current && old.height > height));
       return same ? old : {width, height};
