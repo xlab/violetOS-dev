@@ -73,5 +73,5 @@ loading during an update gets the old image or the new one, never a mix. To go b
 
 ## Costs to know
 
-- R2 has no fee for downloads. A first visit reads about 12 MB; later ones only the manifest.
+- R2 has no fee for downloads. A first visit reads about 17 MB; later ones only the manifest.
 - The container sleeps when nobody uses the network, and has daily and per-visitor limits ([network.md](network.md)).

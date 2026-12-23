@@ -32,7 +32,7 @@ most of the work:
 | File | Loaded at | Content | Size (Brotli) |
 | --- | --- | --- | --- |
 | `tinyarm64.bin` | `0x48000000` | loader, kernel, supervisor and services | 8.5 MB (0.7 MB) |
-| `initfs.cpio` | `0x4a000000` | apps, Python, fonts, certificates | 58 MB (11 MB) |
+| `initfs.cpio` | `0x4a000000` | apps, Python, fonts, certificates, the shell and its programs | 70 MB (17 MB) |
 
 VioletOS calls this target `qemu64`, after the emulator it was made for. Nothing in it is specific to QEMU, and the files
 are renamed where the build leaves VioletOS (`image/finish.py`).

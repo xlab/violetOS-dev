@@ -26,7 +26,7 @@ make all       # TinyARM for the browser, the phone's shell, and the pack that h
 make dev       # http://127.0.0.1:7780
 ```
 
-The first load reads 64 MB; the phone reaches Home a few seconds later.
+The first load reads 79 MB; the phone reaches Home a few seconds later.
 
 `make image` takes the sources from `VioletOS`, or from `VIOLETOS_TREE=...`. All its tools are in a builder image that
 `scripts/builder-image.sh` pulls or, where the registry gives none, builds.
