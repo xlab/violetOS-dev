@@ -6,11 +6,13 @@
 #
 # A tool is a folder with
 #
-#   tool.json   version, source (a git repository), commit, licenses (files there)
+#   tool.json   version, source (a git repository), commit, licenses (files there),
+#               and needs: tools that are built first, such as a library
 #   *.patch     changes for the phone, applied in order
 #   build.sh    builds the sources in the current folder for aarch64-linux-musl,
 #               static, and copies its programs to $OUT, or scripts for programs
-#               in /apps/vsh; $RECIPE is the tool's folder
+#               in /apps/vsh; $RECIPE is the tool's folder, and $TOOLS/NAME what
+#               the tool NAME gave: its bin, and for a library lib and include
 #
 #   TOOLS_CACHE   where sources and the compilers' caches stay (packs/tools/.cache)
 set -euo pipefail
@@ -19,15 +21,23 @@ root=$PWD
 cache=${TOOLS_CACHE:-$root/packs/tools/.cache}
 mkdir -p "$cache"
 cache=$(cd "$cache" && pwd)
-export ZIG_GLOBAL_CACHE_DIR=$cache/zig
+export ZIG_GLOBAL_CACHE_DIR=$cache/zig TOOLS=$root/packs/tools
 
 [ $# -gt 0 ] || set -- $(cd phone/tools && ls -d */ | tr -d /)
+names=()
 for name; do
+  [ -f "phone/tools/$name/tool.json" ] || { echo "no tool $name in phone/tools" >&2; exit 1; }
+  names+=($(jq -r '.needs[]?' "phone/tools/$name/tool.json") "$name")
+done
+for name in $(printf '%s\n' "${names[@]}" | awk '!seen[$0]++'); do
   export RECIPE=$root/phone/tools/$name
-  [ -f "$RECIPE/tool.json" ] || { echo "no tool $name in phone/tools" >&2; exit 1; }
   # What a built tool was made from: the same recipe is not built again.
-  recipe=$(cd "$RECIPE" && cat tool.json build.sh $(ls | grep -v -e '^tool.json$' -e '^build.sh$') | sha256sum | cut -d' ' -f1)
-  built=$root/packs/tools/$name
+  recipe=$({
+    cd "$RECIPE"
+    cat tool.json build.sh $(ls | grep -v -e '^tool.json$' -e '^build.sh$')
+    for need in $(jq -r '.needs[]?' tool.json); do cat "$TOOLS/$need/recipe"; done
+  } | sha256sum | cut -d' ' -f1)
+  built=$TOOLS/$name
   if [ "$(cat "$built/recipe" 2>/dev/null)" = "$recipe" ]; then
     echo "$name is built"
     continue
@@ -52,6 +62,7 @@ for name; do
   {
     echo "$name $(field version), from $(field source) at $commit"
     [ -z "$(ls "$RECIPE" | grep '\.patch$')" ] || echo "Changed for this phone by the patches in phone/tools/$name."
+    echo "phone/tools/$name of https://github.com/xlab/violetOS-dev has the script that builds it."
     echo
     jq -r '.licenses[]' "$RECIPE/tool.json" | while read -r file; do cat "$sources/$file"; echo; done
   } >"$fresh/NOTICE"
