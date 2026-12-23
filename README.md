@@ -46,7 +46,7 @@ that copy only while there is no `packs/source/built`.
 | `webapp/src/vm`, `webapp/public/vm` | Starting TinyARM: the machine's config, the disk in OPFS, the VM worker |
 | `webapp/public/licenses.txt` | The licences of the other projects in the site. The phone's image brings its own |
 | `phone/vsh` | The shell that runs on the phone, `/apps/vsh/main`, in Rust |
-| `phone/tools` | Recipes for the programs beside it: `fx`, a coding agent, and `toybox` ([docs/tools.md](docs/tools.md)) |
+| `phone/tools` | Recipes for the programs beside it: `fx`, a coding agent, `toybox`, GNU `bash` and `htop` ([docs/tools.md](docs/tools.md)) |
 | `image` | Building the phone's image: the builder image with the tools, the build in it, the apps it must have |
 | `scripts/pack.mjs` | Puts the shell and the tools into the image and writes `packs/violetos` |
 | `scripts/native.py` | The same phone in the native TinyARM, for work without a browser |
