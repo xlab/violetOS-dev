@@ -351,10 +351,18 @@ fn help(call: &mut Call) -> io::Result<i32> {
     } else {
         "A program has pipes, not a terminal: full-screen ones do not work"
     };
+    writeln!(call.out, "\x1b[1mPrograms\x1b[0m\n  /bin/python3, /apps/vsh/*. {programs}.")?;
+    // What only some images have.
+    let some = [
+        ("bash", "GNU bash: slower, with ^Z, bg, fg and most of what is not here"),
+        ("htop", "all processes, and what they use"),
+    ];
+    for (name, text) in some.iter().filter(|(name, _)| Path::new("/apps/vsh").join(name).exists()) {
+        writeln!(call.out, "  {name:<10} {text}")?;
+    }
     writeln!(
         call.out,
-        "\x1b[1mPrograms\x1b[0m\n  /bin/python3, /apps/vsh/*. {programs}.\n\
-         \x1b[1mLanguage\x1b[0m\n  | |& < > >> 2>&1 &> && || ; & ! {{ }} ( ) if while until for case NAME() {{ }}\n  \
+        "\x1b[1mLanguage\x1b[0m\n  | |& < > >> 2>&1 &> && || ; & ! {{ }} ( ) if while until for case NAME() {{ }}\n  \
          $NAME ${{NAME...}} NAME=( ) $(command) $(( )) (( )) [[ ]] {{a,b}} {{1..9}} * ? [a-z] <<END <<< <(command)\n  \
          Not here: descriptors above 2 for programs, >( ), select, coproc, +( )"
     )?;
