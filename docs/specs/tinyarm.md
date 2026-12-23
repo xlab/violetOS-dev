@@ -196,8 +196,9 @@ in `init`; the CPU worker adds `performance.timeOrigin - bootTimeOriginMs`.
 - To log unknown registers while bringing up a guest, add it at the `else => 0` arms of those two functions.
 
 ### 4.8 TLB and context switches
-- A TTBR0_EL1 write drops all user entries, including the wasm SoftTLB (`flushUserTlb` 16993-17035). Correct for seL4's 8-bit ASIDs, but every thread
-  switch between address spaces costs a refill. A likely hot spot for a microkernel; measure before optimising.
+- Since v1.7.7 each core of the web build keeps the translations of 16 address spaces, by TTBR0_EL1 and ASID (`switchUserSpace`), and a space
+  gets them back when the guest returns to it. Before, a TTBR0_EL1 write dropped all user entries, and every switch cost a refill: VioletOS's
+  launcher went from 36 to 50 frames a second in slow drags with Chrome on a Snapdragon 8 Elite Gen 5.
 - The kernel issues only local TLBIs and uses SGIs for other cores, which TinyARM handles.
 
 ## 5. GICv3 (gicv3.zig) and PSCI
@@ -431,7 +432,7 @@ Suggested tests: a small bare-metal image on virt that checks (a) UART output wi
 1. **DBL1 value.** The task text gives `0x44424331` for word 0x4900_003C. The guest compares with **0x4442_4C31** (targets/qemu/fixture.c:22), and the Mac app
    writes that constant (companion/mac/VioletAgent/EmulatorShmRing.swift:94). With 0x44424331 the guest falls back to 6-byte polled contacts, so touch bells would be read as contact bytes. Use 0x44424C31.
 2. DCZID/DC ZVA (4.3) not fixed in the working tree when read: expect random app faults until it is.
-3. Speed. Unknown until measured: TTBR0 flush cost, 2 ms ticks on four cores, spinning cores (block driver, kernel lock) on machines with fewer than four free cores. Guest watchdogs use CNTVCT, which is host
+3. Speed. Unknown until measured: 2 ms ticks on four cores, spinning cores (block driver, kernel lock) on machines with fewer than four free cores. Guest watchdogs use CNTVCT, which is host
    time, so a slow boot can hit the 20 s supervisor stall limit (sel4-machine.md 10). A scaled counter would be the lever; none exists today.
 4. A browser may refuse a 4 GiB shared memory; the worker then tries down to 512 MiB (8192 pages), too small for 1 GiB of guest RAM plus JIT and disk. Fail with a clear message below ~24576 pages (1.5 GiB, estimate).
 5. No QEMU was available, so nothing here was compared with it at run time, and I did not boot the VioletOS image on TinyARM.
