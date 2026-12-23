@@ -257,6 +257,13 @@ def real_terminals(machine):
     pane.type("one\recho two\r")
     contains(pane.expect(PROMPT, 60), "one\r\necho two\r\n['one']\r\n")
     contains(pane.expect(PROMPT, 10), "\x07two\r\n")
+    pane.type("sleep 2; toybox cat; echo two; cat; echo four\r")
+    pane.expect("\x1b]133;C;")
+    pane.type("one\r\x04three\r\x04")
+    contains(pane.expect(PROMPT, 60), "one\r\nthree\r\none\r\ntwo\r\nthree\r\nfour\r\n")
+    # What a line leaves behind gets no keys.
+    equal(command(pane, "read x < <(python3 -c 'import time; print(1, flush=True); time.sleep(600)'); echo $x"), (0, "1\r\n"))
+    equal(command(pane, "echo here; python3 -c 'print([input()])' <<< there"), (0, "here\r\n['there']\r\n"))
     equal(command(pane, "stty size; stty -echo; stty | tail -1; stty sane; rm /tmp/keys"), (0, "24 80\r\n-echo\r\n"))
     equal(command(pane, "python3 -c 'print(\"a\\nb\")' | cat; python3 -c 'import sys; sys.stdout.write(\"x\" * 5000)' | wc -c"), (0, "a\r\nb\r\n5000\r\n"))
     pane.close()
