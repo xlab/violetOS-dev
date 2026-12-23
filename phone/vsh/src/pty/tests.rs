@@ -236,6 +236,13 @@ fn what_is_typed_is_neither_lost_nor_doubled() {
     let shown = page.shows();
     // Linux may show the end of what is typed later than what the program says to it.
     assert!(shown.contains("all"), "{:?}", &shown[shown.len().saturating_sub(2000)..]);
+    // The same where the terminal says nothing to it.
+    page.run("stty -echo");
+    page.starts("sleep 0.5; ./lines", "\x07");
+    for line in 0..1000 {
+        page.types(&format!("{line:090}\r"));
+    }
+    assert_eq!(page.shows(), "all\r\n");
 }
 
 /// The prompt works, and what is started next gets the keys, though something of a line before goes on.

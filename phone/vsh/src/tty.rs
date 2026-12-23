@@ -568,6 +568,9 @@ impl State {
             if !typed.is_empty() {
                 let count = pty.write_unseen(&typed);
                 self.waiting.extend(&typed[count..]);
+                if count < typed.len() {
+                    pty.wake();
+                }
             }
         } else {
             let typed = pty.take_unread();
