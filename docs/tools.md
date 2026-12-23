@@ -67,7 +67,15 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
 - **Depth**: a function, script, `eval`, `( )` or `$(...)` within itself ends with `too many commands within commands` when 6
   of the 8 MiB of a thread's stack are used, which is after 800 to 1800 levels. Pipelines, `<(...)` and background jobs
   within each other, each of which is a thread more, end after 120. Commands and words may be written 200 deep.
-- **No terminal device.** Programs see pipes, so full-screen programs do not start.
+- **Terminal**: what is started in a pane has a terminal, `/dev/pts/N` and `/dev/tty`, as on Linux: `isatty` is true, raw mode, the
+  size and a new one (SIGWINCH), `^C`, `^\`, `^D`, `^S`. So `vi`, `watch`, Python's console and the interactive `fx` work. `stty` shows and
+  changes it. This needs an image with `/dev/ptmx`; without that a program gets pipes, and full-screen programs do not start.
+  A command that the page runs by itself, for Violet, gets pipes too: nobody types there.
+  - Each program leads a session of its own, as there is no `fg`, `bg` or `^Z`: nothing on the phone can be stopped and go on later.
+    So what a program leaves behind in its own process group ends with it (SIGHUP), unless it was started with `nohup`. A job of the shell itself,
+    `COMMAND &`, goes on.
+  - In a pipeline `/dev/tty` is there for the last program only, as it is the one that asks for keys: a pager, an editor.
+  - When the pane closes, its programs get SIGHUP, and SIGKILL 3 s later if they are still there.
 
 ## fx
 
@@ -91,4 +99,4 @@ What it took to run, beyond building it:
 The changes to VioletOS are on the branch `unix-tools` of [our fork](https://github.com/xlab/VioletOS), which this repository
 pins until [pull request 377](https://github.com/Immortal-Protocols/VioletOS/pull/377) is in VioletOS itself.
 
-Not possible on the phone yet: the interactive `fx` (no terminal device), links (`ln`), and seeing other apps' processes.
+The interactive `fx` needs an image with `/dev/ptmx` too. Not possible on the phone yet: links (`ln`), and seeing other apps' processes.
