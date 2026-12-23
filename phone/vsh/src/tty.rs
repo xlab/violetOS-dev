@@ -61,7 +61,9 @@ struct State {
     raw: bool,
     /// What is typed is not shown: a password.
     hidden: bool,
-    front: Option<Arc<Job>>,
+    front: Option<Front>,
+    /// Lines that have ended, but something of a `< <(...)` in them goes on.
+    left: Vec<Arc<Job>>,
     /// Between the lines: which signals the shell that is typed into has traps for, and those that came for them.
     traps: Trapped,
     kept: Vec<i32>,
@@ -71,16 +73,21 @@ struct State {
     end: bool,
     /// What programs have, from the first one on.
     pty: Option<Arc<Pty>>,
-    /// How many programs of the job in front have it now, and how many commands of the shell read beside them.
-    programs: usize,
-    readers: usize,
     /// It has what was typed.
     given: bool,
     /// The last byte was ^V: the next one is no key.
     literal: bool,
     /// Typed, and there is no room for it yet.
     waiting: VecDeque<u8>,
-    /// What it did before the first of these programs came, and whether a signal ended one of them.
+}
+
+/// The line that runs. All of this is about its own programs and commands: some may outlive it, and then they count no more.
+struct Front {
+    job: Arc<Job>,
+    /// How many programs have the terminal now, and how many commands of the shell read beside them.
+    programs: usize,
+    readers: usize,
+    /// What the terminal did before the first of these programs came, and whether a signal ended one of them.
     before: Option<Modes>,
     broken: bool,
 }
@@ -106,19 +113,16 @@ impl Tty {
             raw: false,
             hidden: false,
             front: None,
+            left: Vec::new(),
             traps: Trapped::default(),
             kept: Vec::new(),
             line: Vec::new(),
             ready: VecDeque::new(),
             end: false,
             pty: None,
-            programs: 0,
-            readers: 0,
             given: false,
             literal: false,
             waiting: VecDeque::new(),
-            before: None,
-            broken: false,
         };
         Tty { pane, outbox, term: term.to_string(), unattended, state: Mutex::new(state), changed: Condvar::new() }
     }
@@ -187,8 +191,8 @@ impl Tty {
         state.resized = true;
         if let Some(pty) = &state.pty {
             let is_new = pty.resize(state.cols, state.rows);
-            if let Some(job) = &state.front {
-                job.has_size(is_new);
+            if let Some(front) = &state.front {
+                front.job.has_size(is_new);
             }
         }
         self.changed.notify_all();
@@ -202,7 +206,7 @@ impl Tty {
 
     pub fn signal(&self, signal: i32) {
         let state = self.lock();
-        match &state.front {
+        match state.front.as_ref().map(|front| &front.job) {
             Some(job) if signal == libc::SIGINT => job.interrupt(),
             Some(job) => job.signal(signal),
             None if signal == libc::SIGINT => {
@@ -218,7 +222,7 @@ impl Tty {
     /// the next one.
     pub fn tell(self: &Arc<Tty>, signal: i32) -> bool {
         let mut state = self.lock();
-        let front = state.front.clone();
+        let front = state.front.as_ref().map(|front| front.job.clone());
         let traps = front.as_ref().map_or(state.traps, |job| job.trapped());
         if traps.handles(signal) {
             match front {
@@ -235,9 +239,8 @@ impl Tty {
     pub fn close(&self) {
         let mut state = self.lock();
         state.closed = true;
-        if let Some(job) = &state.front {
-            job.hang_up();
-        }
+        let left = std::mem::take(&mut state.left);
+        state.front.iter().map(|front| &front.job).chain(&left).for_each(|job| job.hang_up());
         if let Some(pty) = &state.pty {
             pty.wake();
         }
@@ -252,7 +255,7 @@ impl Tty {
         if state.closed {
             job.signal(libc::SIGKILL);
         }
-        state.front = Some(job.clone());
+        state.front = Some(Front { job: job.clone(), programs: 0, readers: 0, before: None, broken: false });
         state.kept.drain(..).for_each(|signal| job.tell(signal, false));
         state.uncooked_to_cooked();
     }
@@ -260,10 +263,18 @@ impl Tty {
     /// The shell reads again: what the command left unread was typed for it.
     pub fn end(&self) {
         let mut state = self.lock();
-        if let Some(job) = state.front.take() {
+        state.left.retain(|job| job.is_busy());
+        if let Some(Front { job, .. }) = state.front.take() {
             state.traps = job.trapped();
+            job.line_is_over();
+            if job.is_busy() {
+                state.left.push(job);
+            }
         }
-        state.raw = false;
+        (state.raw, state.hidden) = (false, false);
+        // Also from a program that goes on.
+        state.hand_over();
+        self.changed.notify_all();
         state.end = false;
         let unread: Vec<u8> = state.ready.drain(..).map(|byte| if byte == b'\n' { b'\r' } else { byte }).collect();
         let line = std::mem::take(&mut state.line);
@@ -335,18 +346,17 @@ impl Tty {
     }
 
     /// For a program of `job` that is about to start.
-    pub fn lend(self: &Arc<Tty>, job: &Job) -> Option<Loan> {
+    pub fn lend(self: &Arc<Tty>, job: &Arc<Job>) -> Option<Loan> {
         let pty = self.terminal()?;
         let mut state = self.lock();
-        let in_front = state.has_in_front(job);
-        if in_front {
-            if state.programs == 0 {
-                state.before = Some(pty.modes());
-            }
-            state.programs += 1;
+        let front = state.front_of(job);
+        let in_front = front.is_some();
+        if let Some(front) = front {
+            front.before.get_or_insert_with(|| pty.modes());
+            front.programs += 1;
             state.hand_over();
         }
-        Some(Loan { tty: self.clone(), pty, in_front })
+        Some(Loan { tty: self.clone(), pty, job: job.clone(), in_front })
     }
 
     /// What programs write goes to the page as it is, until the pane closes.
@@ -372,20 +382,21 @@ impl Tty {
     // ---------------------------------------------------------------- commands
 
     /// A command of the shell in `job` reads what is typed from now on: no program gets that until this is dropped.
-    pub fn reading(self: &Arc<Tty>, job: &Job) -> Option<Reading> {
+    pub fn reading(self: &Arc<Tty>, job: &Arc<Job>) -> Option<Reading> {
         let mut state = self.lock();
-        if !state.has_in_front(job) {
-            return None;
-        }
-        state.readers += 1;
+        state.front_of(job)?.readers += 1;
         state.hand_over();
-        Some(Reading(self.clone()))
+        Some(Reading(self.clone(), job.clone()))
     }
 
-    /// At most one cooked line, as a tty gives it; 0 at ^D. Err when `stop` says so, or at `until`.
-    pub fn read(&self, out: &mut [u8], until: Option<Instant>, stop: impl Fn() -> bool) -> io::Result<usize> {
+    /// At most one cooked line, as a tty gives it; 0 at ^D, and for what is left of a line that has ended. Err when `stop`
+    /// says so, or at `until`.
+    pub fn read(&self, out: &mut [u8], job: &Job, until: Option<Instant>, stop: impl Fn() -> bool) -> io::Result<usize> {
         let mut state = self.lock();
         loop {
+            if job.is_over() {
+                return Ok(0);
+            }
             if !state.ready.is_empty() {
                 let line = state.ready.iter().position(|&byte| byte == b'\n').map_or(state.ready.len(), |at| at + 1);
                 let count = line.min(out.len());
@@ -447,7 +458,7 @@ impl Tty {
 
     /// After a program of `job` that a signal ended: it had no chance to tidy up.
     pub fn reset_modes(&self, job: &Job) {
-        let in_front = self.lock().has_in_front(job);
+        let in_front = self.lock().front_of(job).is_some();
         if in_front && !self.unattended {
             let _ = self.write(RESET_MODES.as_bytes(), None);
         }
@@ -472,6 +483,7 @@ impl Tty {
 pub struct Loan {
     tty: Arc<Tty>,
     pub pty: Arc<Pty>,
+    job: Arc<Job>,
     /// It is of the job in front: it gets what is typed, and may have the terminal for its own.
     pub in_front: bool,
 }
@@ -479,7 +491,9 @@ pub struct Loan {
 impl Loan {
     /// A signal ended the program: it had no chance to tidy up.
     pub fn is_broken(&self) {
-        self.tty.lock().broken |= self.in_front;
+        if let Some(front) = self.tty.lock().front_of(&self.job) {
+            front.broken = true;
+        }
     }
 }
 
@@ -487,28 +501,35 @@ impl Drop for Loan {
     /// All that the program wrote is shown then, and what it did not read is the shell's again.
     fn drop(&mut self) {
         let mut state = self.tty.lock();
-        state.programs -= self.in_front as usize;
+        let mut broken = None;
+        if let Some(front) = state.front_of(&self.job).filter(|_| self.in_front) {
+            front.programs -= 1;
+            // As bash does it: what a program leaves that ends by itself stays, as after `stty`.
+            if front.programs == 0 {
+                broken = front.before.take().filter(|_| std::mem::take(&mut front.broken));
+            }
+        }
         state.hand_over();
-        // As bash does it: what a program leaves that ends by itself stays, as after `stty`.
-        let is_broken = state.programs == 0 && std::mem::take(&mut state.broken);
-        if let Some(before) = state.before.filter(|_| is_broken) {
-            self.pty.set_modes(&before);
+        if let Some(before) = &broken {
+            self.pty.set_modes(before);
         }
         drop(state);
         self.pty.drain();
-        if is_broken {
+        if broken.is_some() {
             let _ = self.tty.write(RESET_MODES.as_bytes(), None);
         }
     }
 }
 
 /// See `Tty::reading`.
-pub struct Reading(Arc<Tty>);
+pub struct Reading(Arc<Tty>, Arc<Job>);
 
 impl Drop for Reading {
     fn drop(&mut self) {
         let mut state = self.0.lock();
-        state.readers -= 1;
+        if let Some(front) = state.front_of(&self.1) {
+            front.readers -= 1;
+        }
         state.hand_over();
     }
 }
@@ -526,13 +547,14 @@ fn with_returns(bytes: &[u8], mut last: u8) -> Vec<u8> {
 }
 
 impl State {
-    fn has_in_front(&self, job: &Job) -> bool {
-        self.front.as_ref().is_some_and(|front| std::ptr::eq(&**front, job.root()))
+    /// None: the job is in the background, or was in a line that has ended.
+    fn front_of(&mut self, job: &Job) -> Option<&mut Front> {
+        self.front.as_mut().filter(|front| std::ptr::eq(&*front.job, job.root()))
     }
 
     /// What was typed and not read goes to the program in front, or comes back from there.
     fn hand_over(&mut self) {
-        let given = self.programs > 0 && self.readers == 0 && !self.raw;
+        let given = !self.raw && self.front.as_ref().is_some_and(|front| front.programs > 0 && front.readers == 0);
         let Some(pty) = self.pty.clone().filter(|_| given != self.given) else { return };
         self.given = given;
         self.literal = false;
@@ -586,7 +608,7 @@ impl State {
             if modes.has(libc::ECHO) {
                 if modes.has(libc::ECHOCTL) { show(byte, echo) } else { echo.push(byte) }
             }
-            if let Some(job) = &self.front {
+            if let Some(Front { job, .. }) = &self.front {
                 if signal == libc::SIGINT { job.interrupt() } else { job.signal(libc::SIGQUIT) }
             }
         }
@@ -616,7 +638,7 @@ impl State {
                 echo.extend_from_slice(if byte == 3 { b"^C" } else { b"^\\" });
                 self.line.clear();
                 self.ready.clear();
-                if let Some(job) = &self.front {
+                if let Some(Front { job, .. }) = &self.front {
                     if byte == 3 { job.interrupt() } else { job.signal(libc::SIGQUIT) }
                 }
             }
@@ -738,7 +760,7 @@ mod tests {
 
     fn line(tty: &Tty) -> String {
         let mut buffer = [0; 100];
-        let count = tty.read(&mut buffer, None, || true).unwrap();
+        let count = tty.read(&mut buffer, &Job::new(), None, || true).unwrap();
         String::from_utf8(buffer[..count].to_vec()).unwrap()
     }
 
@@ -751,7 +773,7 @@ mod tests {
         tty.typed(b"second\rthird");
         assert_eq!(line(&tty), "ac one \n");
         assert_eq!(line(&tty), "second\n");
-        assert!(tty.read(&mut [0; 9], None, || true).is_err(), "a line not ended yet is not readable");
+        assert!(tty.read(&mut [0; 9], &Job::new(), None, || true).is_err(), "a line not ended yet is not readable");
         tty.typed(b"\x04");
         assert_eq!(line(&tty), "third");
         tty.typed(b"\x04");
@@ -787,7 +809,7 @@ mod tests {
         tty.typed(b"yes\rno\x03");
         assert!(job.is_cancelled());
         assert_eq!(shown(&outbox), "yes\r\nno^C");
-        assert!(tty.read(&mut [0; 9], None, || job.is_cancelled()).is_err());
+        assert!(tty.read(&mut [0; 9], &Job::new(), None, || job.is_cancelled()).is_err());
     }
 
     #[test]
@@ -859,7 +881,7 @@ mod tests {
         tty.close();
         assert!(job.is_cancelled());
         assert!(tty.write(b"x", None).is_err());
-        assert_eq!(tty.read(&mut [0; 4], None, || false).unwrap(), 0);
+        assert_eq!(tty.read(&mut [0; 4], &Job::new(), None, || false).unwrap(), 0);
         assert!(matches!(tty.keys(None), Keys::Closed));
     }
 }

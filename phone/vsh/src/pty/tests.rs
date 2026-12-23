@@ -1,7 +1,7 @@
 //! Real programs in a pane, which find a terminal of the system there.
 
 use crate::frame::*;
-use crate::link::tests::Page;
+use crate::link::tests::{PROMPT, Page};
 use crate::testing::folder;
 use crate::tty::RESET_MODES;
 use std::os::unix::fs::PermissionsExt;
@@ -236,6 +236,55 @@ fn what_is_typed_is_neither_lost_nor_doubled() {
     let shown = page.shows();
     // Linux may show the end of what is typed later than what the program says to it.
     assert!(shown.contains("all"), "{:?}", &shown[shown.len().saturating_sub(2000)..]);
+}
+
+/// The prompt works, and what is started next gets the keys, though something of a line before goes on.
+#[test]
+fn what_is_left_of_a_line_gets_no_keys() {
+    let (mut page, folder) = pane("pty-left", &[
+        ("on", "open('pids', 'a').write('%d\\n' % os.getpid())\nprint('one', flush=True)\nwhile True: time.sleep(9)"),
+        ("line", "say('<%s>' % input())"),
+        ("keys", KEYS),
+    ]);
+    for (line, shows) in [
+        ("read x < <(./on); echo $x", "one\r\n"),
+        ("exec 3< <(./on); read x <&3; echo $x", "one\r\n"),
+        ("while read x; do echo $x; break; done < <(./on)", "one\r\n"),
+        ("read x < <(./on | cat); echo $x", "one\r\n"),
+        // The commands of the shell as well.
+        ("read x < <(echo two; read y; echo $y); echo $x", "two\r\n"),
+        ("read x < <(echo two; read -s y); echo $x", "two\r\n"),
+        ("read x < <(echo two; sleep 0.3; ./line 2> /dev/null); echo $x; sleep 0.1", "two\r\n"),
+    ] {
+        assert_eq!(page.run(line), shows, "{line}");
+        assert_eq!(page.run("echo here"), "here\r\n", "{line}");
+        page.starts("./keys", "on.");
+        for key in ["a", "\x03"] {
+            page.types(key);
+            assert_eq!(page.until(1, "."), format!("b'{}'.", key.escape_default().to_string().replace("\\u{3}", "\\x03")), "{line}");
+        }
+        page.types("q");
+        page.shows();
+        page.starts("read z; echo \"<$z>\"", "\x07");
+        page.types("b\r");
+        assert_eq!(page.shows(), "b\r\n<b>\r\n", "{line}");
+        page.starts("sleep 60", "\x07");
+        page.types("\x03");
+        assert_eq!(page.shows(), "^C\r\n", "{line}");
+        page.types("no\x03");
+        page.until(1, PROMPT);
+    }
+    // Typed ahead of the end of such a line: it is for the next one.
+    page.starts("read x < <(./on); sleep 0.5", "\x07");
+    page.types("echo a\recho");
+    assert_eq!(page.shows(), "echo a\r\necho\r\n");
+    assert_eq!(page.shows(), "a\r\n");
+    assert_eq!(page.run(" b"), "b\r\n");
+    let left = || std::fs::read_to_string(folder.join("pids")).unwrap().lines().map(|pid| pid.parse().unwrap()).filter(|&pid| runs(pid)).count();
+    assert_eq!(left(), 5);
+    page.send(CLOSE, 1, &[]);
+    page.next(EXIT, 1);
+    assert!(soon(|| left() == 0), "they end with the pane");
 }
 
 #[test]

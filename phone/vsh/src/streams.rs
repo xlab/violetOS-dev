@@ -242,7 +242,7 @@ impl Read for Reader {
                 if self.reading.is_none() {
                     self.reading = tty.reading(&self.job);
                 }
-                tty.read(buffer, self.until, || self.job.is_cancelled())
+                tty.read(buffer, &self.job, self.until, || self.job.is_cancelled())
             }
         }
     }

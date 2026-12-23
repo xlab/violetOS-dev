@@ -123,9 +123,11 @@ impl Shell {
 
     fn start(&self, name: &str, called: Option<&str>, path: &Path, mut arguments: Vec<String>, io: &Streams) -> std::io::Result<i32> {
         let shows = |to: &Output| matches!(to, Output::Tty(_));
+        // What starts after its line has ended is not for the one who types now.
+        let from = if matches!(io.input, Input::Tty(_)) && io.job.is_over() { Input::Empty } else { io.input.clone() };
         // Until the program has ended.
-        let loan = if matches!(io.input, Input::Tty(_)) || shows(&io.out) || shows(&io.err) { self.tty.lend(&io.job) } else { None };
-        let console = loan.is_none() && arguments.is_empty() && name.ends_with("python3") && matches!(io.input, Input::Tty(_));
+        let loan = if matches!(from, Input::Tty(_)) || shows(&io.out) || shows(&io.err) { self.tty.lend(&io.job) } else { None };
+        let console = loan.is_none() && arguments.is_empty() && name.ends_with("python3") && matches!(from, Input::Tty(_));
         if console {
             // Its input is a pipe, so it would not greet or prompt by itself.
             arguments = vec!["-i".into(), "-u".into()];
@@ -137,7 +139,7 @@ impl Shell {
             command.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string());
         }
         let mut typing = None;
-        let input = match &io.input {
+        let input = match &from {
             Input::Tty(_) if loan.is_some() => None,
             Input::Empty => Some(File::open("/dev/null")?),
             Input::File(file) => Some(file.try_clone()?),
@@ -396,8 +398,8 @@ impl Typing {
             move || pipe.mind(&name, &tty, &job)
         })?;
         let feeder = beside({
-            let (tty, pipe) = (tty.clone(), pipe.clone());
-            move || pipe.feed(&tty)
+            let (tty, pipe, job) = (tty.clone(), pipe.clone(), job.clone());
+            move || pipe.feed(&tty, &job)
         });
         if feeder.is_err() {
             pipe.ended.store(true, SeqCst);
@@ -428,10 +430,10 @@ impl StdinPipe {
     }
 
     /// Returns what could not be written before the program ended.
-    fn feed(&self, tty: &Tty) -> Vec<u8> {
+    fn feed(&self, tty: &Tty, job: &Job) -> Vec<u8> {
         let mut buffer = [0; 4096];
         loop {
-            let Ok(count @ 1..) = tty.read(&mut buffer, None, || self.has_ended()) else {
+            let Ok(count @ 1..) = tty.read(&mut buffer, job, None, || self.has_ended()) else {
                 *self.writer.lock().unwrap() = None;
                 return Vec::new();
             };

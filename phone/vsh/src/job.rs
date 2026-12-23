@@ -43,6 +43,8 @@ pub struct Job {
     busy: AtomicIsize,
     /// The terminal is for a program after this one in the pipeline.
     leaves_terminal: AtomicBool,
+    /// Its line has ended. What is left of it does not read what is typed.
+    over: AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -199,6 +201,7 @@ impl Job {
             heard: signals::heard().into(),
             busy: 0.into(),
             leaves_terminal: false.into(),
+            over: false.into(),
             state: Mutex::default(),
             changed: Condvar::new(),
         }
@@ -247,6 +250,14 @@ impl Job {
 
     pub fn leaves_terminal(&self) -> bool {
         self.leaves_terminal.load(SeqCst) || self.outer.as_ref().is_some_and(|outer| outer.leaves_terminal())
+    }
+
+    pub fn line_is_over(&self) {
+        self.over.store(true, SeqCst);
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.root().over.load(SeqCst)
     }
 
     pub fn known(self: &Arc<Job>, tty: &Arc<Tty>) -> Known {
