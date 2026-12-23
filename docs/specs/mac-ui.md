@@ -4,7 +4,7 @@
 
 - **Source used.** Everything comes from `companion/mac/VioletAgent/`, abbreviated `MAC/` below, in VioletOS at commit 0b23070 (branch `codex/dead-west-121`).
 - **This is the exact build that is installed.** VERIFIED: the installed `/Applications/Violet Agent.app/Contents/Info.plist` says `VioletSourceCommit = 0b23070dde723306ecc7a61859d184f710fab2d7`, version 1.4.12 (31). That is the same commit.
-- **Upstream `main` is different.** The checkout in `VioletOS/`, at 3ffe268b, has an older UI. VERIFIED by diff and grep:
+- **Upstream `main` is different.** At 3ffe268b, then the checkout in `VioletOS/`, it has an older UI. VERIFIED by diff and grep:
   - It has no `GamesPage.swift` and no `ExternalWorkspace.swift`. So it has no Games, no "Hide chat", no "Quick start", no "Show source" and no "VioletOS source is ready".
   - It has no "Shop" and no "Have a Violet?" banner.
   - Its sidebar says "Your apps", not "Apps".

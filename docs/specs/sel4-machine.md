@@ -7,7 +7,7 @@ Nothing here was tested by booting the image; it is all from reading sources and
 
 Path short names used below:
 - `P/` = VioletOS at commit 0b23070 (branch `codex/dead-west-121`), matches the prebuilt image; preferred
-- `U/` = `VioletOS/` (upstream `main`, 3ffe268b)
+- `U/` = `VioletOS/` as it was then (upstream `main`, 3ffe268b)
 - `T/` = `vendor/tinyarm/src/tinyarm/`
 - `K:0x..` = offset in the kernel image (file offset 0x1000+x; VA 0xffffffffc0000000+x; PA 0x40000000+x)
 - PA = guest physical, VA = guest virtual. All words are little-endian u32 unless stated.

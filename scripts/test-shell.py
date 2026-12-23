@@ -111,14 +111,8 @@ def programs(machine):
 
 
 def from_python(machine, command):
-    """What python3 gets from a command that it starts. VioletOS up to v1-3ffe268b closes an app in the background to
-    make room for a program of the shell, but not for a program of that. So others make room first, and python3 takes it
-    when they end, before VioletOS has filled it again."""
-    script = ("import os, time; end = time.time() + 20\n"
-              f"while (status := os.system(\"{command}\")) == -1 and time.time() < end: time.sleep(0.05)\n"
-              "os._exit(status >> 8)")
-    others = "".join(f"python3 -c 'import time; time.sleep({seconds})' & " for seconds in (3, 5, 7))
-    return run(machine, f"{others} python3 -c '{script}'; status=$?; kill %1 %2 %3 2> /dev/null; wait; exit $status")
+    """What python3 gets from a command that it starts: VioletOS makes room for that process too."""
+    return run(machine, f"python3 -c 'import os; os._exit(os.system(\"{command}\") >> 8)'")
 
 
 @step

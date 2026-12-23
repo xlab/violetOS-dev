@@ -57,8 +57,7 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
   address is chosen beyond the phone ([network.md](network.md)).
 - **Files**: `/data/vsh` is home and stays. `/tmp` does not. Programs run from `/apps`, `/bin` and `/tmp`, not from `/data`.
 - **Processes**: twelve for the whole phone, and VioletOS fills eleven with apps it starts in advance. These make room for
-  a program that the shell starts. In the pinned VioletOS they do not for a program started by that one, which then gets
-  `EAGAIN`; a branch changes this (below).
+  any program that starts. When all twelve are in use, the next one gets `EAGAIN`.
 - **Scripts, subshells and background jobs** are threads of the shell that runs them, not processes. `$$` of a script or
   pane and `$!` of anything but a single program are therefore numbers from 1,000,000,000 on, which only `kill` and
   `wait` of the same app know: the first stands for that script or pane alone, the second for the whole job. `$BASHPID` is such a
@@ -89,7 +88,7 @@ What it took to run, beyond building it:
 | Runs commands with the login shell, which must be bash, zsh or sh, and first asks it for its functions, aliases and options | `/etc/passwd`, `/bin/bash`, and a shell that speaks bash: *this repository* |
 | Refuses pages at addresses that are not public | One line less in its list, 198.18.0.0/15: `phone/tools/fx/stand-in-addresses.patch` |
 
-The changes to VioletOS are on its branch `open-runtime-linux-programs`, not yet in the commit this repository pins. With
-the pinned one `fx ask` answers, but its shell tool does not work.
+The changes to VioletOS are on the branch `unix-tools` of [our fork](https://github.com/xlab/VioletOS), which this repository
+pins until [pull request 377](https://github.com/Immortal-Protocols/VioletOS/pull/377) is in VioletOS itself.
 
 Not possible on the phone yet: the interactive `fx` (no terminal device), links (`ln`), and seeing other apps' processes.

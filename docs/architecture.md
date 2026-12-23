@@ -66,7 +66,7 @@ site's data erases the phone. A phone that cannot open its disk never starts, so
 
 | Path | Project | Pinned to |
 | --- | --- | --- |
-| `VioletOS` | [VioletOS](https://github.com/Immortal-Protocols/VioletOS), the operating system | a commit of `main` |
+| `VioletOS` | [VioletOS](https://github.com/Immortal-Protocols/VioletOS), the operating system | a commit of [our fork](https://github.com/xlab/VioletOS), branch `unix-tools` |
 | `vendor/tinyarm` | [TinyARM](https://trylle.com/xlab/tinyarm), the emulator, in Zig | a release tag |
 | `vendor/wraithterm` | [WraithTerm](https://wraithterm.com), the terminal, on Ghostty's engine | a release tag of the VibeDuo fork |
 
