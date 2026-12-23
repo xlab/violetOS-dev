@@ -1,5 +1,6 @@
 import {Contrast, Moon, Sun, type LucideIcon} from 'lucide-react';
 import {useEffect, useState, type ReactNode} from 'react';
+import {version} from '../../../package.json';
 import {useMachine, useMachineState} from '../../machine/use-machine';
 import {manifestUrl} from '../../vm/packs';
 import {REPOSITORY} from '../agent/prompts';
@@ -112,6 +113,7 @@ function About() {
   return (
     <>
       <dl className="app-facts">
+        <Fact name="VioletOS.dev" value={`v${version}`} />
         <Fact name="VioletOS" value={pack && [pack.os?.version, pack.os?.commit?.slice(0, 8)].filter(Boolean).join(' · ')} />
         <Fact name="TinyARM" value={vm && [vm.commit, WHAT_TINYARM_IS].filter(Boolean).join(', ')} />
         <Fact name="Fonts" value="Nunito and JetBrains Mono, SIL Open Font License 1.1" />

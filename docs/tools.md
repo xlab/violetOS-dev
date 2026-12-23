@@ -108,7 +108,7 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
 `bash` in a pane starts GNU bash, with line editing, completion and job control: `^Z`, `jobs`, `bg`, `fg`. `exit` or `^D` leads back. The pane's own
 shell, `/bin/bash` and `/bin/sh` stay the phone's, because GNU bash has its price:
 
-| In ms, with TinyARM built for a Mac, not for the page | GNU bash | The phone's shell |
+| In ms, with TinyARM v1.7.2 built for a Mac, not for the page | GNU bash | The phone's shell |
 | --- | --- | --- |
 | `( : )`, `$(:)` | 50 to 60 | 4 |
 | Pipeline of three built-in commands | 140 | 17 |

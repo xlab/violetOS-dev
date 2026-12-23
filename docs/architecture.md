@@ -17,7 +17,7 @@ connections, forward the phone's network traffic.
 │            └──── shared WebAssembly memory ────┤ = the phone's RAM  │       │
 │                                                │                    │       │
 │  4 CPU workers: TinyARM (Wasm) translates the phone's AArch64 code  │       │
-│   to WebAssembly while it runs; GICv3, timers, UARTs, virtio        │       │
+│   to WebAssembly while it runs; GICv3, timers, UART, virtio         │       │
 │            │                                                        │       │
 │            └── the phone's disk ──► OPFS, the browser's file store  │       │
 └────────────┬────────────────────────────────────────────────────────┼───────┘
@@ -29,7 +29,7 @@ connections, forward the phone's network traffic.
 ## The phone
 
 [TinyARM](https://trylle.com/xlab/tinyarm), the fastest and most correct AArch64 WebAssembly JIT emulator, runs the phone.
-The machine is QEMU's `virt` board as TinyARM implements it: four Cortex-A53 cores, 1 GiB of RAM, a GICv3, two UARTs, a
+The machine is QEMU's `virt` board as TinyARM implements it: four Cortex-A53 cores, 1 GiB of RAM, a GICv3, a UART, a
 clock and virtio disks. The operating system is VioletOS's own emulator target, built from its sources with one program
 added. [kernel.md](kernel.md) describes both.
 
@@ -52,7 +52,7 @@ wall clock and all network sockets are rings and words at fixed physical address
 ## The shell
 
 VioletOS has no terminal app and no shell. `phone/vsh`, one static Rust program, is both: line editing, completion, pipes, jobs
-and some sixty commands. What it starts in a pane runs on a pseudo-terminal of VioletOS. It is added to the image as `/apps/vsh/main`, and
+and over a hundred commands. What it starts in a pane runs on a pseudo-terminal of VioletOS. It is added to the image as `/apps/vsh/main`, and
 answers as `/bin/sh` and `/bin/bash` to programs that start one. GNU bash is a program beside it ([tools.md](tools.md)). The page starts it, and it dials `shell.violet:7681`, a
 name that only the page's relay answers. That one connection carries every pane.
 

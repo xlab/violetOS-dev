@@ -331,7 +331,7 @@ The Mac app's own watchdog (45 s of host time to "started /apps/home" plus frame
 Knobs, in order of usefulness:
 1. **Slow the guest counter.** CNTVCT = base + host_elapsed * 62.5 MHz / k, with CNTFRQ still reading 62,500,000. Change k only by re-basing, so the counter stays monotonic. Suggested: k = 8..16 until `home: shown`, then ramp to 1. It also divides the tick interrupt load by k. Cost: guest time of day, animations and audio run k times slow while k > 1.
 2. Keep the disk and packages images in shared memory.
-3. Snapshot after `home: shown` and ship or cache it (TinyARM has SMP snapshot code, `T/snapshot.zig`, `T/smp.zig:554-590`; the README still says single-core only; the browser path is not checked).
+3. Snapshot after `home: shown` and ship or cache it (TinyARM has snapshots of machines with several cores, but none of `virt`: `docs/GUIDE.md` and `docs/VIRT.md` there).
 4. PA 0x49000000 w0 = 0 keeps the SoC watchdog off; report word 5 = 0 keeps 20 s.
 There is no guest-side setting for the 20 s limit, and the supervisor is inside the signed root image, so it cannot be patched without re-signing.
 
