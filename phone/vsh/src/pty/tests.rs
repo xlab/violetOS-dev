@@ -278,9 +278,11 @@ fn a_program_in_front_does_not_stop() {
         assert_eq!(page.run(line), shows, "{line}");
     }
     // What is in the background stays as it is.
-    page.run("./stops > shown & sleep 0.3");
+    page.run("./stops > shown & until grep -q on shown; do sleep 0.1; done; sleep 0.3");
     assert!(page.run("jobs").contains("running"));
-    assert_eq!(page.run("cat shown; kill -CONT $!; wait $!; cat shown; echo"), "on.on.and on.\r\n");
+    // More than once: it may come to its stop only now.
+    let goes_on = "while kill -CONT $!; do sleep 0.1; done 2> /dev/null; wait $!";
+    assert_eq!(page.run(&format!("cat shown; {goes_on}; cat shown; echo")), "on.on.and on.\r\n");
 }
 
 /// GNU bash, or another shell with job control, has that in a pane.
