@@ -252,6 +252,66 @@ sys.exit(7)
     assert_eq!(page.run("echo $?"), "131\r\n");
 }
 
+/// ^Z does not hold up a pane, whose shell could not continue a program, and is no end of it. Nor is another stop.
+#[test]
+fn a_program_in_front_does_not_stop() {
+    let (mut page, _) = pane("pty-stops", &[
+        ("line", "say('on.')\nsay('<%s>' % input())"),
+        ("stops", "say('on.')\nos.kill(os.getpid(), signal.SIGSTOP)\nsay('and on.')"),
+        ("group", "pid = os.fork()\nif pid: os.waitpid(pid, 0)\nelse:\n os.kill(0, signal.SIGSTOP)\n say('and on.')"),
+    ]);
+    for line in ["./line", "./line | cat", "(./line)", "sh -c ./line", "/bin/bash -c './line; :'"] {
+        // macOS takes the terminal away for good when that shell ends.
+        if cfg!(target_os = "macos") && line.contains("bash") {
+            continue;
+        }
+        page.starts(line, "on.");
+        page.types("\x1a");
+        page.until(1, "^Z");
+        page.types("a\r");
+        assert_eq!(page.shows(), "a\r\n<a>\r\n", "{line}");
+    }
+    page.starts("sleep 0.3; echo $?", "\x07");
+    page.types("\x1a");
+    assert!(page.shows().ends_with("0\r\n"));
+    for (line, shows) in [("./stops; echo $?", "on.and on.0\r\n"), ("./stops | cat; ./group", "on.and on.and on.\r\n")] {
+        assert_eq!(page.run(line), shows, "{line}");
+    }
+    // What is in the background stays as it is.
+    page.run("./stops > shown & sleep 0.3");
+    assert!(page.run("jobs").contains("running"));
+    assert_eq!(page.run("cat shown; kill -CONT $!; wait $!; cat shown; echo"), "on.on.and on.\r\n");
+}
+
+/// GNU bash, or another shell with job control, has that in a pane.
+#[test]
+fn a_shell_in_a_pane_stops_and_continues_its_jobs() {
+    let (mut page, _) = pane("pty-jobs", &[("line", "say('on.')\nsay('<%s>.' % input())\ntime.sleep(60)")]);
+    page.starts("PS1='% ' bash --norc -i; echo $?", "% ");
+    for (keys, shows, last) in [
+        ("./line\r", "", "on."),
+        ("\x1a", "Stopped", "% "),
+        ("jobs\r", "Stopped", "% "),
+        ("fg\r", "", "./line\r\n"),
+        ("a\r", "", "<a>."),
+        ("\x1a", "Stopped", "% "),
+        ("bg\r", "./line &", "% "),
+        ("jobs\r", "Running", "% "),
+        ("fg\r", "", "./line\r\n"),
+        ("\x03", "^C", "% "),
+        ("echo $?\r", "130\r\n", "% "),
+        // The whole shell: the one of the pane lets it go on.
+        ("suspend\r", "", "% "),
+        ("echo on\r", "on\r\n", "% "),
+        ("exit 7\r", "exit\r\n", "7\r\n"),
+    ] {
+        page.types(keys);
+        let shown = page.until(1, last);
+        assert!(shown.contains(shows), "{keys:?}: {shown:?}");
+    }
+    page.until(1, PROMPT);
+}
+
 #[test]
 fn what_is_typed_is_neither_lost_nor_doubled() {
     let (mut page, _) = pane("pty-typed", &[

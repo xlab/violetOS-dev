@@ -462,10 +462,13 @@ impl Tty {
         Ok(())
     }
 
+    pub fn is_in_front(&self, job: &Job) -> bool {
+        self.lock().front_of(job).is_some()
+    }
+
     /// After a program of `job` that a signal ended: it had no chance to tidy up.
     pub fn reset_modes(&self, job: &Job) {
-        let in_front = self.lock().front_of(job).is_some();
-        if in_front && !self.unattended {
+        if self.is_in_front(job) && !self.unattended {
             let _ = self.write(RESET_MODES.as_bytes(), None);
         }
     }

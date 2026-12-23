@@ -207,7 +207,14 @@ impl Shell {
             None => self.is_more_than_a_program(io),
         }
 
-        let status = wait(pid);
+        // Nobody could tell one in front to go on: its line has not ended, so there is no prompt. A shell that is a program
+        // itself may have stopped with what it runs, and whoever runs that sees to it.
+        let goes_on = || match &loan {
+            _ if signals::is_on() || !self.tty.is_in_front(&io.job) => {}
+            Some(loan) => loan.pty.signal(pid, libc::SIGCONT),
+            None => drop(signals::kill(pid, libc::SIGCONT)),
+        };
+        let status = wait(pid, goes_on);
         // Only what came while it ran can be something that it took.
         let keys = |job: &Job| (signals::interrupts(), if signals::is_on() { 0 } else { job.keys() });
         let taken = keys(&io.job);
@@ -302,16 +309,21 @@ fn in_folder<T>(folder: &str, spawn: impl FnOnce() -> std::io::Result<T>) -> std
     started
 }
 
-/// Until a program has ended.
-fn wait(pid: i32) -> std::io::Result<ExitStatus> {
+/// Until a program has ended. `stopped` is told when it only has stopped.
+fn wait(pid: i32, stopped: impl Fn()) -> std::io::Result<ExitStatus> {
     let mut status = 0;
-    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != ErrorKind::Interrupted {
-            return Err(error);
+    loop {
+        if unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != ErrorKind::Interrupted {
+                return Err(error);
+            }
+        } else if libc::WIFSTOPPED(status) {
+            stopped();
+        } else {
+            return Ok(ExitStatus::from_raw(status));
         }
     }
-    Ok(ExitStatus::from_raw(status))
 }
 
 /// A thread beside a program. The system's own error would read as one about the program.
