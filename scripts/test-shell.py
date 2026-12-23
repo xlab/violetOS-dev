@@ -156,8 +156,7 @@ def typing(machine):
     pane.expect(PROMPT)
     pane.resize(40, 10)
     pane.expect(PROMPT)
-    contains(command(pane, "env | grep -E 'COL|TERM'; python3 -c 'import os; print(os.environ[\"COLUMNS\"], os.environ[\"LINES\"])'")[1],
-             "=xterm-256color", "40 10")
+    contains(command(pane, "env | grep TERM; python3 -c 'import shutil; print(*shutil.get_terminal_size())'")[1], "=xterm-256color", "=truecolor", "40 10")
     pane.type("\x04")
     if not pane.wait(lambda pane: pane.status is not None, 10):
         raise AssertionError("^D did not end the pane")
@@ -206,8 +205,50 @@ def terminal_modes(machine):
     pane.type("python3 -c 'import os; print(\"\\33[?1049h\\33[?25lon\", flush=True); print([input()]); os.kill(os.getpid(), 9)'\r")
     pane.expect("on\r\n", 60)
     pane.type("ha\x0clf\r")
-    pane.expect("ha\x1b[H\x1b[2Jhalf\r\n['half']\r\n")
+    pane.expect("\x1b[H\x1b[2J")
+    pane.expect("lf\r\n['half']\r\n")
     contains(pane.expect(PROMPT), "\x1b[?1049l", "\x1b[?25h", "closed by the phone", "\x1b]133;D;137\x07")
+    pane.close()
+
+
+# The phone's python3 has no termios: stty does that.
+KEYS = """import os, signal
+signal.signal(signal.SIGWINCH, lambda *_: print(*os.get_terminal_size(), end='.', flush=True))
+print(os.ttyname(0), os.ttyname(os.open('/dev/tty', os.O_RDWR)), end='.', flush=True)
+while (keys := os.read(0, 99)) != b'q':
+    print(keys, end='.', flush=True)
+"""
+
+
+@step
+def real_terminals(machine):
+    """What programs find in a pane where the phone has /dev/ptmx. Else they have pipes, which the other steps try."""
+    pane = session(machine)
+    if command(pane, "python3 -c 'import os; print(os.isatty(0), os.isatty(1), os.isatty(2))'")[1] != "True True True\r\n":
+        machine.note("programs have no terminal")
+        return pane.close()
+    name = command(pane, "tty")[1].strip()
+    contains(name, "/dev/pts/")
+    command(pane, "cat > /tmp/keys << 'END'\r" + KEYS.replace("\n", "\r") + "END")
+    pane.type("stty raw -echo; python3 /tmp/keys; echo $?; stty sane\r")
+    pane.expect(f"{name} /dev/tty.", 60)
+    for keys in ("a", "\x1b[A", "\x03", "\r", "\x1b[1;1R"):
+        pane.type(keys)
+        pane.expect(f"{keys.encode()}.", 10)
+    for cols, rows in ((100, 30), (100, 30), (80, 24)):
+        pane.resize(cols, rows)
+        pane.expect(f"{cols} {rows}.", 10)
+    pane.type("q")
+    pane.expect("0\r\n", 10)
+    pane.expect(PROMPT)
+    # Typed ahead: shown once, and read by whoever reads next.
+    pane.type("sleep 2; python3 -c 'print([input()])'\r")
+    pane.expect("\x1b]133;C;")
+    pane.type("one\recho two\r")
+    contains(pane.expect(PROMPT, 60), "one\r\necho two\r\n['one']\r\n")
+    contains(pane.expect(PROMPT, 10), "\x07two\r\n")
+    equal(command(pane, "stty size; stty -echo; stty | tail -1; stty sane; rm /tmp/keys"), (0, "24 80\r\n-echo\r\n"))
+    equal(command(pane, "python3 -c 'print(\"a\\nb\")' | cat; python3 -c 'import sys; sys.stdout.write(\"x\" * 5000)' | wc -c"), (0, "a\r\nb\r\n5000\r\n"))
     pane.close()
 
 
