@@ -22,8 +22,9 @@ pub use test::{BINARY_TESTS, is_unary_test, test_word, test_words};
 
 use crate::bytes::{encode, to_os};
 use crate::job::cancelled;
+use crate::pty;
 use crate::shell::{Shell, stands_in, why};
-use crate::streams::{Input, Reader, Streams, Writer};
+use crate::streams::{Input, Output, Reader, Streams, Writer};
 use std::fmt;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -220,7 +221,11 @@ impl Call<'_> {
 
     /// Only a terminal gets colours and columns.
     pub fn tty_size(&self) -> Option<(usize, usize)> {
-        self.io.out.terminal().map(|tty| tty.size())
+        match &self.io.out {
+            // One that nobody has told a size says 0.
+            Output::File(file) => pty::size(file).map(|(cols, rows)| if cols == 0 { (80, 24) } else { (cols, rows) }),
+            out => out.terminal().map(|tty| tty.size()),
+        }
     }
 
     pub fn check(&self) -> io::Result<()> {

@@ -8,6 +8,7 @@ use crate::parse::escape::{in_quotes, quote};
 use crate::program::{NOT_FOUND, NOT_RUNNABLE};
 use crate::shell::{self, Leave, Shell, stands_in};
 use crate::signals::{self, How};
+use crate::pty::Modes;
 use crate::streams::{End, Input, Reader, arrives};
 use crate::shell::sum;
 use crate::shell::variables::{SPACES, Variable};
@@ -664,6 +665,20 @@ fn input(call: &Call, options: &Options) -> io::Result<Reader> {
     }
 }
 
+/// Whether what is typed there is shown.
+fn set_echo(input: &Input, on: bool) {
+    match input {
+        Input::Tty(tty) => tty.set_echo(on),
+        Input::File(file) => {
+            if let Some(mut modes) = Modes::of(file) {
+                if on { modes.0.c_lflag |= libc::ECHO } else { modes.0.c_lflag &= !libc::ECHO }
+                let _ = modes.set(file);
+            }
+        }
+        Input::Empty => {}
+    }
+}
+
 /// What bash ends with when `-t` is over.
 const LATE: i32 = 128 + libc::SIGALRM;
 
@@ -674,7 +689,7 @@ fn read(call: &mut Call) -> io::Result<i32> {
     let end = options.value('d').map_or(b'\n', |text| encode(text).first().copied().unwrap_or(0));
     let most = exact.or(options.number('n')?).unwrap_or(usize::MAX);
     if let Some(prompt) = options.value('p')
-        && matches!(call.io.input, Input::Tty(_))
+        && call.io.input.is_terminal()
     {
         call.io.err.write(&encode(prompt), None)?;
     }
@@ -694,8 +709,8 @@ fn read(call: &mut Call) -> io::Result<i32> {
         }
         from.until = Some(Instant::now() + time);
     }
-    let hidden = if let Input::Tty(tty) = &from.from { options.has('s').then(|| tty.clone()) } else { None };
-    hidden.iter().for_each(|tty| tty.set_echo(false));
+    let hidden = options.has('s').then(|| from.from.clone());
+    hidden.iter().for_each(|input| set_echo(input, false));
     // A trap runs meanwhile, and what follows it is still read.
     let next = |byte: &mut [u8]| loop {
         match from.read(byte) {
@@ -708,7 +723,7 @@ fn read(call: &mut Call) -> io::Result<i32> {
         }
     };
     let result = read_line(next, end, most, exact.is_some(), !options.has('r'));
-    hidden.iter().for_each(|tty| tty.set_echo(true));
+    hidden.iter().for_each(|input| set_echo(input, true));
     let (line, ended) = match result {
         Err(error) if error.kind() == ErrorKind::TimedOut => return Ok(LATE),
         result => result?,

@@ -285,3 +285,35 @@ fn functions_from_the_environment() {
     let output = shell(&["-c", "f; g; /usr/bin/env | grep ^BASH_FUNC"]).env("BASH_FUNC_f%%", "() {  echo in $1\n}").env("BASH_FUNC_g%%", "() { :; }; echo no").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&output.stdout), "in\nBASH_FUNC_f%%=() {  echo in $1\n");
 }
+
+/// What it shows on a terminal of its own, where `typed` is typed once it has asked for something with "? ".
+fn on_a_terminal(line: &str, typed: &str) -> String {
+    let around = "
+import os, pty, sys
+pid, end = pty.fork()
+if pid == 0: os.execv(sys.argv[2], sys.argv[2:])
+shown, typed = b'', sys.argv[1].encode()
+while True:
+    try: more = os.read(end, 999)
+    except OSError: more = b''
+    if not more: break
+    shown += more
+    if typed and b'? ' in shown: typed = typed[os.write(end, typed):]
+sys.stdout.buffer.write(shown)
+os.waitpid(pid, 0)
+";
+    let shell = env!("CARGO_BIN_EXE_vsh");
+    let output = Command::new("python3").args(["-c", around, typed, shell, "/bin/bash", "-c", line]).env_remove("COLUMNS").env_remove("LINES").output().unwrap();
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn a_terminal_of_its_own() {
+    let seen = on_a_terminal("test -t 0 && test -t 1 && tty; tty < /dev/null; stty rows 7 cols 50; stty size; /usr/bin/env | grep -c COLUMNS", "");
+    let (name, rest) = seen.split_once("\r\n").unwrap();
+    assert!(name.starts_with("/dev/") && name != "/dev/tty", "{seen:?}");
+    assert_eq!(rest, "not a tty\r\n7 50\r\n0\r\n");
+    assert_eq!(on_a_terminal("read -p 'Who? ' name; echo \"I am $name\"", "me\r"), "Who? me\r\nI am me\r\n");
+    assert_eq!(on_a_terminal("read -s -p 'Password? ' word; echo; echo ${#word}; stty -a | grep -c ' echo '", "secret\r"), "Password? \r\n6\r\n1\r\n");
+    assert!(on_a_terminal("cd /; ls -d bin", "").contains("\x1b["), "colours");
+}

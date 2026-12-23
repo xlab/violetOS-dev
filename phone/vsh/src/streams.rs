@@ -4,7 +4,7 @@ use crate::job::{Job, cancelled};
 use crate::tty::{Reading, Tty};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::sync::{Arc, Mutex};
@@ -92,10 +92,22 @@ pub fn descriptor(name: &str) -> Option<u8> {
     }
 }
 
+impl Input {
+    /// Somebody types it. A shell that is a program has its terminal as a file.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Input::Tty(_)) || matches!(self, Input::File(file) if file.is_terminal())
+    }
+}
+
 impl Output {
     /// Someone looks at it: colours, columns and pages make sense.
     pub fn terminal(&self) -> Option<&Arc<Tty>> {
         if let Output::Tty(tty) = self { Some(tty).filter(|tty| !tty.unattended) } else { None }
+    }
+
+    /// Likewise, also where that is a file.
+    pub fn is_terminal(&self) -> bool {
+        self.terminal().is_some() || matches!(self, Output::File(file) if file.is_terminal())
     }
 
     pub fn write(&self, bytes: &[u8], job: Option<&Job>) -> io::Result<()> {

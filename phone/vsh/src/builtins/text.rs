@@ -32,7 +32,7 @@ pub const BUILTINS: &[Builtin] = &[
 
 /// Whether the input is typed, so that what it gives has to be shown at once.
 fn is_typed(reader: &Reader) -> bool {
-    matches!(reader.from, Input::Tty(_))
+    reader.from.is_terminal()
 }
 
 /// Lines with their newline, which the last may lack, for as long as `each` wants more.

@@ -3,9 +3,8 @@
 use super::Call;
 use crate::shell::Shell;
 use crate::stack;
-use crate::streams::{Input, Output, Streams};
-use std::fs::File;
-use std::io::{self, IsTerminal};
+use crate::streams::Streams;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
@@ -46,9 +45,9 @@ pub fn test_word(shell: &mut Shell, io: &Streams, operator: &str, word: &str) ->
         "-k" => about().is_some_and(|file| file.mode() & 0o1000 != 0),
         "-o" => shell.options.has(word),
         "-t" => match word {
-            "0" => matches!(&io.input, Input::Tty(_)) || matches!(&io.input, Input::File(file) if is_terminal(file)),
-            "1" => shows(&io.out),
-            "2" => shows(&io.err),
+            "0" => io.input.is_terminal(),
+            "1" => io.out.is_terminal(),
+            "2" => io.err.is_terminal(),
             _ => false,
         },
         "-v" => shell.is_set(word),
@@ -59,14 +58,6 @@ pub fn test_word(shell: &mut Shell, io: &Streams, operator: &str, word: &str) ->
 
 fn may(path: &Path, how: i32) -> bool {
     std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| unsafe { libc::access(path.as_ptr(), how) } == 0)
-}
-
-fn shows(output: &Output) -> bool {
-    output.terminal().is_some() || matches!(output, Output::File(file) if is_terminal(file))
-}
-
-fn is_terminal(file: &File) -> bool {
-    file.is_terminal()
 }
 
 /// `A == B`. `number`: what a side of `-eq` and its like stands for.
