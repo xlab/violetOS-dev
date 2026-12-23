@@ -8,7 +8,7 @@
  */
 import {createHash} from 'node:crypto';
 import {existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs';
-import {join, dirname} from 'node:path';
+import {basename, dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -18,6 +18,9 @@ const SOURCES = ['built', 'app-bundle'].map(name => join(ROOT, 'packs/source', n
 export const SOURCE = SOURCES.find(folder => existsSync(join(folder, 'source.json'))) ?? SOURCES[0];
 /** The licenses of what is in the image. The app's copy has none. */
 const NOTICES = 'THIRD_PARTY_NOTICES.txt';
+/** Where scripts/publish-pack.mjs puts the sources that a licence asks to offer. */
+const SOURCES_URL = process.env.SOURCES_URL || 'https://cdn.violetos.dev/sources';
+const GPL = /GNU GENERAL PUBLIC LICENSE\s+Version [23]/;
 export const SHELL = join(ROOT, 'phone/vsh/target/aarch64-unknown-linux-musl/release/vsh');
 const RECIPES = join(ROOT, 'phone/tools');
 const TOOLS = join(ROOT, 'packs/tools');
@@ -137,10 +140,23 @@ function readShell() {
   return shell;
 }
 
-/** What scripts/build-tools.sh built: {programs: [{name, data}], notices} */
+const archives = folder => (existsSync(folder) ? readdirSync(folder) : []).filter(name => name.endsWith('.tar.gz')).sort().map(name => join(folder, name));
+
+/** The sentence that goes before the licences, for the archives with the sources. */
+export const offer = names => `The seL4 kernel, and GNU bash and htop where they are listed, are under the GNU General Public License.
+The complete source of what is in this image, with the changes made to it and the scripts that build it:
+
+${names.map(name => `  ${SOURCES_URL}/${name}\n`).join('')}`;
+
+export function checkSource(tool, notice, sources) {
+  if (GPL.test(notice) && !sources.length) throw new Error(`${tool} is under the GPL: its tool.json needs "publish_source": true`);
+}
+
+/** What scripts/build-tools.sh built: {programs: [{name, data}], notices, sources: paths} */
 function readTools() {
   const programs = [];
   const notices = [];
+  const sources = [];
   for (const tool of existsSync(RECIPES) ? readdirSync(RECIPES).sort() : []) {
     const built = join(TOOLS, tool);
     if (!existsSync(join(built, 'recipe'))) {
@@ -152,9 +168,13 @@ function readTools() {
       if (data.toString('latin1', 0, 2) !== '#!') checkProgram(data, name);
       programs.push({name, data});
     }
-    notices.push(readFileSync(join(built, 'NOTICE'), 'utf8'));
+    const notice = readFileSync(join(built, 'NOTICE'), 'utf8');
+    const source = archives(join(built, 'source'));
+    checkSource(tool, notice, source);
+    notices.push(notice);
+    sources.push(...source);
   }
-  return {programs, notices};
+  return {programs, notices, sources};
 }
 
 function pack() {
@@ -171,6 +191,9 @@ function pack() {
   const packed = addPrograms(initfs, readShell(), tools.programs);
   const notices = [join(SOURCE, NOTICES)].filter(existsSync).map(path => readFileSync(path, 'utf8')).concat(tools.notices);
 
+  const sources = notices.length ? [...archives(SOURCE), ...tools.sources] : [];
+  if (sources.length) notices.unshift(offer(sources.map(path => basename(path))));
+
   const image = (file, addr, bytes) => ({file, addr, size: bytes.length, sha256: sha256(bytes)});
   const manifest = {
     version: 1,
@@ -180,6 +203,7 @@ function pack() {
     images: [image(plan.image, plan.load, kernel), image('initfs.cpio', INITFS_ADDR, packed)],
     shell: true,
     ...(notices.length && {notices: NOTICES}),
+    ...(sources.length && {sources: sources.map(path => basename(path))}),
   };
 
   // Built beside the old pack and renamed, so that nothing reads half a file.
@@ -197,6 +221,7 @@ function pack() {
   put(plan.image, path => linkSync(join(SOURCE, plan.image), path));
   put('initfs.cpio', path => writeFileSync(path, packed));
   if (manifest.notices) put(NOTICES, path => writeFileSync(path, notices.join(`\n${'='.repeat(78)}\n\n`)));
+  for (const path of sources) put(basename(path), to => linkSync(path, to));
   put('manifest.json', path => writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`));
   for (const name of old) rmSync(join(OUT, name), {force: true});
   return manifest;

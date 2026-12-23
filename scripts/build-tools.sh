@@ -7,7 +7,9 @@
 # A tool is a folder with
 #
 #   tool.json   version, source (a git repository), commit, licenses (files there),
-#               and needs: tools that are built first, such as a library
+#               needs: tools that are built first, such as a library, and
+#               publish_source: true when the license asks that the source is offered
+#               too, as the GPL does, or when such a program contains the tool
 #   *.patch     changes for the phone, applied in order
 #   build.sh    builds the sources in the current folder for aarch64-linux-musl,
 #               static, and copies its programs to $OUT, or scripts for programs
@@ -51,13 +53,26 @@ for name in $(printf '%s\n' "${names[@]}" | awk '!seen[$0]++'); do
   git -C "$sources" cat-file -e "$commit^{commit}" 2>/dev/null || git -C "$sources" fetch -q --depth 1 "$(field source)" "$commit"
   git -C "$sources" -c advice.detachedHead=false checkout -qf "$commit"
   git -C "$sources" clean -qfdx
+  fresh=$(mktemp -d "$cache/.$name.XXXXXX")
+  mkdir "$fresh/bin"
+  if [ "$(jq -r .publish_source "$RECIPE/tool.json")" = true ]; then
+    # As it was fetched, with the recipe beside it. The same recipe gives the same file.
+    title=$name-$(field version)
+    whole=$fresh/whole/$title-${recipe:0:12}
+    mkdir -p "$whole/$title" "$whole/phone/tools" "$whole/scripts" "$whole/image" "$fresh/source"
+    (cd "$sources" && tar -cf - --exclude=./.git .) | tar -xf - -C "$whole/$title"
+    cp -R "$RECIPE" "$whole/phone/tools/"
+    cp scripts/build-tools.sh scripts/builder-image.sh "$whole/scripts/"
+    cp -R image/builder "$whole/image/"
+    tar -C "$fresh/whole" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX -cf - "${whole##*/}" |
+      gzip -9n >"$fresh/source/${whole##*/}.tar.gz"
+    rm -rf "$fresh/whole"
+  fi
   for patch in "$RECIPE"/*.patch; do
     [ ! -f "$patch" ] || git -C "$sources" apply "$patch"
   done
 
   echo "building $name $(field version)"
-  fresh=$(mktemp -d "$cache/.$name.XXXXXX")
-  mkdir "$fresh/bin"
   (cd "$sources" && OUT=$fresh/bin "$RECIPE/build.sh")
   {
     echo "$name $(field version), from $(field source) at $commit"

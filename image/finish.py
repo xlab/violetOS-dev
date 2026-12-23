@@ -11,7 +11,10 @@ repository's names, and describes it.
   source.json              the commit, the files' checksums, the apps
   THIRD_PARTY_NOTICES.txt  the licenses of what is in the image and not VioletOS's
                            own, from the sources it was built from (not for the app's)
+  sel4-*.tar.gz            the kernel's source, which its license asks to offer too
+                           (not for the app's)
 """
+import gzip
 import hashlib
 import html
 import json
@@ -21,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 TARGET = "aarch64-unknown-linux-musl"
@@ -179,12 +183,35 @@ def notices(tree, commit):
     return "\n".join(text)
 
 
+def kernel_source(tree, out, version):
+    """The kernel as it was compiled, with VioletOS's changes in it, and the scripts that
+    made and built it. The same sources give the same file."""
+    kernel = tree / "build/sel4/qemu-aarch64/upstream"
+    name = f"sel4-{(kernel / 'VERSION').read_text().strip()}-violetos-{version}"
+    parts = {"sel4": kernel, "LICENSE-VioletOS": tree / "LICENSE",
+             **{part: tree / part for part in ("kernel/sel4", "platform/sel4", "targets/qemu64", "tools/build_sel4.py", "tools/requirements-sel4.txt")}}
+
+    def plain(entry):
+        if "__pycache__" in entry.name:
+            return None
+        entry.mtime = entry.uid = entry.gid = 0
+        entry.uname = entry.gname = ""
+        entry.mode = 0o755 if entry.isdir() or entry.mode & 0o100 else 0o644
+        return entry
+
+    with open(out / f"{name}.tar.gz", "wb") as file, gzip.GzipFile("", "wb", 9, file, 0) as packed, \
+            tarfile.open(fileobj=packed, mode="w", format=tarfile.GNU_FORMAT) as archive:
+        for part, path in sorted(parts.items()):
+            archive.add(path, f"{name}/{part}", filter=plain)
+
+
 def built(tree, out):
     plan = take(tree / "build/sel4/qemu-aarch64", out)
     files = read((out / "initfs.cpio").read_bytes())
     check_apps(tree, files)
     commit = files["etc/violet-commit"].decode().strip()
     (out / "THIRD_PARTY_NOTICES.txt").write_text(notices(tree, commit))
+    kernel_source(tree, out, commit[:12] + os.environ.get("VERSION_SUFFIX", ""))
     describe(out, files, f"v{plan['verified']['version']}-{commit[:8]}{os.environ.get('VERSION_SUFFIX', '')}")
 
 

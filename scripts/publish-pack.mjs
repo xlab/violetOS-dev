@@ -2,7 +2,8 @@
 /** Puts packs/violetos where a site can load it from: an R2 bucket with a public
  *  domain. A file's folder is named by its hash, so browsers keep it for good and an
  *  unchanged one is not loaded again. The manifest goes last: a page that loads in
- *  between gets the old phone, never half of each.
+ *  between gets the old phone, never half of each. The sources that the GPL asks to offer
+ *  go to sources/, before the image that holds the programs, and stay there.
  *
  *    node scripts/publish-pack.mjs             writes packs/published
  *    node scripts/publish-pack.mjs --upload    and puts it into R2_BUCKET
@@ -26,6 +27,7 @@ const TO = join(ROOT, 'packs/published', PACK);
 const BUCKET = process.env.R2_BUCKET || 'violetos-images';
 
 const FOR_GOOD = {'Content-Type': 'application/octet-stream', 'Content-Encoding': 'br', 'Cache-Control': 'public, max-age=31536000, immutable'};
+const SOURCE = {'Content-Type': 'application/gzip', 'Cache-Control': 'public, max-age=31536000, immutable'};
 const FOR_A_MINUTE = {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=60'};
 
 /** Writes a compressed copy and returns its place in the bucket. */
@@ -55,11 +57,10 @@ async function login() {
 }
 
 /** curl signs the request. It gets the password through its input, where no list of processes shows it. */
-function put({store, user}, file, headers) {
-  const key = `packs/${PACK}/${file}`;
+function put({store, user}, file, headers, key = `packs/${PACK}/${file}`, path = join(TO, file)) {
   const options = [
     ['url', `${store}/${key}`],
-    ['upload-file', join(TO, file)],
+    ['upload-file', path],
     ['aws-sigv4', 'aws:amz:auto:s3'],
     ['user', user],
     ['retry', '3'],
@@ -74,11 +75,15 @@ function put({store, user}, file, headers) {
 const manifest = JSON.parse(readFileSync(join(FROM, 'manifest.json'), 'utf8'));
 // Only an image built here comes with the licences of what is in it, and none goes out without.
 if (!manifest.notices) throw new Error('this is the image of the Mac app: run `make image pack`');
+const sources = manifest.sources ?? [];
+if (!sources.some(name => name.startsWith('sel4-'))) throw new Error('the kernel\'s source is not in the pack: run `make image pack`');
 manifest.images = await Promise.all(manifest.images.map(async image => ({...image, file: await prepare(image.file)})));
 manifest.notices = await prepare(manifest.notices);
+manifest.sources = sources.map(name => `../../sources/${name}`); // from the manifest's own address
 writeFileSync(join(TO, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 if (process.argv.includes('--upload')) {
   const bucket = await login();
+  for (const name of sources) put(bucket, name, SOURCE, `sources/${name}`, join(FROM, name));
   for (const {file} of manifest.images) put(bucket, file, FOR_GOOD);
   put(bucket, manifest.notices, {...FOR_GOOD, 'Content-Type': 'text/plain; charset=utf-8'});
   put(bucket, 'manifest.json', FOR_A_MINUTE);

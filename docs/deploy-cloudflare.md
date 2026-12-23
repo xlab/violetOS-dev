@@ -75,3 +75,10 @@ loading during an update gets the old image or the new one, never a mix. To go b
 
 - R2 has no fee for downloads. A first visit reads about 17 MB; later ones only the manifest.
 - The container sleeps when nobody uses the network, and has daily and per-visitor limits ([network.md](network.md)).
+
+## Sources under the GPL
+
+The phone's kernel, GNU bash and htop are under the GPL, so their exact sources are offered beside the image, at
+`https://cdn.violetos.dev/sources/NAME.tar.gz`. The image's `THIRD_PARTY_NOTICES.txt` begins with the addresses; the page links to
+it in Settings, About, "Licences of the phone’s image". `os-image.yml` makes the archives in the same run as the programs and uploads them
+first. Do not delete one as long as somebody may still have an image that names it. For a bucket of your own set `SOURCES_URL` when you pack.

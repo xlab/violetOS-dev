@@ -3,5 +3,6 @@
   "source": "https://github.com/htop-dev/htop",
   "commit": "20882b8ef8271fb49ea0eb74bbfd484e9b0a11d8",
   "licenses": ["COPYING"],
-  "needs": ["ncurses"]
+  "needs": ["ncurses"],
+  "publish_source": true
 }

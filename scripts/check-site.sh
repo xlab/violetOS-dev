@@ -34,4 +34,8 @@ for file in $(curl -sS --fail "$manifest" | jq -r '.images[].file'); do
   header content-encoding '^br$' "$packs/violetos/$file" -H 'Accept-Encoding: br'
   header cache-control 'immutable' "$packs/violetos/$file"
 done
+# The GPL's sources belong to the image: without them it may not be there either.
+for file in $(curl -sS --fail "$manifest" | jq -r '.sources[]?'); do
+  header content-type '^application/gzip$' "$packs/violetos/$file" --head
+done
 exit "$failed"

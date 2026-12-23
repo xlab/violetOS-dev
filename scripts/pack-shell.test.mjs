@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {INITFS_WINDOW, SOURCE, addPrograms, checkProgram, entries} from './pack.mjs';
+import {INITFS_WINDOW, SOURCE, addPrograms, checkProgram, checkSource, entries, offer} from './pack.mjs';
 
 const archive = join(SOURCE, 'initfs.cpio');
 const options = {skip: existsSync(archive) ? false : 'no image in packs/source'};
@@ -83,4 +83,12 @@ test('only a program the phone can load is packed', () => {
   assert.throws(() => checkProgram(program(183, [{...code, flags: 7}])), /both written and run/);
   assert.throws(() => checkProgram(program(183, [code, {flags: write, address: 0x3_8000, size: 1}])), /64 KiB apart/);
   assert.throws(() => checkProgram(program(183, [])), /nothing to load/);
+});
+
+test('a program under the GPL needs its source beside it', () => {
+  const gpl = 'htop 3.5.3\n\n\t\t    GNU GENERAL PUBLIC LICENSE\n\t\t       Version 2, June 1991\n';
+  assert.throws(() => checkSource('htop', gpl, []), /publish_source/);
+  checkSource('htop', gpl, ['htop-3.5.3-0123.tar.gz']);
+  checkSource('toybox', 'Zero-Clause BSD', []);
+  assert.match(offer(['htop-3.5.3-0123.tar.gz']), /\n {2}https:\/\/\S+\/sources\/htop-3\.5\.3-0123\.tar\.gz\n/);
 });

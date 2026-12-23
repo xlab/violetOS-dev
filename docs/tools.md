@@ -15,7 +15,7 @@ missing. `phone/tools` holds the recipes of the programs that go into the image 
 
 Make a folder `phone/tools/NAME` with
 
-- `tool.json`: the version, the git repository, the commit, and the licence files to pass on,
+- `tool.json`: the version, the git repository, the commit, the licence files to pass on, and `"publish_source": true` for the GPL,
 - `build.sh`: builds the sources in the current folder and puts the programs in `$OUT`; they end up in `/apps/vsh`. A
   `#!` script may be there too,
 - `*.patch`, if the phone needs any,
@@ -29,8 +29,10 @@ the tool again. The terminals that ncurses knows are part of the programs, as th
 its `build.sh`.
 
 `THIRD_PARTY_NOTICES.txt` gets the address, the commit and the licence of each recipe, says whether it has patches, and where the
-recipe is. For bash and htop the GPL asks that whoever gets the program can also get its exact source, so they go into the image
-only by their recipes.
+recipe is. Under the GPL whoever gets a program can also get its exact source. So a recipe with `"publish_source": true`, as
+those of bash, htop and ncurses, which is part of both, also makes an archive: the source as it was fetched, the patches and the scripts that build it.
+`scripts/pack.mjs` refuses a GPL program without one. The archives go to R2 with the image
+([deploy-cloudflare.md](deploy-cloudflare.md#sources-under-the-gpl)), and `THIRD_PARTY_NOTICES.txt` begins with their addresses.
 
 A program must be
 
