@@ -4,6 +4,10 @@ import queue, socket, struct, threading, time
 
 HELLO, OPEN, OPENED, DATA, RESIZE, SIGNAL, CLOSE, EXIT, PING, CREDIT, HOSTREQ = range(1, 12)
 MAGIC = 0x3148_5356
+# The phone hangs up at a longer frame. A command line comes in one with the pane's size and the terminal's name.
+LONGEST = 4096
+TERM = "xterm-256color"
+LONGEST_LINE = LONGEST - 4 - 2 - len(TERM) - 2
 
 
 class Pane:
@@ -74,7 +78,7 @@ class Shell:
             stream = connection.makefile("rb")
             while head := stream.read(8):
                 kind, _, pane, size = struct.unpack("<BBHI", head)
-                if size > 4096:
+                if size > LONGEST:
                     raise ValueError(f"a frame of {size} bytes")
                 self.frame(kind, pane, stream.read(size))
         except (OSError, ValueError, struct.error) as error:
@@ -118,10 +122,12 @@ class Shell:
             pane.changed.notify_all()
 
     def send(self, kind, pane, payload=b""):
+        if len(payload) > LONGEST:
+            raise ValueError(f"{len(payload)} bytes do not fit into a frame, which has {LONGEST} at most")
         with self.lock:
             self.connection.sendall(struct.pack("<BBHI", kind, 0, pane, len(payload)) + payload)
 
-    def open(self, command="", cols=80, rows=24, term="xterm-256color"):
+    def open(self, command="", cols=80, rows=24, term=TERM):
         pane = Pane(self, self.next)
         self.next += 1
         self.panes[pane.number] = pane
