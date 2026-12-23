@@ -98,6 +98,10 @@
   margin-top: 10px;
 }
 
+.app-home .app-credit {
+  margin-top: 6px;
+}
+
 @container (width < 580px) {
   .app-home-column {
     --headline: 34px;
@@ -165,7 +169,8 @@
 }
 
 @container (height < 350px) {
-  .app-home-ring {
+  .app-home-ring,
+  .app-home .app-credit {
     display: none;
   }
 

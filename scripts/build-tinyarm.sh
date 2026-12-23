@@ -10,6 +10,9 @@ zig=${ZIG:-$([ -x /opt/zig-0.17.0/zig ] && echo /opt/zig-0.17.0/zig || echo zig)
 mkdir -p "$out/browser_wasi_shim"
 cp "$source"/zig-out/web/browser_wasi_shim/*.js "$out/browser_wasi_shim/"
 cp "$source"/zig-out/web/tinyarm-jit.js "$source"/zig-out/web/tinyarm-cpu-worker.js "$source"/zig-out/web/tinyarm.wasm "$out/"
-printf '{"commit":"%s","bytes":%s}\n' "$(git -C "$source" describe --always --dirty)" \
+commit=$(git -C "$source" describe --always)
+# Not docs: Git LFS keeps an archive there, which is a changed file to a Git without LFS.
+git -C "$source" diff --quiet HEAD -- . ':!docs' || commit=$commit-dirty
+printf '{"commit":"%s","bytes":%s}\n' "$commit" \
   "$(wc -c < "$out/tinyarm.wasm" | tr -d ' ')" > "$out/tinyarm-build.json"
 cat "$out/tinyarm-build.json"

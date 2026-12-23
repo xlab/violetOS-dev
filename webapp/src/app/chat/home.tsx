@@ -6,6 +6,7 @@ import {missingForVm} from '../state/browser';
 import {go} from '../state/place';
 import {bannerClosed, usePref} from '../state/prefs';
 import {Ring} from '../ui/ring';
+import {TinyArm, WHAT_TINYARM_IS} from '../ui/sources';
 import {Composer} from './composer';
 import {fill} from './draft';
 
@@ -45,6 +46,9 @@ export function Home({onSend}: {onSend(command: string): void}) {
             })}
           </div>
           <PhoneNote />
+          <p className="app-note app-credit">
+            The phone runs on <TinyArm />, {WHAT_TINYARM_IS}.
+          </p>
         </div>
       </div>
     </div>

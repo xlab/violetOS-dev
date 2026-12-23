@@ -59,7 +59,7 @@ phone/vsh ──► make vsh ─────────────────
 | --- | --- |
 | Take a newer VioletOS | Move the `VioletOS` submodule, `make image pack`, `make test-shell`. Then read `docs/specs` against its changes under `services` and `targets/qemu*` |
 | Change the kernel | In VioletOS (`kernel/sel4/aarch64`), then as above. `VIOLETOS_TREE=... make image` builds another checkout |
-| Change the emulator | In TinyARM, branch `f/jit`. `make tinyarm` builds it from `TINYARM_DIR` |
+| Change the emulator | In TinyARM, by pull request to `master`. The pin here is a release tag. `make tinyarm` builds it from `TINYARM_DIR` |
 | Change the shell | `phone/vsh`, then `make vsh pack` |
 | Add a program | A folder in `phone/tools`, then `make tools pack` ([tools.md](tools.md)) |
 | See the boot | `make native ARGS='--shot home.png'` runs it outside of the browser and keeps the logs |

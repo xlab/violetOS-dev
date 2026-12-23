@@ -1,6 +1,7 @@
 import {ShoppingBag} from 'lucide-react';
 import {REPOSITORY} from '../agent/prompts';
 import {OutLink} from '../ui/out-link';
+import {TinyArm, WHAT_TINYARM_IS} from '../ui/sources';
 
 const SHOP = 'https://tellviolet.com/';
 
@@ -14,8 +15,8 @@ export function VioletPage() {
         <section>
           <h2>Here</h2>
           <p>
-            TinyARM, an ARM64 emulator compiled to WebAssembly, starts VioletOS from its own boot image: the seL4 kernel, the services and the apps. It runs on this computer, and
-            nothing of it runs on a server. Its disk is kept in this browser.
+            <TinyArm />, {WHAT_TINYARM_IS}, starts VioletOS from its own boot image: the seL4 kernel, the services and the apps. It runs on this computer, and nothing of it
+            runs on a server. Its disk is kept in this browser.
           </p>
         </section>
         <section>

@@ -5,8 +5,8 @@
 VioletOS, the seL4 phone OS, booted in a browser tab. The page looks and works like Violet Agent for Mac: the phone
 sits on the right with its buttons, touch, sound and microphone, and the middle holds the chat and terminal panes that
 run a shell on the phone itself. The phone is a four-core AArch64 machine emulated by
-[TinyARM](https://trylle.com/xlab/tinyarm) in WebAssembly, in place of the QEMU the Mac app starts. It runs in the page:
-servers only deliver files and forward its connections to the internet.
+[TinyARM](https://trylle.com/xlab/tinyarm), the fastest and most correct AArch64 WebAssembly JIT emulator, in place of the
+QEMU the Mac app starts. It runs in the page: servers only deliver files and forward its connections to the internet.
 
 ![The page: chat and terminal panes on the left, the phone on the right](docs/images/preview.webp)
 
@@ -70,7 +70,9 @@ The Mac app talks to QEMU through words in guest RAM. The page does the same thr
 image is unchanged but for the shell and the tools added to it. `/apps/vsh` dials `shell.violet:7681`, a name only the page's own network
 relay answers, and one connection carries every pane.
 
-The machine itself is TinyARM's `virt` profile: see `docs/VIRT.md` in `vendor/tinyarm`.
+The machine itself is TinyARM's `virt` profile: see
+[VIRT.md](https://trylle.com/xlab/tinyarm/blob/master/docs/VIRT.md). TinyARM is compared with Graviton processors instruction
+by instruction: [the findings](https://trylle.com/xlab/tinyarm/blob/master/docs/isa-diff/FINDINGS.md).
 
 ## Check it
 
@@ -113,3 +115,8 @@ build with `VITE_PACKS_BASE_URL`. The page shares memory between threads, so eve
 - The phone's disk lives in the browser (OPFS). Clearing site data erases it.
 - Not here from the Mac app: building and installing apps, attachments and voice, syncing with a real phone, downloadable
   games, the leaderboard.
+
+## Licence
+
+[Apache License 2.0](LICENSE). What comes from other projects keeps its own licence: the VioletOS artwork and texts, the
+fonts and the libraries are listed in [licenses.txt](webapp/public/licenses.txt), and each submodule brings its own.

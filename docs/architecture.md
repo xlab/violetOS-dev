@@ -28,9 +28,10 @@ connections, forward the phone's network traffic.
 
 ## The phone
 
-The machine is QEMU's `virt` board as TinyARM implements it: four Cortex-A53 cores, 1 GiB of RAM, a GICv3, two
-UARTs, a clock and virtio disks. The operating system is VioletOS's own emulator target, built from its sources with one
-program added. [kernel.md](kernel.md) describes both.
+[TinyARM](https://trylle.com/xlab/tinyarm), the fastest and most correct AArch64 WebAssembly JIT emulator, runs the phone.
+The machine is QEMU's `virt` board as TinyARM implements it: four Cortex-A53 cores, 1 GiB of RAM, a GICv3, two UARTs, a
+clock and virtio disks. The operating system is VioletOS's own emulator target, built from its sources with one program
+added. [kernel.md](kernel.md) describes both.
 
 ## The host's half
 
@@ -66,7 +67,7 @@ site's data erases the phone. A phone that cannot open its disk never starts, so
 | Path | Project | Pinned to |
 | --- | --- | --- |
 | `VioletOS` | [VioletOS](https://github.com/Immortal-Protocols/VioletOS), the operating system | a commit of `main` |
-| `vendor/tinyarm` | [TinyARM](https://trylle.com/xlab/tinyarm), the emulator, in Zig | a commit of branch `f/jit` |
+| `vendor/tinyarm` | [TinyARM](https://trylle.com/xlab/tinyarm), the emulator, in Zig | a release tag |
 | `vendor/wraithterm` | [WraithTerm](https://wraithterm.com), the terminal, on Ghostty's engine | a release tag of the VibeDuo fork |
 
 The page began as Microterm, which boots Linux with the same emulator and terminal.

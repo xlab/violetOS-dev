@@ -5,8 +5,9 @@ VioletOS (seL4) booted by TinyARM in a web page that looks like Violet Agent for
 ## Rules
 
 1. `VioletOS/` and `vendor/*` are submodules: a change goes to their own repository first, then the pin moves here. TinyARM
-   changes go to its `f/jit` branch by pull request; `docs/VIRT.md` there describes the machine. WraithTerm is pinned to a release tag of the
-   VibeDuo fork. VioletOS's `AGENTS.md` forbids editing the primary checkout: use a worktree.
+   changes go to its `master` by pull request, and the pin is a release tag; `docs/VIRT.md` there describes the machine.
+   WraithTerm is pinned to a release tag of the VibeDuo fork. VioletOS's `AGENTS.md` forbids editing the primary checkout:
+   use a worktree.
 2. Nothing in the phone's image is changed. `scripts/pack.mjs` only adds: `/apps/vsh`, with the shell and the programs of
    `phone/tools`, and `/bin/sh`, `/bin/bash` and `/etc/passwd`, which lead to that shell. Fix the host's half, TinyARM or
    VioletOS itself, not its files.
