@@ -16,6 +16,7 @@ mod pane;
 mod parse;
 mod phone;
 mod program;
+mod pty;
 mod shell;
 mod signals;
 mod stack;

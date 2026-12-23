@@ -1,20 +1,20 @@
-//! Programs outside the shell: finding them, starting them, and joining their
-//! pipes to the pane. Each takes one of the phone's few app slots.
+//! Programs outside the shell: finding them, starting them, and joining them to
+//! the pane: by its terminal (pty.rs), or by pipes where there is none. Each
+//! takes one of the phone's few app slots.
 
 use crate::bytes::{decode, from_os, to_os};
 use crate::job::Job;
 use crate::shell::{Shell, stands_in, why};
 use crate::signals;
 use crate::standalone::Request;
-use crate::streams::{Input, Output, STARTING, Streams, arrives, pipe};
+use crate::streams::{Input, Output, STARTING, Streams, arrives, pipe, set_nonblocking};
 use crate::tty::Tty;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, Weak};
@@ -51,12 +51,7 @@ impl Shell {
             Ok(Found::Program(path, before)) => {
                 let mut arguments = before;
                 arguments.extend_from_slice(&words[1..]);
-                let console = arguments.is_empty() && name.ends_with("python3") && matches!(io.input, Input::Tty(_));
-                if console {
-                    // Its input is a pipe, so it would not greet or prompt by itself.
-                    arguments = vec!["-i".into(), "-u".into()];
-                }
-                self.start(name, called.as_deref(), &path, &arguments, console, io).unwrap_or_else(|error| {
+                self.start(name, called.as_deref(), &path, arguments, io).unwrap_or_else(|error| {
                     let what = match error.raw_os_error() {
                         Some(libc::EAGAIN) => "the phone has no free app slot".into(),
                         _ => why(&error),
@@ -126,22 +121,38 @@ impl Shell {
         Ok(Found::Program(program, words.chain([from_os(path)]).collect()))
     }
 
-    fn start(&self, name: &str, called: Option<&str>, path: &Path, arguments: &[String], console: bool, io: &Streams) -> std::io::Result<i32> {
-        let mut command = self.command_of(path, called, arguments);
+    fn start(&self, name: &str, called: Option<&str>, path: &Path, mut arguments: Vec<String>, io: &Streams) -> std::io::Result<i32> {
+        let shows = |to: &Output| matches!(to, Output::Tty(_));
+        // Until the program has ended.
+        let loan = if matches!(io.input, Input::Tty(_)) || shows(&io.out) || shows(&io.err) { self.tty.lend(&io.job) } else { None };
+        let console = loan.is_none() && arguments.is_empty() && name.ends_with("python3") && matches!(io.input, Input::Tty(_));
+        if console {
+            // Its input is a pipe, so it would not greet or prompt by itself.
+            arguments = vec!["-i".into(), "-u".into()];
+        }
+        let mut command = self.command_of(path, called, &arguments);
+        // A terminal says its size itself, also when it changes. Only a pane is known to have the one that the shell has.
+        if loan.is_none() && !signals::is_on() {
+            let (cols, rows) = self.tty.size();
+            command.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string());
+        }
         let mut typing = None;
-        match &io.input {
-            Input::Empty => command.stdin(Stdio::null()),
-            Input::File(file) => command.stdin(file.try_clone()?),
+        let input = match &io.input {
+            Input::Tty(_) if loan.is_some() => None,
+            Input::Empty => Some(File::open("/dev/null")?),
+            Input::File(file) => Some(file.try_clone()?),
             Input::Tty(tty) => {
                 let (reader, writer) = pipe()?;
-                command.stdin(reader.try_clone()?);
+                let theirs = reader.try_clone()?;
                 typing = Some((tty.clone(), reader, writer));
-                &mut command
+                Some(theirs)
             }
         };
-        let (out, out_pipe) = sink(&io.out)?;
-        let (err, err_pipe) = if io.err.is(&io.out) { (out.try_clone()?, None) } else { sink(&io.err)? };
-        command.stdout(out).stderr(err);
+        let (out, out_pipe) = sink(&io.out, loan.is_some())?;
+        let (err, err_pipe) = match &out {
+            Some(out) if io.err.is(&io.out) => (Some(out.try_clone()?), None),
+            _ => sink(&io.err, loan.is_some())?,
+        };
 
         // Their threads come first: without room for one there is no program that nobody listens to.
         let mut pumps = Vec::new();
@@ -156,19 +167,25 @@ impl Shell {
             typing.into_iter().for_each(Typing::stop);
             return Ok(status);
         }
-        let child = spawn(&mut command, &self.cwd);
+        let started = in_folder(&self.cwd, || match &loan {
+            Some(loan) => loan.pty.spawn(&command, called, [&input, &out, &err].map(Option::as_ref), loan.in_front && !io.job.leaves_terminal()),
+            None => {
+                let files = [input, out, err].map(|file| file.expect("without a terminal all are files"));
+                let [input, out, err] = files;
+                Ok(command.stdin(input).stdout(out).stderr(err).spawn()?.id() as i32)
+            }
+        });
         // Our ends of the pipes go with it: the program's must be the last.
         drop(command);
-        let mut child = match child {
-            Ok(child) => child,
+        let pid = match started {
+            Ok(pid) => pid,
             Err(error) => {
                 typing.into_iter().for_each(Typing::stop);
                 return Err(error);
             }
         };
-        let pid = child.id() as i32;
         signals::settle();
-        let was_interrupted = io.job.add(pid);
+        let was_interrupted = io.job.add(pid, loan.as_ref().map(|loan| loan.pty.clone()));
         // From here on it needs this process no more, unless something comes after it.
         let free = self.is_last().then(|| io.job.busy(-1));
         match free {
@@ -176,7 +193,7 @@ impl Shell {
             None => self.is_more_than_a_program(io),
         }
 
-        let status = child.wait();
+        let status = wait(pid);
         // Only a ^C that came while it ran can be one that it took.
         let interrupts = |job: &Job| (signals::interrupts(), !signals::is_on() && job.has(libc::SIGINT));
         let taken = interrupts(&io.job);
@@ -190,9 +207,13 @@ impl Shell {
         }
         let status = status?;
         let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-        if status.signal().is_some() {
-            self.tty.reset_modes(&io.job);
+        match (&loan, status.signal()) {
+            // `yes | head`: a usual end.
+            (_, None) | (Some(_), Some(libc::SIGPIPE)) => {}
+            (Some(loan), _) => loan.is_broken(),
+            (None, _) => self.tty.reset_modes(&io.job),
         }
+        drop(loan);
         if status.signal() == Some(libc::SIGKILL) && !io.job.is_cancelled() {
             self.complain(io, &format!("{name}: closed by the phone, which needed its app slot or its memory"));
         }
@@ -211,8 +232,7 @@ impl Shell {
             command.arg0(to_os(called));
         }
         command.envs(self.environment().map(|(name, value)| (to_os(&name), to_os(&value))));
-        let (cols, rows) = self.tty.size();
-        command.env("COLUMNS", cols.to_string()).env("LINES", rows.to_string()).env("_", path);
+        command.env("_", path);
         command
     }
 
@@ -245,24 +265,39 @@ impl Shell {
     }
 }
 
-/// What a program writes to, and our end when it is not a file by itself.
-fn sink(to: &Output) -> std::io::Result<(File, Option<File>)> {
-    if let Output::File(file) = to {
-        return Ok((file.try_clone()?, None));
+/// What a program writes to, and our end when it is not a file by itself. None for its terminal, if it has one.
+fn sink(to: &Output, has_terminal: bool) -> std::io::Result<(Option<File>, Option<File>)> {
+    match to {
+        Output::File(file) => Ok((Some(file.try_clone()?), None)),
+        Output::Tty(_) if has_terminal => Ok((None, None)),
+        _ => {
+            let (reader, writer) = pipe()?;
+            Ok((Some(writer), Some(reader)))
+        }
     }
-    let (reader, writer) = pipe()?;
-    Ok((writer, Some(reader)))
 }
 
 /// Nothing that would make std fork instead of posix_spawn (`current_dir`,
 /// `pre_exec`): a fork needs a free app slot, a spawn may take one from an app
 /// in the background. So the folder is set for the whole process meanwhile.
-fn spawn(command: &mut Command, folder: &str) -> std::io::Result<Child> {
+fn in_folder<T>(folder: &str, spawn: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
     let _lock = STARTING.lock().unwrap();
     std::env::set_current_dir(folder)?;
-    let child = command.spawn();
+    let started = spawn();
     let _ = std::env::set_current_dir("/");
-    child
+    started
+}
+
+/// Until a program has ended.
+fn wait(pid: i32) -> std::io::Result<ExitStatus> {
+    let mut status = 0;
+    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(ExitStatus::from_raw(status))
 }
 
 /// A thread beside a program. The system's own error would read as one about the program.
@@ -437,8 +472,4 @@ impl StdinPipe {
         }
         left
     }
-}
-
-fn set_nonblocking(file: &File) {
-    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
 }

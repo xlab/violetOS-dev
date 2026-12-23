@@ -73,7 +73,7 @@ fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
         None => converse(&mut shell),
     };
     for background in shell.background.lock().unwrap().iter().filter(|background| !background.fate().stays) {
-        background.job.signal(libc::SIGKILL);
+        background.job.hang_up();
     }
     // Wakes a job that waits for the page to draw: nothing is drawn after EXIT.
     tty.close();
@@ -107,6 +107,8 @@ fn run_one(shell: &mut Shell, line: &str) -> i32 {
 
 fn converse(shell: &mut Shell) -> i32 {
     (shell.interactive, shell.nested) = (true, 1);
+    // Many programs ask for this instead of TERM.
+    shell.export("COLORTERM", "truecolor".into());
     let tty = shell.tty.clone();
     let print = |text: &str| tty.write(text.as_bytes(), None);
     let _ = print("The shell of this phone. \x1b[1mhelp\x1b[0m lists its commands.\n");

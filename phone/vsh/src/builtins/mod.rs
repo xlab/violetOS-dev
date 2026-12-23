@@ -9,6 +9,7 @@ mod printf;
 mod regex;
 mod script;
 mod session;
+mod stty;
 mod test;
 mod text;
 mod violet;
@@ -52,7 +53,7 @@ pub fn names() -> impl Iterator<Item = &'static str> {
 
 /// Whether bash runs it inside itself too, and not as a program.
 fn is_of_the_shell(name: &str) -> bool {
-    let programs = ["env", "sh", "which", "sleep", "date", "uname", "hostname", "uptime", "id", "tty", "clear", "reset"];
+    let programs = ["env", "sh", "which", "sleep", "date", "uname", "hostname", "uptime", "id", "tty", "stty", "clear", "reset"];
     session::BUILTINS.iter().chain(script::BUILTINS).any(|builtin| builtin.name == name) && !programs.contains(&name)
 }
 
@@ -339,9 +340,15 @@ fn help(call: &mut Call) -> io::Result<i32> {
             writeln!(call.out, "  {:<10} {}", builtin.name, builtin.usage)?;
         }
     }
+    // An image without this file has no terminals to give.
+    let programs = if Path::new("/dev/ptmx").exists() {
+        "What you start here has a terminal: vi, watch and fx work"
+    } else {
+        "A program has pipes, not a terminal: full-screen ones do not work"
+    };
     writeln!(
         call.out,
-        "\x1b[1mPrograms\x1b[0m\n  /bin/python3. A program has pipes, not a terminal: full-screen ones do not work.\n\
+        "\x1b[1mPrograms\x1b[0m\n  /bin/python3, /apps/vsh/*. {programs}.\n\
          \x1b[1mLanguage\x1b[0m\n  | |& < > >> 2>&1 &> && || ; & ! {{ }} ( ) if while until for case NAME() {{ }}\n  \
          $NAME ${{NAME...}} NAME=( ) $(command) $(( )) (( )) [[ ]] {{a,b}} {{1..9}} * ? [a-z] <<END <<< <(command)\n  \
          Not here: descriptors above 2 for programs, >( ), select, coproc, +( )"

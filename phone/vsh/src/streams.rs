@@ -1,7 +1,7 @@
 //! Where a command reads and writes.
 
 use crate::job::{Job, cancelled};
-use crate::tty::Tty;
+use crate::tty::{Reading, Tty};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -137,11 +137,13 @@ pub struct Reader {
     pub until: Option<Instant>,
     /// Bytes that are there: reading them does not wait, so nothing has to be asked before.
     there: usize,
+    /// From its first read on: what is typed is not for a program meanwhile.
+    reading: Option<Reading>,
 }
 
 impl Reader {
     pub fn new(from: Input, job: &Arc<Job>) -> Reader {
-        Reader { from, job: job.clone(), check: Job::check, at_once: false, until: None, there: 0 }
+        Reader { from, job: job.clone(), check: Job::check, at_once: false, until: None, there: 0, reading: None }
     }
 
     /// For a command that is part of the shell: a trap runs after it, and what is there to be read is not lost.
@@ -224,9 +226,18 @@ impl Read for Reader {
                 self.there = self.there.saturating_sub(count);
                 Ok(count)
             }
-            Input::Tty(tty) => tty.read(buffer, self.until, || self.job.is_cancelled()),
+            Input::Tty(tty) => {
+                if self.reading.is_none() {
+                    self.reading = tty.reading(&self.job);
+                }
+                tty.read(buffer, self.until, || self.job.is_cancelled())
+            }
         }
     }
+}
+
+pub fn set_nonblocking(file: &File) {
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
 }
 
 /// What a pipe takes at once when it takes something.

@@ -165,7 +165,7 @@ fn take(frame: Frame, outbox: &Arc<Outbox>, panes: &Panes) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::frame::*;
     use crate::tty::RESET_MODES;
@@ -173,7 +173,7 @@ mod tests {
     use std::net::TcpListener;
 
     /// The page's end of a served connection.
-    struct Page {
+    pub struct Page {
         stream: TcpStream,
         decoder: Decoder,
         frames: Vec<Frame>,
@@ -197,15 +197,28 @@ mod tests {
             page
         }
 
-        fn send(&mut self, kind: u8, pane: u16, payload: &[u8]) {
+        pub fn send(&mut self, kind: u8, pane: u16, payload: &[u8]) {
             let mut bytes = Vec::new();
             put(&mut bytes, kind, pane, payload);
             self.stream.write_all(&bytes).unwrap();
         }
 
         fn open(&mut self, pane: u16, command: &str) {
-            let mut payload = vec![80, 0, 24, 0, 4, 0];
-            payload.extend_from_slice(b"dumb");
+            self.open_with(pane, "dumb", command);
+        }
+
+        /// A pane that somebody types into, up to its first prompt. As `pipes` its programs find no terminal, as on an image
+        /// without /dev/ptmx.
+        pub fn typed_into(term: &str) -> Page {
+            let mut page = Page::new();
+            page.open_with(1, term, "");
+            page.until(1, PROMPT);
+            page
+        }
+
+        fn open_with(&mut self, pane: u16, term: &str, command: &str) {
+            let mut payload = vec![80, 0, 24, 0, term.len() as u8, 0];
+            payload.extend_from_slice(term.as_bytes());
             payload.extend_from_slice(&(command.len() as u16).to_le_bytes());
             payload.extend_from_slice(command.as_bytes());
             self.send(OPEN, pane, &payload);
@@ -213,27 +226,57 @@ mod tests {
 
         fn more(&mut self) {
             let mut buffer = [0; 4096];
-            let count = self.stream.read(&mut buffer).expect("nothing more came");
+            let count = match self.stream.read(&mut buffer) {
+                // Linux may end a read that has a time limit when a program of another test ends.
+                Err(error) if error.kind() == ErrorKind::Interrupted => return,
+                result => result.expect("nothing more came"),
+            };
             assert!(count > 0, "the phone hung up");
             self.frames.extend(self.decoder.push(&buffer[..count]).unwrap());
         }
 
-        fn next(&mut self, kind: u8, pane: u16) -> Vec<u8> {
+        pub fn next(&mut self, kind: u8, pane: u16) -> Vec<u8> {
+            let started = Instant::now();
             loop {
                 if let Some(at) = self.frames.iter().position(|frame| (frame.kind, frame.pane) == (kind, pane)) {
                     return self.frames.remove(at).payload;
                 }
+                assert!(started.elapsed() < Duration::from_secs(20), "it does not come");
                 self.more();
             }
         }
 
         /// What the pane shows, up to and with `last`.
-        fn until(&mut self, pane: u16, last: &str) -> String {
+        pub fn until(&mut self, pane: u16, last: &str) -> String {
             let mut seen = String::new();
             while !seen.ends_with(last) {
-                seen += &String::from_utf8(self.next(DATA, pane)).unwrap();
+                let started = Instant::now();
+                while !self.frames.iter().any(|frame| (frame.kind, frame.pane) == (DATA, pane)) {
+                    assert!(started.elapsed() < Duration::from_secs(20), "no {last:?} after {seen:?}");
+                    self.more();
+                }
+                let shown = self.next(DATA, pane);
+                self.send(CREDIT, pane, &(shown.len() as u32).to_le_bytes());
+                seen += &String::from_utf8(shown).unwrap();
             }
             seen
+        }
+
+        /// What a line shows, typed at the prompt of the only pane.
+        pub fn run(&mut self, line: &str) -> String {
+            self.send(DATA, 1, format!("{line}\r").as_bytes());
+            self.shows()
+        }
+
+        /// The same for a line that runs already.
+        pub fn shows(&mut self) -> String {
+            let mut shown = self.until(1, PROMPT);
+            // The editor may have drawn that line again.
+            while !shown.contains("\x1b]133;D;") {
+                shown += &self.until(1, PROMPT);
+            }
+            let shown = shown.split_once("\x1b]133;D;").unwrap().0;
+            shown.split_once("\x1b]133;C;").map_or(shown, |(_, line)| line.split_once('\x07').unwrap().1).to_string()
         }
 
         /// Everything the pane shows until it ends, and its status.
@@ -244,7 +287,7 @@ mod tests {
         }
     }
 
-    const PROMPT: &str = "$ \x1b]133;B\x07";
+    pub const PROMPT: &str = "$ \x1b]133;B\x07";
 
     #[test]
     fn a_session() {
@@ -266,9 +309,7 @@ mod tests {
 
     #[test]
     fn exec_is_for_the_lines_that_follow() {
-        let mut page = Page::new();
-        page.open(1, "");
-        page.until(1, PROMPT);
+        let mut page = Page::typed_into("dumb");
         let file = std::env::temp_dir().join(format!("vsh-test-{}-kept", std::process::id()));
         for (line, shows) in [(format!("exec 3>&1 > {}", file.display()), ""), ("echo a; echo b >&3".into(), "b\r\n"), ("exec > /dev/tty; echo c".into(), "c\r\n")] {
             page.send(DATA, 1, format!("{line}\r").as_bytes());
@@ -336,27 +377,25 @@ mod tests {
 
     #[test]
     fn closing_a_pane_that_waits_for_a_pipe() {
-        let mut page = Page::new();
-        page.open(1, "");
-        page.until(1, PROMPT);
-        page.send(DATA, 1, b"{ /bin/sleep 61 & echo $!; } | cat\r");
-        page.until(1, "\x07");
-        let shown = page.until(1, "\r\n");
-        let pid: i32 = shown.trim().parse().unwrap();
-        page.send(CLOSE, 1, &[]);
-        page.next(EXIT, 1);
-        let started = Instant::now();
-        while unsafe { libc::kill(pid, 0) } == 0 {
-            assert!(started.elapsed() < Duration::from_secs(5), "its background program is still there");
-            thread::sleep(Duration::from_millis(10));
+        for term in ["dumb", "pipes"] {
+            let mut page = Page::typed_into(term);
+            page.send(DATA, 1, b"{ /bin/sleep 61 & echo $!; } | cat\r");
+            page.until(1, "\x07");
+            let shown = page.until(1, "\r\n");
+            let pid: i32 = shown.trim().parse().unwrap();
+            page.send(CLOSE, 1, &[]);
+            page.next(EXIT, 1);
+            let started = Instant::now();
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(started.elapsed() < Duration::from_secs(5), "{term}: its background program is still there");
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
     #[test]
     fn a_program_that_takes_no_notice_of_an_interrupt() {
-        let mut page = Page::new();
-        page.open(1, "");
-        page.until(1, PROMPT);
+        let mut page = Page::typed_into("pipes");
         page.send(DATA, 1, b"/bin/sh -c 'trap : INT; echo on; while :; do sleep 0.01; done'\r");
         page.until(1, "on\r\n");
         page.send(DATA, 1, b"ls\r\x03");
@@ -367,26 +406,25 @@ mod tests {
 
     #[test]
     fn a_killed_program_leaves_the_terminal_in_order() {
-        let mut page = Page::new();
-        page.open(1, "");
-        page.until(1, PROMPT);
-        let full_screen = |end: &str| format!("/bin/sh -c 'printf \"\\033[?1049h\\033[?25l\"; {end}'\r");
-        page.send(DATA, 1, full_screen("kill -9 $$").as_bytes());
-        let shown = page.until(1, PROMPT);
-        assert!(shown.contains(&format!("\x1b[?25l{RESET_MODES}/bin/sh: closed by the phone")), "{shown:?}");
-        page.send(DATA, 1, full_screen("exit 3").as_bytes());
-        assert!(!page.until(1, PROMPT).contains(RESET_MODES));
-        // Another command may be in front of a job in the background.
-        page.send(DATA, 1, b"/bin/sleep 60 & kill %1; wait; reset\r");
-        let shown = page.until(1, PROMPT);
-        assert_eq!(shown.matches(RESET_MODES).count(), 1, "{shown:?}");
+        for term in ["dumb", "pipes"] {
+            let mut page = Page::typed_into(term);
+            let full_screen = |end: &str| format!("/bin/sh -c 'printf \"\\033[?1049h\\033[?25l\"; {end}'\r");
+            page.send(DATA, 1, full_screen("kill -9 $$").as_bytes());
+            let shown = page.until(1, PROMPT);
+            let closed = format!("\x1b[?25l{RESET_MODES}/bin/sh: closed by the phone");
+            assert!(shown.contains(&closed), "{term}: {shown:?}");
+            page.send(DATA, 1, full_screen("exit 3").as_bytes());
+            assert!(!page.until(1, PROMPT).contains(RESET_MODES), "{term}");
+            // Another command may be in front of a job in the background.
+            page.send(DATA, 1, b"/bin/sleep 60 & kill %1; wait; reset\r");
+            let shown = page.until(1, PROMPT);
+            assert_eq!(shown.matches(RESET_MODES).count(), 1, "{term}: {shown:?}");
+        }
     }
 
     #[test]
     fn less_takes_every_key_that_comes() {
-        let mut page = Page::new();
-        page.open(1, "");
-        page.until(1, PROMPT);
+        let mut page = Page::typed_into("dumb");
         page.send(DATA, 1, b"seq 100 | less\r");
         page.until(1, "\x1b[7m23%\x1b[0m\x1b[K");
         for (keys, first, last) in [
@@ -423,9 +461,7 @@ mod tests {
 
     #[test]
     fn the_page_hangs_up() {
-        let mut page = Page::new();
-        page.open(1, "");
-        page.until(1, PROMPT);
+        let mut page = Page::typed_into("dumb");
         page.send(DATA, 1, b"sleep 60\r");
         page.until(1, "\x07");
         page.stream.shutdown(std::net::Shutdown::Both).unwrap();

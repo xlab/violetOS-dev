@@ -1078,8 +1078,13 @@ impl Shell {
         let io = self.last_streams(outer);
         let (last, others) = stages.split_last().unwrap();
         self.tell_command(last);
+        // The last program is the one that asks for keys, as in `git log | less`: /dev/tty is for that.
+        let last_program = stages.iter().rposition(|stage| self.names_a_program(stage)).unwrap_or(0);
         let run = |mut shell: Shell, stage: &Command, streams: Streams| {
             let mut streams = shell.inside(streams);
+            if stages[..last_program].iter().any(|before| std::ptr::eq(before, stage)) {
+                streams.job.leave_terminal();
+            }
             shell.status = shell.command(alone(stage).as_ref().unwrap_or(stage), &mut streams);
             shell.finish(&streams)
         };
@@ -1120,6 +1125,12 @@ impl Shell {
         self.statuses = statuses;
         let mut failures = self.statuses.iter().rev().copied().filter(|&status| status != 0);
         if self.options.pipefail { failures.next().unwrap_or(0) } else { *self.statuses.last().unwrap() }
+    }
+
+    /// Whether it runs one, as far as that can be seen before.
+    fn names_a_program(&self, command: &Command) -> bool {
+        let Body::Simple(simple) = &command.body else { return false };
+        simple.words.first().and_then(Word::plain).is_some_and(|name| !self.functions.contains_key(name) && builtins::find(stands_in(name)).is_none())
     }
 
     fn tell_command(&mut self, command: &Command) {
@@ -1669,9 +1680,9 @@ impl Shell {
         }
     }
 
-    /// The phone has no terminals, a pane is one all the same: `exec > /dev/tty` undoes `exec > file`.
+    /// The one that its commands have, which is not that of any program: `exec > /dev/tty` undoes `exec > file`.
     fn is_own_terminal(&self, name: &str) -> bool {
-        name == "/dev/tty" && !self.tty.unattended
+        !self.tty.unattended && (name == "/dev/tty" || (name.starts_with("/dev/pts/") && self.tty.terminal().is_some_and(|pty| pty.name == name)))
     }
 
     fn writes(&self, name: &str, append: bool, io: &Streams) -> io::Result<Output> {

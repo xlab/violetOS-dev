@@ -1,9 +1,11 @@
-//! What a shell runs: processes, and built-ins that look at `is_cancelled`. The phone has no process groups, so each
-//! process is signalled by itself; what it started in turn is not reached.
+//! What a shell runs: processes, and built-ins that look at `is_cancelled`. All programs without a terminal are in the
+//! shell's own process group, so each is signalled by itself; what it started in turn is not reached. One that has the
+//! pane's terminal leads a group and is signalled with it (pty.rs).
 //!
 //! Each shell has a job of its own, also a subshell or a script, though these are threads. So a signal is to each of
 //! them what it is to a process: they all get it, and each does with it what its own traps say.
 
+use crate::pty::Pty;
 use crate::signals::{self, kill};
 use crate::tty::Tty;
 use std::collections::BTreeMap;
@@ -18,6 +20,8 @@ const PATIENCE: Duration = Duration::from_millis(500);
 const STARTING: Duration = Duration::from_secs(2);
 /// And how long from its first `$(...)` on, which may take any time.
 const SUBSTITUTING: Duration = Duration::from_millis(200);
+/// And how long a program may take to end when its terminal has gone.
+const LEAVING: Duration = Duration::from_secs(3);
 
 pub struct Job {
     /// What `$!` calls it when it is more than a program, `$$` when it is a script and `$BASHPID` when it is a subshell.
@@ -37,6 +41,8 @@ pub struct Job {
     heard: AtomicUsize,
     /// How many threads of the shell it needs to go on.
     busy: AtomicIsize,
+    /// The terminal is for a program after this one in the pipeline.
+    leaves_terminal: AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -85,8 +91,7 @@ fn first(set: u64) -> Option<i32> {
 #[derive(Default)]
 struct State {
     trapped: Trapped,
-    /// Its programs, and the signals that the shell has sent each, as bits.
-    programs: Vec<(i32, u64)>,
+    programs: Vec<Program>,
     /// The shells in it.
     inner: Vec<Weak<Job>>,
     /// The program that is all there is to it, or None: it is more than that.
@@ -99,15 +104,28 @@ struct State {
     unanswered: Option<Instant>,
 }
 
+struct Program {
+    pid: i32,
+    /// The terminal that it has. Without one it has pipes and files.
+    pty: Option<Arc<Pty>>,
+    /// The signals that the shell has sent it, as bits.
+    sent: u64,
+}
+
+impl Program {
+    fn send(&mut self, signal: i32) {
+        self.sent |= bit(signal);
+        match &self.pty {
+            Some(pty) => pty.signal(self.pid, signal),
+            None => drop(kill(self.pid, signal)),
+        }
+    }
+}
+
 impl State {
     /// To its programs. `again`: also to those that have got it from the shell before.
     fn send(&mut self, signal: i32, again: bool) {
-        for (pid, sent) in &mut self.programs {
-            if again || *sent & bit(signal) == 0 {
-                *sent |= bit(signal);
-                let _ = kill(*pid, signal);
-            }
-        }
+        self.programs.iter_mut().filter(|program| again || program.sent & bit(signal) == 0).for_each(|program| program.send(signal));
     }
 }
 
@@ -180,6 +198,7 @@ impl Job {
             survived: false.into(),
             heard: signals::heard().into(),
             busy: 0.into(),
+            leaves_terminal: false.into(),
             state: Mutex::default(),
             changed: Condvar::new(),
         }
@@ -219,6 +238,15 @@ impl Job {
             job.all(change);
         }
         self.changed.notify_all();
+    }
+
+    /// Only one program can have the terminal as its own, which /dev/tty is then.
+    pub fn leave_terminal(&self) {
+        self.leaves_terminal.store(true, SeqCst);
+    }
+
+    pub fn leaves_terminal(&self) -> bool {
+        self.leaves_terminal.load(SeqCst) || self.outer.as_ref().is_some_and(|outer| outer.leaves_terminal())
     }
 
     pub fn known(self: &Arc<Job>, tty: &Arc<Tty>) -> Known {
@@ -385,28 +413,34 @@ impl Job {
 
     /// A program of it runs now. What ended the shell while that started was too early for it, so it gets that here.
     /// Whether there was a ^C before it: it is not this program then that takes it.
-    pub fn add(&self, pid: i32) -> bool {
+    pub fn add(&self, pid: i32, pty: Option<Arc<Pty>>) -> bool {
         let mut state = self.state.lock().unwrap();
         let pending = self.pending.load(SeqCst);
-        let signal = first(pending & !state.trapped.handled);
-        state.programs.push((pid, signal.map_or(0, bit)));
-        if let Some(signal) = signal {
-            let _ = kill(pid, signal);
+        let mut program = Program { pid, pty, sent: 0 };
+        if let Some(signal) = first(pending & !state.trapped.handled) {
+            program.send(signal);
         }
+        state.programs.push(program);
         pending & bit(libc::SIGINT) != 0
     }
 
     pub fn remove(&self, pid: i32) {
-        self.state.lock().unwrap().programs.retain(|(program, _)| *program != pid);
+        self.state.lock().unwrap().programs.retain(|program| program.pid != pid);
     }
 
     pub fn pids(&self) -> Vec<i32> {
         let mut pids = Vec::new();
-        self.all(&mut |_, state| pids.extend(state.programs.iter().map(|(pid, _)| pid)));
+        self.all(&mut |_, state| pids.extend(state.programs.iter().map(|program| program.pid)));
         pids
     }
 
     pub fn interrupt(&self) {
+        let mut has_terminal = false;
+        self.all(&mut |_, state| has_terminal |= state.programs.iter().any(|program| program.pty.is_some()));
+        // As everywhere: what takes no notice has ^\, or does something else with ^C.
+        if has_terminal {
+            return self.signal(libc::SIGINT);
+        }
         let first = *self.state.lock().unwrap().unanswered.get_or_insert_with(Instant::now);
         self.all(&mut |_, state| state.unanswered = Some(first));
         self.signal(if first.elapsed() >= PATIENCE { libc::SIGKILL } else { libc::SIGINT });
@@ -472,6 +506,42 @@ impl Job {
         });
     }
 
+    /// The page has said the size of its terminal. The system tells only the program that owns that, and only when it `is_new`.
+    /// But a page that has connected again wants to see everything again.
+    pub fn has_size(&self, is_new: bool) {
+        self.all(&mut |_, state| {
+            let hears = |program: &Program| program.pty.as_ref().is_some_and(|pty| !(is_new && pty.is_owned_by(program.pid)));
+            state.programs.iter_mut().filter(|program| hears(program)).for_each(|program| program.send(libc::SIGWINCH));
+        });
+    }
+
+    /// Its terminal has gone. Programs hear of that (SIGHUP) and may take a moment to end; the rest ends now.
+    pub fn hang_up(self: &Arc<Job>) {
+        let mut waits = false;
+        self.all(&mut |job, state| {
+            job.take(libc::SIGKILL, false, state);
+            for program in &mut state.programs {
+                match &program.pty {
+                    // The system tells this one.
+                    Some(pty) if pty.is_owned_by(program.pid) => waits = true,
+                    Some(_) => {
+                        waits = true;
+                        program.send(libc::SIGHUP);
+                    }
+                    None => program.send(libc::SIGKILL),
+                }
+            }
+        });
+        let job = self.clone();
+        let later = move || {
+            std::thread::sleep(LEAVING);
+            job.signal(libc::SIGKILL);
+        };
+        if waits && std::thread::Builder::new().spawn(later).is_err() {
+            self.signal(libc::SIGKILL);
+        }
+    }
+
     /// The signal came from outside, as the `count`th: it is told to each shell once.
     pub fn hear(&self, signal: i32, count: usize, alone: bool) {
         if self.heard.fetch_max(count, SeqCst) < count {
@@ -533,7 +603,7 @@ mod tests {
         let job = Job::new();
         // It has a handler for ^C, and takes no notice.
         let mut child = Command::new("/bin/sh").args(["-c", "trap : INT; while :; do sleep 0.01; done"]).spawn().unwrap();
-        job.add(child.id() as i32);
+        job.add(child.id() as i32, None);
         std::thread::sleep(Duration::from_millis(100));
         job.interrupt();
         std::thread::sleep(PATIENCE);

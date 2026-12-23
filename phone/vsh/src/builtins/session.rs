@@ -2,9 +2,11 @@
 
 use super::printf::{echo, printf};
 use super::script::{declaration, functions};
+use super::stty::{stty, terminal};
 use super::{Builtin, Call, help, number, pause, unknown, usage};
 use crate::bytes::{self, decode, encode, from_os};
 use crate::phone;
+use crate::pty::{self, Modes};
 use crate::pane::ending;
 use crate::parse::escape::in_quotes;
 use crate::job::{Job, Process, cancelled, known};
@@ -14,7 +16,7 @@ use crate::standalone::{Request, Source};
 use crate::streams::Input;
 use crate::tty::RESET_MODES;
 use std::ffi::CString;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,6 +50,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "uptime", usage: "[-p]", run: uptime },
     Builtin { name: "id", usage: "[-u | -g]", run: id },
     Builtin { name: "tty", usage: "[-s]  whether somebody types what it would read", run: tty },
+    Builtin { name: "stty", usage: "[-a | -g | size | sane | raw | cooked | [-]echo | rows N | cols N | intr KEY ..]  what the terminal of programs does", run: stty },
     Builtin { name: "jobs", usage: "[-p] [-r | -s] [%JOB]..  commands started with &; $! is the last", run: jobs },
     Builtin { name: "wait", usage: "[-n] [-p NAME] [%JOB | PID]..  until they end; -n: until one does", run: wait },
     Builtin { name: "disown", usage: "[-h] [-a | -r | %JOB | PID]..  jobs that do not end with the pane", run: disown },
@@ -548,12 +551,16 @@ fn uptime(call: &mut Call) -> io::Result<i32> {
 
 fn tty(call: &mut Call) -> io::Result<i32> {
     let options = call.options("s", "")?;
-    let is_pane = matches!(call.io.input, Input::Tty(_));
+    let name = match &call.io.input {
+        // Where programs have pipes, nothing has a name for it but this one.
+        Input::Tty(tty) => Some(tty.terminal().map_or("/dev/tty".into(), |pty| pty.name.clone())),
+        Input::File(file) if file.is_terminal() => Some(pty::name(file).unwrap_or("/dev/tty".into())),
+        _ => None,
+    };
     if !options.has('s') {
-        // A pane is no file. This name is the one that programs have for wherever they are.
-        writeln!(call.out, "{}", if is_pane { "/dev/tty" } else { "not a tty" })?;
+        writeln!(call.out, "{}", name.as_deref().unwrap_or("not a tty"))?;
     }
-    Ok(!is_pane as i32)
+    Ok(name.is_none() as i32)
 }
 
 fn id(call: &mut Call) -> io::Result<i32> {
@@ -912,6 +919,12 @@ fn clear(call: &mut Call) -> io::Result<i32> {
 }
 
 fn reset(call: &mut Call) -> io::Result<i32> {
+    if let Some(terminal) = terminal(call)
+        && let Some(mut modes) = Modes::of(terminal.file())
+    {
+        modes.make_sane();
+        modes.set(terminal.file())?;
+    }
     call.out.write_all(RESET_MODES.as_bytes())?;
     clear(call)
 }
