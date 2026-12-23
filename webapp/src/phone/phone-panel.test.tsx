@@ -1,8 +1,9 @@
 import {act} from 'react';
 import {createRoot, type Root} from 'react-dom/client';
-import {afterEach, beforeEach, expect, test, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, test, vi} from 'vitest';
 import type {Machine, MachineState} from '../machine/types';
 import {MachineContext} from '../machine/use-machine';
+import type {FullScreen} from './full-screen';
 import {PhonePanel} from './phone-panel';
 
 const OFF: MachineState = {
@@ -44,6 +45,14 @@ const find = (name: string) => {
 const click = (name: string) => act(async () => find(name)!.click());
 const fire = (target: EventTarget, event: Event) => act(async () => void target.dispatchEvent(event));
 const menu = () => [...document.querySelectorAll('[role=menuitem]')].map(row => row.textContent);
+const render = (fullScreen?: FullScreen) =>
+  act(async () =>
+    root.render(
+      <MachineContext value={machine}>
+        <PhonePanel onClose={onClose} fullScreen={fullScreen} />
+      </MachineContext>,
+    ),
+  );
 const status = () => document.querySelector('.phone-title p')!.textContent;
 
 beforeEach(async () => {
@@ -77,13 +86,7 @@ beforeEach(async () => {
   };
   document.body.innerHTML = '<div></div>';
   root = createRoot(document.body.firstElementChild!);
-  await act(async () =>
-    root.render(
-      <MachineContext value={machine}>
-        <PhonePanel onClose={onClose} />
-      </MachineContext>,
-    ),
-  );
+  await render();
 });
 afterEach(async () => {
   await act(async () => root.unmount());
@@ -270,4 +273,159 @@ test('text from the row goes to the phone; an empty row is Return', async () => 
 test('the panel’s own key closes it', async () => {
   await click('Hide Preview');
   expect(onClose).toHaveBeenCalledOnce();
+});
+
+describe('full screen', () => {
+  const full = (more: Partial<FullScreen> = {}): FullScreen => ({on: true, enter: vi.fn(), leave: vi.fn(), fill: null, setFill: vi.fn(), hint: '', ...more});
+  const drawer = () => document.querySelector<HTMLElement>('.phone-drawer')!;
+  const open = () => !drawer().hasAttribute('inert') && document.querySelector('.phone-room')!.hasAttribute('data-open');
+  const row = (name: string) => [...drawer().querySelectorAll('button')].find(button => (button.getAttribute('aria-label') ?? button.textContent) === name)!;
+  const press = (name: string) => act(async () => row(name).click());
+  const size = (width: number, height: number) => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(width);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(height);
+  };
+  beforeEach(() => size(393, 852));
+  afterEach(() => void vi.restoreAllMocks());
+
+  test('nothing of it shows on a computer', async () => {
+    await set(RUNNING);
+    expect(document.querySelector('.phone-room')).toBeNull();
+    await click('Preview options');
+    expect(menu()).not.toContain('Full Screen');
+  });
+
+  test('the slip and the menu ask for it', async () => {
+    const off = full({on: false});
+    await render(off);
+    expect(drawer()).toBeNull();
+    await click('Full Screen');
+    expect(off.enter).toHaveBeenCalledTimes(1);
+    await click('Preview options');
+    await act(async () => [...document.querySelectorAll<HTMLElement>('[role=menuitem]')].find(item => item.textContent === 'Full Screen')!.click());
+    expect(off.enter).toHaveBeenCalledTimes(2);
+  });
+
+  test('keeps the phone’s screen, and shows nothing but it and the slip', async () => {
+    await render(full({on: false}));
+    await set(RUNNING);
+    const screen = document.querySelector('.phone-picture');
+    await render(full());
+    expect(document.querySelector('.phone-picture')).toBe(screen);
+    expect(document.querySelector('.phone-header, .phone-controls, .phone-side-key')).toBeNull();
+    expect(document.querySelector('.phone-panel')!.getAttribute('data-full')).toBe('stretched');
+    expect(open()).toBe(false);
+    await render(full({on: false}));
+    expect(document.querySelector('.phone-picture')).toBe(screen);
+    expect(find('Home')).toBeDefined();
+  });
+
+  test('the drawer takes the focus and gives it back; Escape and a tap beside it close it', async () => {
+    await render(full());
+    await set(RUNNING);
+    find('Phone controls')!.focus();
+    await click('Phone controls');
+    expect(open()).toBe(true);
+    expect(document.activeElement).toBe(drawer());
+    expect(document.querySelector('.phone-body')!.hasAttribute('inert')).toBe(true);
+    await fire(drawer(), new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    expect(open()).toBe(false);
+    expect(document.activeElement).toBe(find('Phone controls'));
+    await click('Phone controls');
+    await act(async () => document.querySelector<HTMLElement>('.phone-shade')!.click());
+    expect(open()).toBe(false);
+  });
+
+  test('its keys do what the panel’s do, and close it when the phone is what one wants to see', async () => {
+    const shown = full();
+    await render(shown);
+    await set(RUNNING);
+    const calls = vi.mocked(machine.sideKey).mock.calls;
+    await click('Phone controls');
+    expect(status()).toBe('In this browser');
+
+    await fire(row('Volume up'), new PointerEvent('pointerdown', {button: 0, bubbles: true}));
+    await fire(row('Volume up'), new PointerEvent('pointerup', {bubbles: true}));
+    expect(calls.splice(0)).toEqual([['volume-up', true], ['volume-up', false]]);
+    expect(document.querySelector('.phone-volume')!.hasAttribute('data-shown')).toBe(true);
+    await press('Mute Sound');
+    expect(machine.setMuted).toHaveBeenCalledWith(true);
+    expect(row('Fill the Screen').getAttribute('aria-checked')).toBe('true');
+    await press('Fill the Screen');
+    expect(shown.setFill).toHaveBeenCalledWith(false);
+    expect(open()).toBe(true);
+
+    await press('Home');
+    expect(machine.home).toHaveBeenCalledOnce();
+    expect(open()).toBe(false);
+    await click('Phone controls');
+    await press('Lock Screen');
+    expect(calls).toEqual([['power', true]]);
+    expect(open()).toBe(false);
+    await click('Phone controls');
+    await press('Exit Full Screen');
+    expect(shown.leave).toHaveBeenCalledOnce();
+  });
+
+  test('a phone that is off has only the way out', async () => {
+    await render(full({hint: 'Share, then Add to Home Screen.'}));
+    await click('Phone controls');
+    const usable = [...drawer().querySelectorAll('button')].filter(button => !button.disabled).map(button => button.textContent);
+    expect(usable).toEqual(['Exit Full Screen', 'Fill the Screen']);
+    expect(drawer().textContent).toContain('Add to Home Screen');
+  });
+
+  test('the device’s keyboard makes the page lower, but not the phone', async () => {
+    let resized = () => {};
+    vi.stubGlobal('ResizeObserver', class { constructor(seen: () => void) { resized = () => seen(); } observe() {} disconnect() {} });
+    const resize = (width: number, height: number) => act(async () => (size(width, height), resized()));
+    const box = () => ((stage: HTMLElement) => [stage.style.width, stage.style.height])(document.querySelector('.phone-stage')!);
+    await render(full());
+    await set(RUNNING);
+    await click('Phone controls');
+    await press('Enter Text');
+    expect(document.activeElement).toBe(document.querySelector('.phone-text input'));
+    await resize(393, 520);
+    expect(box()).toEqual(['393px', '852px']);
+    await click('Close text entry');
+    expect(box()).toEqual(['393px', '852px']);
+    await resize(393, 852);
+    await act(async () => vi.advanceTimersByTime(1000));
+    await resize(393, 740); // the browser's own bars
+    expect(box()).toEqual(['393px', '740px']);
+    await resize(852, 393);
+    expect(document.querySelector('.phone-panel')!.getAttribute('data-full')).toBe('shape');
+    expect(row('Fill the Screen')).toBeUndefined();
+  });
+
+  test('what goes wrong is told over the picture', async () => {
+    await render(full());
+    await set(RUNNING);
+    vi.mocked(machine.home).mockRejectedValue(new Error('timeout'));
+    await click('Phone controls');
+    await press('Home');
+    expect(document.querySelector('.phone-footer [role=alert]')!.textContent).toContain('Couldn’t open Home');
+  });
+
+  test('a finger on the drawer pulls it, and is no press of the key it began on', async () => {
+    await render(full());
+    await set(RUNNING);
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(200);
+    await click('Phone controls');
+    const room = document.querySelector<HTMLElement>('.phone-room')!;
+    const finger = (target: Element, type: string, clientX: number, timeStamp: number) => {
+      const event = new PointerEvent(type, {clientX, clientY: 100, pointerId: 5, button: 0, bubbles: true});
+      Object.defineProperty(event, 'timeStamp', {value: timeStamp});
+      return fire(target, event);
+    };
+    await finger(row('Home'), 'pointerdown', 250, 1);
+    await finger(row('Home'), 'pointermove', 300, 100);
+    expect(room.style.getPropertyValue('--out')).toBe('0.75');
+    await finger(room, 'pointermove', 370, 300);
+    await finger(room, 'pointerup', 370, 310);
+    await fire(row('Home'), new MouseEvent('click', {detail: 1, bubbles: true}));
+    expect(open()).toBe(false);
+    expect(room.style.getPropertyValue('--out')).toBe('');
+    expect(machine.home).not.toHaveBeenCalled();
+  });
 });

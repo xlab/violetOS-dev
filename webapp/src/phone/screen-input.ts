@@ -1,7 +1,9 @@
 import {SCREEN_WIDTH, type Machine} from '../machine/types';
+import {EDGE, EdgeSwipe} from './edge-swipe';
 import {Contacts, Fingers, Pinch} from './fingers';
-import {clamp, toGuest} from './geometry';
+import {clamp, toGuest, type Point} from './geometry';
 import {ScrollTouch, wheelPixels} from './scroll-touch';
+import type {Grip} from './slide';
 
 /** USB HID usages. The phone's text fields have one delete, Backspace. */
 const KEYS: Record<string, number> = {
@@ -30,13 +32,15 @@ export interface ScreenInput {
 /**
  * Sends what happens on the screen to the phone. `screen` takes pointers and the
  * wheel. `typing` is a text field over it that has the focus instead of it:
- * only a text field gets dead keys, input methods and paste.
+ * only a text field gets dead keys, input methods and paste. `drawer` gives what a
+ * swipe from the right edge pulls, in full screen, else null.
  */
 export function attachScreenInput(
   screen: HTMLElement,
   typing: HTMLTextAreaElement,
   machine: Machine,
   onProblem: (error: unknown) => void,
+  drawer: () => Grip | null = () => null,
 ): ScreenInput {
   const contacts = new Contacts(machine);
   const fingers = new Fingers(contacts);
@@ -47,37 +51,59 @@ export function attachScreenInput(
     for (const type of types.split(' '))
       target.addEventListener(type, handle as EventListener, {signal: off.signal, passive: false});
   };
-  const at = (event: MouseEvent) => toGuest(event.clientX, event.clientY, screen.getBoundingClientRect());
+  const guest = ([x, y]: Point) => toGuest(x, y, screen.getBoundingClientRect());
+  const onPage = (event: MouseEvent): Point => [event.clientX, event.clientY];
+  const at = (event: MouseEvent) => guest(onPage(event));
+  const edge = new EdgeSwipe({
+    press: (pointer, from) => {
+      if (machine.getState().touchReady) fingers.press(pointer, guest(from), false);
+    },
+    move: (pointer, to) => fingers.move(pointer, guest(to), false),
+    lift: pointer => fingers.lift(pointer),
+  });
   const liftWheel = () => {
     scroll.lift();
     pinch.lift();
   };
   const letGo = () => {
     liftWheel();
+    edge.forget();
     fingers.liftAll();
+  };
+  const capture = (pointer: number) => {
+    try {
+      screen.setPointerCapture(pointer);
+    } catch {
+      // The pointer is gone already; its pointerup follows.
+    }
   };
 
   on<PointerEvent>(screen, 'pointerdown', event => {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     // A touch brings no keyboard: the phone draws its own.
     if (event.pointerType !== 'touch') typing.focus({preventScroll: true});
+    if (!edge.release()) return;
+    const grip = drawer();
+    if (grip && !fingers.any && event.pointerType === 'touch' && event.clientX >= innerWidth - EDGE) {
+      edge.hold(event.pointerId, onPage(event), performance.now(), grip);
+      return capture(event.pointerId);
+    }
     if (!machine.getState().touchReady) return;
     liftWheel();
-    if (!fingers.press(event.pointerId, at(event), event.altKey)) return;
-    try {
-      screen.setPointerCapture(event.pointerId);
-    } catch {
-      // The pointer is gone already; its pointerup follows.
-    }
+    if (fingers.press(event.pointerId, at(event), event.altKey)) capture(event.pointerId);
   });
   on<PointerEvent>(screen, 'pointermove', event => {
+    if (edge.move(event.pointerId, onPage(event), performance.now())) return;
     if (fingers.any) fingers.move(event.pointerId, at(event), event.altKey);
   });
   on<PointerEvent>(screen, 'pointerup', event => {
+    if (edge.lift(event.pointerId, onPage(event), performance.now())) return;
     fingers.move(event.pointerId, at(event), event.altKey);
     fingers.lift(event.pointerId);
   });
-  on<PointerEvent>(screen, 'pointercancel lostpointercapture', event => fingers.lift(event.pointerId));
+  on<PointerEvent>(screen, 'pointercancel lostpointercapture', event => {
+    if (!edge.drop(event.pointerId)) fingers.lift(event.pointerId);
+  });
   on(screen, 'pointerleave', liftWheel);
   // The focus stays where pointerdown put it, and a long press opens no menu.
   on(screen, 'mousedown contextmenu dragstart', event => event.preventDefault());
@@ -157,6 +183,7 @@ export function attachScreenInput(
       scroll.tick(now);
       pinch.tick(now);
       contacts.flush();
+      edge.tick(now);
     },
     detach() {
       letGo();

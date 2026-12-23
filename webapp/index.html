@@ -7,6 +7,12 @@
     <meta name="description" content="VioletOS, an seL4 phone, running in your browser with a shell on it. Booted by TinyARM, the fastest and most correct AArch64 WebAssembly JIT emulator." />
     <meta name="theme-color" content="#0b0b0b" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <!-- From an iPhone's Home Screen the page has the whole display but the clock's bar. -->
+    <link rel="manifest" href="/site.webmanifest" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="VioletOS" />
     <script>
       // before the first paint; src/app/state/theme.ts keeps it right after that
       (() => {

@@ -1,4 +1,4 @@
-import {afterEach, beforeEach, expect, test, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, test, vi} from 'vitest';
 import type {Machine, MachineState} from '../machine/types';
 import {attachScreenInput, type ScreenInput} from './screen-input';
 
@@ -8,6 +8,7 @@ let answer: () => Promise<void>;
 let screen: HTMLElement;
 let typing: HTMLTextAreaElement;
 let input: ScreenInput;
+let machine: Machine;
 const problems = vi.fn();
 const take = () => sent.splice(0);
 
@@ -23,7 +24,7 @@ beforeEach(() => {
   screen.getBoundingClientRect = () => new DOMRect(0, 0, 360, 800);
   screen.setPointerCapture = () => {};
   const say = (text: string) => (sent.push(text), answer());
-  const machine = {
+  machine = {
     getState: () => state,
     touch: {
       contact: (slot: number, x: number, y: number, kind: number) => sent.push(`${slot}:${x},${y}:${kind}`),
@@ -137,4 +138,71 @@ test('says why the phone did not take it', async () => {
   key('Enter');
   await new Promise(resolve => setTimeout(resolve));
   expect(problems).toHaveBeenCalledWith(locked);
+});
+
+describe('the right edge in full screen', () => {
+  let pulled: string[];
+  let full: boolean;
+  const finger = (type: string, x: number, y: number, id = 1) => pointer(type, x, y, {pointerId: id, pointerType: 'touch'});
+  beforeEach(() => {
+    vi.stubGlobal('innerWidth', 360);
+    pulled = [];
+    full = true;
+    const grip = {grab: () => pulled.push('grab'), pull: (x: number) => pulled.push(`pull ${x}`), letGo: () => pulled.push('let go')};
+    input.detach();
+    input = attachScreenInput(screen, typing, machine, problems, () => (full ? grip : null));
+    take();
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  test('a swipe from it pulls the drawer, and the phone hears nothing', () => {
+    finger('pointerdown', 355, 400);
+    finger('pointermove', 340, 402);
+    finger('pointermove', 280, 410);
+    finger('pointerup', 260, 410);
+    finger('lostpointercapture', 260, 410);
+    input.tick(performance.now() + 1000);
+    expect(pulled).toEqual(['grab', 'pull 340', 'pull 280', 'pull 260', 'let go']);
+    expect(take()).toEqual([]);
+  });
+
+  test('a tap on it is the phone’s, also after the browser let go of the pointer', () => {
+    finger('pointerdown', 355, 400);
+    finger('pointerup', 355, 400);
+    finger('lostpointercapture', 355, 400);
+    expect(take()).toEqual(['0:710,800:1']);
+    input.tick(performance.now() + 1000);
+    expect(take()).toEqual(['0:710,800:3']);
+  });
+
+  test('a second finger presses after the first, each with its own', () => {
+    finger('pointerdown', 355, 400);
+    finger('pointerdown', 100, 100, 2);
+    expect(take()).toEqual(['0:710,800:1', '1:200,200:1']);
+    finger('pointerdown', 356, 200, 3); // while others are down the edge is like anywhere
+    expect(take()).toEqual(['2:712,400:1']);
+  });
+
+  test('a phone that takes no touches yet still has its drawer', () => {
+    state = {touchReady: false};
+    finger('pointerdown', 355, 400);
+    finger('pointerup', 355, 400);
+    input.tick(performance.now() + 1000);
+    expect(take()).toEqual([]);
+    finger('pointerdown', 355, 400, 2);
+    finger('pointermove', 300, 400, 2);
+    expect(pulled).toEqual(['grab', 'pull 300']);
+  });
+
+  test('it is like any other place for a mouse, further in, and out of full screen', () => {
+    pointer('pointerdown', 355, 400);
+    pointer('pointerup', 355, 400);
+    finger('pointerdown', 340, 400);
+    finger('pointerup', 340, 400);
+    full = false;
+    finger('pointerdown', 355, 400);
+    finger('pointerup', 355, 400);
+    expect(take()).toEqual(['0:710,800:1', '0:710,800:3', '0:680,800:1', '0:680,800:3', '0:710,800:1', '0:710,800:3']);
+    expect(pulled).toEqual([]);
+  });
 });

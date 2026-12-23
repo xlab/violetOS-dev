@@ -10,6 +10,14 @@
   background: var(--ground);
 }
 
+/* Opened from the Home Screen: iOS blurs the top, unless something fixed is there. */
+@media (display-mode: standalone) {
+  .app-window {
+    position: fixed;
+    inset: 0 0 auto;
+  }
+}
+
 :where(.app-side, .app-page, .app-source) :where(h1, h2, h3, p, ul, ol, dl, dd) {
   margin: 0;
   padding: 0;
@@ -406,6 +414,22 @@
   z-index: 4;
   background: rgb(0 0 0 / 0.4);
   animation: app-appear 180ms ease-out;
+}
+
+/* a real phone gives it the whole display, whatever the window looks like below */
+[data-full] > .app-phone {
+  inset: 0;
+  z-index: 6;
+  width: auto;
+  background: #000;
+  transform: none;
+  opacity: 1;
+  visibility: visible;
+  transition: none;
+}
+
+[data-full] > .app-main {
+  visibility: hidden;
 }
 
 .app-switcher {

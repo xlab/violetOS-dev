@@ -1,0 +1,330 @@
+/* The phone over the whole display of a real one: the slip that asks for it, and
+   the drawer behind it. Only devices like that have a .phone-room. */
+.phone-panel:has(> .phone-room) {
+  position: relative;
+}
+
+.phone-room {
+  --drawer: calc(232px + env(safe-area-inset-right));
+  --out: 0;
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.phone-room[data-open] {
+  --out: 1;
+}
+
+.phone-room[data-pulled] * {
+  transition: none;
+}
+
+/* -------------------------------------------------------------------- the slip */
+
+/* The tab is 18 px wide; what takes the finger is more. */
+.phone-slip {
+  position: absolute;
+  top: 40%;
+  right: 0;
+  width: 32px;
+  height: 76px;
+  margin-top: -38px;
+  pointer-events: auto;
+  touch-action: none;
+  outline: none;
+  transform: translateX(calc(var(--out) * -1 * var(--drawer)));
+  transition: transform var(--hover);
+  -webkit-touch-callout: none;
+}
+
+.phone-slip span {
+  position: absolute;
+  inset: 6px 0 6px auto;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  color: var(--ink-soft);
+  background: var(--fill);
+  border-radius: 10px 0 0 10px;
+  transition: background var(--hover);
+}
+
+.phone-slip svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 2.25;
+}
+
+.phone-slip:active span {
+  background: var(--fill-hover);
+}
+
+.phone-slip:focus-visible span {
+  outline: 2px solid var(--ink-soft);
+  outline-offset: 1px;
+}
+
+/* Lying down, a notch is in the middle of the side. */
+@media (orientation: landscape) {
+  .phone-slip {
+    top: 76%;
+  }
+}
+
+/* ---------------------------------------------------------------- full screen */
+
+/* Under the browser's bars as well, where it colours them after the page. */
+html:has([data-full]),
+html:has([data-full]) body {
+  overscroll-behavior: none;
+  background: #000;
+}
+
+.phone-panel[data-full] {
+  padding: 0;
+  background: #000;
+  box-shadow: none;
+}
+
+/* Its size comes from phone-panel.tsx: a device's keyboard must not change it. */
+[data-full] > .phone-stage {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  touch-action: none;
+}
+
+[data-full] .phone-body {
+  --screen-height: round(max(1px, min(100cqh, 100cqw / 0.45)), 1px);
+  --body-width: round(var(--screen-height) * 0.45, 1px);
+  height: var(--screen-height);
+  background: none;
+  border-radius: 0;
+}
+
+[data-full='stretched'] .phone-body {
+  width: 100cqw;
+  height: 100cqh;
+}
+
+[data-full] .phone-body::after {
+  content: none;
+}
+
+[data-full] .phone-screen {
+  inset: 0;
+  border-radius: 0;
+}
+
+[data-full] .phone-asleep:focus-visible {
+  border-radius: 0;
+}
+
+[data-full='stretched'] .phone-volume {
+  left: max(10px, env(safe-area-inset-left));
+}
+
+[data-full] .phone-room {
+  z-index: 4;
+}
+
+[data-full] .phone-slip span {
+  color: #fff;
+  background: rgb(60 60 60 / 0.4);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.16);
+}
+
+[data-full] .phone-slip svg {
+  width: 14px;
+  height: 14px;
+  opacity: 0.85;
+  transition: rotate var(--hover);
+}
+
+[data-open] .phone-slip span {
+  background: var(--screen-bg);
+  box-shadow: none;
+}
+
+[data-open] .phone-slip svg {
+  rotate: 180deg;
+}
+
+/* What is typed goes in a row over the picture, just above the device's keyboard. */
+[data-full] > .phone-footer {
+  position: absolute;
+  inset: auto 0 0;
+  z-index: 3;
+  min-height: 0;
+  padding: 8px max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  color: var(--ink);
+  pointer-events: none;
+}
+
+[data-keyboard] [data-full] > .phone-footer {
+  padding-bottom: 8px;
+}
+
+[data-full] > .phone-footer > * {
+  pointer-events: auto;
+}
+
+[data-full] .phone-text {
+  background: var(--raised);
+  border-radius: 14px;
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 4px 16px rgb(0 0 0 / 0.4);
+}
+
+[data-full] .phone-problem {
+  position: static;
+  margin: 0 auto;
+}
+
+/* ------------------------------------------------------------------ the drawer */
+
+.phone-shade {
+  position: absolute;
+  inset: 0;
+  touch-action: none;
+  background: rgb(0 0 0 / 0.45);
+  opacity: var(--out);
+  transition: opacity var(--hover);
+}
+
+[data-open] > .phone-shade {
+  pointer-events: auto;
+}
+
+.phone-drawer {
+  position: absolute;
+  inset: 0 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: var(--drawer);
+  padding: max(16px, env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  touch-action: pan-y;
+  color: var(--ink);
+  background: var(--screen-bg);
+  border-radius: 20px 0 0 20px;
+  visibility: hidden;
+  transform: translateX(calc(100% - var(--out) * 100%));
+  transition:
+    transform var(--hover),
+    visibility 0s 250ms;
+}
+
+:is([data-open], [data-pulled]) > .phone-drawer {
+  visibility: visible;
+  pointer-events: auto;
+  transition-delay: 0s;
+}
+
+.phone-drawer:focus-visible {
+  outline: none;
+}
+
+.phone-drawer > * {
+  flex: none;
+}
+
+.phone-drawer .phone-title {
+  padding: 0 10px;
+}
+
+.phone-drawer > .phone-pill {
+  height: 44px;
+  font-weight: 500;
+  border-radius: 13px;
+}
+
+.phone-drawer .phone-menu-group + .phone-menu-group {
+  padding-top: 12px;
+  margin: 0;
+}
+
+.phone-drawer .phone-menu-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  height: 44px;
+  font-size: 14px;
+}
+
+.phone-drawer .phone-menu-row > svg {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  color: var(--ink-soft);
+  stroke-width: 1.9;
+}
+
+/* On a touch screen :hover stays with what was tapped last. */
+.phone-drawer .phone-menu-row:not(:active, :focus-visible) {
+  background: none;
+}
+
+.phone-drawer .phone-menu-row:active:enabled {
+  background: var(--fill);
+}
+
+.phone-drawer .is-volume span {
+  flex: 1;
+}
+
+.phone-drawer .is-volume:has(:disabled) > * {
+  opacity: 0.4;
+}
+
+.phone-drawer .is-volume .phone-round {
+  width: 34px;
+  height: 34px;
+}
+
+/* Two of them side by side: up and down there is room, across there is not. */
+.phone-drawer .is-volume .phone-round::after {
+  inset: -5px -6px;
+}
+
+.phone-drawer .phone-round[data-pressed] {
+  background: var(--chosen-tile);
+}
+
+.phone-drawer .is-switch::after {
+  width: 36px;
+  height: 22px;
+  margin-left: auto;
+  content: '';
+  background: radial-gradient(circle at 11px 50%, #fff 8px, transparent 8.5px) no-repeat var(--chosen-tile);
+  border-radius: 11px;
+  transition: background var(--hover);
+}
+
+.phone-drawer .is-switch[aria-checked='true']::after {
+  background: radial-gradient(circle at 25px 50%, var(--on-key) 8px, transparent 8.5px) no-repeat var(--key);
+}
+
+.phone-drawer-hint {
+  padding: 12px 10px 0;
+  margin: auto 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-soft);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .phone-drawer {
+    transition-delay: 0s;
+  }
+}

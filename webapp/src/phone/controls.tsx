@@ -1,5 +1,6 @@
 import {ArrowDownToLine, Camera, Check, CircleX, Copy, House} from 'lucide-react';
 import {useEffect, useRef, useState, type FormEvent} from 'react';
+import type {Machine} from '../machine/types';
 import {useMachine, useMachineState} from '../machine/use-machine';
 import {Popover} from './popover';
 import {copyScreenshot, saveScreenshot} from './screenshot';
@@ -10,6 +11,9 @@ const COPIED_MS = 1500;
 interface ControlsProps {
   onProblem(error: unknown): void;
 }
+
+export const goHome = (machine: Machine, onProblem: (error: unknown) => void) =>
+  machine.home().catch(() => onProblem('Couldn’t open Home. Try restarting Preview.'));
 
 /** Home and Screenshot, under the phone. */
 export function Controls({onProblem}: ControlsProps) {
@@ -35,7 +39,7 @@ export function Controls({onProblem}: ControlsProps) {
         type="button"
         title="Go to Home in Preview"
         disabled={!ready}
-        onClick={() => machine.home().catch(() => onProblem('Couldn’t open Home. Try restarting Preview.'))}
+        onClick={() => goHome(machine, onProblem)}
       >
         <House size={17} strokeWidth={2} aria-hidden="true" />
         Home

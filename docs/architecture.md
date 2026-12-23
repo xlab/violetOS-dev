@@ -49,6 +49,22 @@ wall clock and all network sockets are rings and words at fixed physical address
 
 `docs/specs` has these protocols down to the byte, with where each fact was found.
 
+## On a real phone
+
+On a small touch screen (the shorter side under 700 px) a tab on the right edge gives VioletOS the whole display. A second
+tap on it, or a swipe from the right edge, opens a drawer with the phone's controls and the way out.
+
+- **Picture.** Real displays have about the shape of the phone's, so the picture is stretched over all of it. Where that
+  would widen it by over 45% or narrow it by over 25% (unfolded, lying down) it keeps its shape on black. "Fill the
+  Screen" in the drawer overrules this when upright. The device's keyboard covers the picture and does not resize it.
+- **The edge.** A finger that goes down in the last 14 px is held back until it is clear whose it is: 10 px to the left,
+  and it pulls the drawer; anything else, or 120 ms, and the phone gets it from the start (`webapp/src/phone/edge-swipe.ts`).
+  Where the system takes that swipe itself, as Android's Back does, the tab is the way.
+- **Browser.** The state is the page's own, and the browser's full screen comes on top. iPhones have none for pages. There
+  the bars go only when the page is opened from the Home Screen (`site.webmanifest`); iOS keeps the bar with the clock.
+
+The PNG icons are `icon.svg` at their sizes, with square corners where the system rounds them itself.
+
 ## The shell
 
 VioletOS has no terminal app and no shell. `phone/vsh`, one static Rust program, is both: line editing, completion, pipes, jobs

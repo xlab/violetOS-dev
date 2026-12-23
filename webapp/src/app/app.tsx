@@ -23,6 +23,7 @@ import {missingForVm} from './state/browser';
 import {go, usePlace, type Place} from './state/place';
 import {autostart, dockHeight, usePref} from './state/prefs';
 import {dockFit, type ShellAction} from './state/shell';
+import {useFullScreen} from './state/full-screen';
 import {followAppearance} from './state/theme';
 import {useKeyboardRoom, useViewport} from './state/viewport';
 import {useShell, WindowProvider} from './state/window';
@@ -41,6 +42,8 @@ export function App() {
   const wanted = usePref(dockHeight);
   const dock = dockFit(wanted, height);
   const [dragging, setDragging] = useState(false);
+  const fullScreen = useFullScreen(() => act('show-phone'));
+  const full = fullScreen?.on;
   useKeyboardRoom();
   useShortcuts(act);
   useLeaveQuestion(machine);
@@ -71,13 +74,14 @@ export function App() {
         data-phone={layout.phone || undefined}
         data-terminal={layout.terminal}
         data-dragging={dragging || undefined}
+        data-full={full || undefined}
         style={{'--dock': `${dock}px`} as React.CSSProperties}
       >
-        <aside className="app-side" inert={!layout.sidebar}>
+        <aside className="app-side" inert={!layout.sidebar || full}>
           <Sidebar place={place} />
         </aside>
         {compact && layout.sidebar && <button type="button" className="app-scrim" aria-label="Close the sidebar" onClick={() => act('close-drawer')} />}
-        <main className="app-main" inert={compact && (layout.phone || layout.sidebar)}>
+        <main className="app-main" inert={full || (compact && (layout.phone || layout.sidebar))}>
           {(!compact || layout.page) && <TopBar place={place} />}
           <div className="app-page" hidden={!layout.page} key={place.page}>
             <PageOf place={place} onSend={send} />
@@ -89,13 +93,13 @@ export function App() {
             </div>
           </section>
         </main>
-        <aside className="app-phone" aria-label="Phone" inert={!layout.phone || (compact && layout.sidebar)}>
+        <aside className="app-phone" aria-label="Phone" inert={!full && (!layout.phone || (compact && layout.sidebar))}>
           <div className="app-phone-fill">
-            <PhonePanel onClose={() => act(compact ? {tab: 'chat'} : collapsed ? 'chat' : 'phone')} />
+            <PhonePanel onClose={() => act(compact ? {tab: 'chat'} : collapsed ? 'chat' : 'phone')} fullScreen={fullScreen} />
           </div>
-          {collapsed && <SourceBlock />}
+          {collapsed && !full && <SourceBlock />}
         </aside>
-        {compact && <Switcher place={place} />}
+        {compact && !full && <Switcher place={place} />}
       </div>
     </WindowProvider>
   );

@@ -1,0 +1,73 @@
+import {useEffect, useLayoutEffect, useRef, useState, type RefObject} from 'react';
+
+/** The phone over the whole display of a real one (docs/architecture.md). The window
+ *  knows which devices have it, and speaks with the browser. */
+export interface FullScreen {
+  on: boolean;
+  /** Call them in the tap itself: browsers give their full screen only then. */
+  enter(): void;
+  leave(): void;
+  /** What somebody chose for "Fill the Screen", or null. */
+  fill: boolean | null;
+  setFill(fill: boolean): void;
+  /** What this device needs for the browser's bars to go as well, for people. Else ''. */
+  hint: string;
+}
+
+/** As long as a device's keyboard may take to go. */
+const KEYBOARD_GOES_MS = 500;
+
+/** The panel's size in full screen. A device's keyboard makes the page lower: while
+ *  somebody types (`typing`) the phone's picture keeps its size, and the keyboard lies over it. */
+export function useFullSize(panel: RefObject<HTMLElement | null>, on: boolean, typing: boolean): {width: number; height: number} | null {
+  const [size, setSize] = useState<{width: number; height: number} | null>(null);
+  const keyboard = useRef(false);
+  const measure = useRef(() => {
+    const {clientWidth: width, clientHeight: height} = panel.current!;
+    setSize(old => {
+      const same = old?.width === width && (old.height === height || (keyboard.current && old.height > height));
+      return same ? old : {width, height};
+    });
+  }).current;
+
+  useLayoutEffect(() => {
+    if (!on) return;
+    measure();
+    const sizes = new ResizeObserver(measure);
+    sizes.observe(panel.current!);
+    return () => {
+      sizes.disconnect();
+      setSize(null);
+    };
+  }, [on, panel, measure]);
+  useEffect(() => {
+    if (!on) return;
+    if (typing) return void (keyboard.current = true);
+    const timer = setTimeout(() => {
+      keyboard.current = false;
+      measure();
+    }, KEYBOARD_GOES_MS);
+    return () => clearTimeout(timer);
+  }, [on, typing, measure]);
+  return size;
+}
+
+/** As far from the side as Safari still goes back or forward with a finger. */
+const SIDE = 24;
+
+/** Keeps the browser's hands off the fingers on `stage`. Safari asks no touch-action
+ *  before it goes back, forward or to the top, only a touch that is taken. */
+export function useOwnTouches(stage: RefObject<HTMLElement | null>, on: boolean) {
+  useEffect(() => {
+    const {current} = stage;
+    if (!on || !current) return;
+    const take = (event: TouchEvent) => {
+      const {clientX: x} = event.changedTouches[0];
+      // elsewhere there are keys, and a touch that is taken gives no click
+      const free = !(event.target as Element).closest('.phone-live') && x > SIDE && x < innerWidth - SIDE;
+      if (!free && event.cancelable) event.preventDefault();
+    };
+    current.addEventListener('touchstart', take, {passive: false});
+    return () => current.removeEventListener('touchstart', take);
+  }, [stage, on]);
+}

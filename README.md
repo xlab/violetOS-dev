@@ -1,6 +1,7 @@
 # VioletOS on the web
 
-**Live at [violetos.dev](https://violetos.dev).** Use a current Chrome or Edge.
+**Live at [violetos.dev](https://violetos.dev).** Use a current Chrome or Edge. On a phone, open **Phone** at the
+bottom and pull the tab on the right edge: VioletOS fills the display.
 
 VioletOS, the seL4 phone OS, booted in a browser tab. The page looks and works like Violet Agent for Mac: the phone
 sits on the right with its buttons, touch, sound and microphone, and the middle holds the chat and terminal panes that

@@ -1,0 +1,17 @@
+{
+  "id": "/",
+  "name": "VioletOS",
+  "short_name": "VioletOS",
+  "description": "VioletOS, an seL4 phone, running in your browser with a shell on it.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b0b0b",
+  "theme_color": "#0b0b0b",
+  "icons": [
+    {"src": "/icon.svg", "type": "image/svg+xml", "sizes": "any"},
+    {"src": "/icon-192.png", "type": "image/png", "sizes": "192x192"},
+    {"src": "/icon-512.png", "type": "image/png", "sizes": "512x512"},
+    {"src": "/icon-maskable-512.png", "type": "image/png", "sizes": "512x512", "purpose": "maskable"}
+  ]
+}

@@ -54,5 +54,7 @@ export const autostart = pref('autostart', true, isBoolean);
 export const bannerClosed = pref('bannerClosed', false, isBoolean);
 export const sidebarOpen = pref('sidebar', true, isBoolean);
 export const chatHidden = pref('chatHidden', false, isBoolean);
+/** Full screen on a real phone: stretch the picture, or keep its shape. Null: what suits the display. */
+export const fillScreen = pref<boolean | null>('fillScreen', null, isBoolean);
 /** Null until the edge was dragged. */
 export const dockHeight = pref<number | null>('dockHeight', null, Number.isFinite);
