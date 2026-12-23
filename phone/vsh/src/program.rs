@@ -15,7 +15,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -160,7 +160,7 @@ impl Shell {
         let mut pumps = Vec::new();
         for (pipe, to) in [(out_pipe, &io.out), (err_pipe, &io.err)] {
             if let Some(pipe) = pipe {
-                pumps.push(Pump::start(pipe, to.clone(), io.job.clone())?);
+                pumps.push(Pump::start(pipe, to.clone(), &io.job)?);
             }
         }
         let typing = typing.map(|(tty, reader, writer)| Typing::start(name, console, tty, &io.job, reader, writer)).transpose()?;
@@ -307,20 +307,25 @@ fn beside<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> std::i
     thread::Builder::new().spawn(run).map_err(|_| std::io::Error::other("no room for another thread"))
 }
 
+/// More than a pipe holds of what a program had written when it ended.
+const PIPE_HOLDS: usize = 1 << 17;
+
 /// Copies a program's output to the pane.
 struct Pump {
     done: Receiver<()>,
     /// Waiting for the program to write.
     idle: Arc<AtomicBool>,
+    /// How many bytes it has copied.
+    copied: Arc<AtomicUsize>,
     pipe: Arc<File>,
+    job: Arc<Job>,
 }
 
 impl Pump {
-    fn start(pipe: File, to: Output, job: Arc<Job>) -> std::io::Result<Pump> {
+    fn start(pipe: File, to: Output, job: &Arc<Job>) -> std::io::Result<Pump> {
         let (finished, done) = channel();
-        let idle = Arc::new(AtomicBool::new(false));
-        let pump = Pump { done, idle: idle.clone(), pipe: Arc::new(pipe) };
-        let pipe = pump.pipe.clone();
+        let pump = Pump { done, idle: Arc::default(), copied: Arc::default(), pipe: Arc::new(pipe), job: job.clone() };
+        let (idle, copied, pipe, job) = (pump.idle.clone(), pump.copied.clone(), pump.pipe.clone(), job.clone());
         beside(move || {
             // It may outlive the program, and `$(...)` waits for whoever can still write into it: this is not enough for that.
             let text = if let Output::Text(text) = &to { Some(Arc::downgrade(text)) } else { None };
@@ -339,6 +344,7 @@ impl Pump {
                 if count == 0 || !write(&buffer[..count]) {
                     break;
                 }
+                copied.fetch_add(count, SeqCst);
             }
             let _ = finished.send(());
         })?;
@@ -347,10 +353,11 @@ impl Pump {
 
     /// The program ended: waits for the rest of its output. A process it left
     /// behind may hold the pipe open for ever, so an empty pipe is enough. One
-    /// that nobody holds is not quiet: the end of it is still to be read.
+    /// that nobody holds is not quiet: the end of it is still to be read. And if
+    /// that process does not stop writing, ^C ends this.
     fn drain(self) {
-        let mut quiet = 0;
-        while quiet < 3 {
+        let (mut quiet, enough) = (0, self.copied.load(SeqCst) + PIPE_HOLDS);
+        while quiet < 3 && !(self.job.is_cancelled() && (quiet > 0 || self.copied.load(SeqCst) >= enough)) {
             if self.done.recv_timeout(Duration::from_millis(10)) != Err(RecvTimeoutError::Timeout) {
                 return;
             }

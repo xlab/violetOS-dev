@@ -287,6 +287,25 @@ fn what_is_left_of_a_line_gets_no_keys() {
     assert!(soon(|| left() == 0), "they end with the pane");
 }
 
+/// Something goes on writing into the pipe that the shell reads, and is no program of the shell.
+#[test]
+fn what_a_program_leaves_behind_does_not_keep_the_prompt() {
+    let folder = folder("pty-writes");
+    std::fs::write(folder.join("writes"), "import os\nif os.fork() == 0:\n while True: os.write(1, b'x' * 8192)").unwrap();
+    let mut page = Page::typed_into("pipes");
+    page.types(&format!("python3 {}/writes; echo no\r", folder.display()));
+    page.until(1, "x");
+    thread::sleep(Duration::from_millis(100));
+    page.types("\x03");
+    let mut shown = String::new();
+    while !shown.contains("\x1b]133;D;") {
+        shown += &page.until(1, "\x07");
+    }
+    assert!(!shown.contains("no\r\n"));
+    page.send(CLOSE, 1, &[]);
+    page.next(EXIT, 1);
+}
+
 #[test]
 fn what_a_shell_does_at_its_end_is_in_front() {
     for (trap, end, keys, shows) in [
