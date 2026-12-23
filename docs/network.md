@@ -13,8 +13,8 @@ service sees where an HTTPS connection goes but not what is in it. Plain HTTP it
 
 The page uses the service whose address it was built with, `VITE_TUNNEL_URL`. Without one, the phone reaches only what the
 page answers itself: names under `.violet`, and the time. There is no UDP but the clock's, and nothing can connect *to* the
-phone. In the image that this repository makes, programs started in the shell have no network at all: the phone gives that
-permission only to programs under `/apps/NAME`.
+phone. Of the programs started in the shell only those in `/apps/vsh` have the network ([tools.md](tools.md)): the phone
+gives that permission to an app's folder, so Python has none.
 
 ## Protocol
 

@@ -3,7 +3,7 @@
 Status: all sections written, from reading the sources. Only 6.3 was run against a booting guest. Checked by running: the root key snippet (4.2) against
 tools/root_key.py, the offline app recipe (3) against a copy of the runtime's parser rules, the DBL1 value and the VBM1 record in the prebuilt qemu64.bin. The JS in 1.8 is untested. Paths without a prefix are in
 VioletOS at commit 0b23070 (branch `codex/dead-west-121`), which matches the PREBUILT image; `up:` = upstream,
-`main` at 3ffe268b, the checkout in `VioletOS/`; `mac/` = `companion/mac/VioletAgent/`.
+`main` at 3ffe268b, then the checkout in `VioletOS/`; `mac/` = `companion/mac/VioletAgent/`.
 
 Conventions
 - Guest RAM is `0x40000000 .. 0x7fffffff` (1 GiB). File/ArrayBuffer offset = PA - 0x40000000.

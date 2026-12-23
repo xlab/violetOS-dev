@@ -21,11 +21,12 @@ Needs Zig 0.17, Node 26 with pnpm, Rust with the musl target, Python 3, and Dock
 rustup target add aarch64-unknown-linux-musl --toolchain stable
 make init      # clones TinyARM, WraithTerm and VioletOS where missing, builds WraithTerm, installs packages
 make image     # builds the phone's image from VioletOS in Docker: minutes the first time, seconds after
+make tools     # builds the programs that go beside the phone's shell, in Docker: minutes the first time
 make all       # TinyARM for the browser, the phone's shell, and the pack that holds both
 make dev       # http://127.0.0.1:7780
 ```
 
-The first load reads 64 MB; the phone reaches Home a few seconds later.
+The first load reads 79 MB; the phone reaches Home a few seconds later.
 
 `make image` takes the sources from `VioletOS`, or from `VIOLETOS_TREE=...`. All its tools are in a builder image that
 `scripts/builder-image.sh` pulls or, where the registry gives none, builds.
@@ -44,9 +45,10 @@ that copy only while there is no `packs/source/built`.
 | `webapp/src/machine/host` | The host's half of the phone's protocols: touch, commands, power, clock, sound, network, shell |
 | `webapp/src/vm`, `webapp/public/vm` | Starting TinyARM: the machine's config, the disk in OPFS, the VM worker |
 | `webapp/public/licenses.txt` | The licences of the other projects in the site. The phone's image brings its own |
-| `phone/vsh` | The shell that runs on the phone, `/apps/vsh`, in Rust |
+| `phone/vsh` | The shell that runs on the phone, `/apps/vsh/main`, in Rust |
+| `phone/tools` | Recipes for the programs beside it: `fx`, a coding agent, `toybox`, GNU `bash` and `htop` ([docs/tools.md](docs/tools.md)) |
 | `image` | Building the phone's image: the builder image with the tools, the build in it, the apps it must have |
-| `scripts/pack.mjs` | Puts the shell into the image and writes `packs/violetos` |
+| `scripts/pack.mjs` | Puts the shell and the tools into the image and writes `packs/violetos` |
 | `scripts/native.py` | The same phone in the native TinyARM, for work without a browser |
 | `worker`, `tunnel` | The service that opens the phone's TCP connections: a Cloudflare Worker, and the Go program behind it ([docs/network.md](docs/network.md)) |
 | `docs/specs` | What the image needs from its machine and its host, read out of the sources and the binary |
@@ -65,7 +67,7 @@ that copy only while there is no `packs/source/built`.
 ```
 
 The Mac app talks to QEMU through words in guest RAM. The page does the same through the shared memory, so the phone's
-image is unchanged but for one added program. `/apps/vsh` dials `shell.violet:7681`, a name only the page's own network
+image is unchanged but for the shell and the tools added to it. `/apps/vsh` dials `shell.violet:7681`, a name only the page's own network
 relay answers, and one connection carries every pane.
 
 The machine itself is TinyARM's `virt` profile: see
@@ -96,6 +98,7 @@ build with `VITE_PACKS_BASE_URL`. The page shares memory between threads, so eve
 | --- | --- |
 | [architecture.md](docs/architecture.md) | The parts and how they work together |
 | [kernel.md](docs/kernel.md) | seL4, VioletOS, the machine, and how the image is built |
+| [tools.md](docs/tools.md) | Adding programs to the image, and what a Linux program finds there |
 | [local-dev.md](docs/local-dev.md) | Building, running and testing here |
 | [network.md](docs/network.md) | How the phone reaches the internet, and its limits |
 | [deploy-cloudflare.md](docs/deploy-cloudflare.md) | The deployment and the CI workflows |
@@ -105,7 +108,8 @@ build with `VITE_PACKS_BASE_URL`. The page shares memory between threads, so eve
 
 - A browser tab cannot open TCP connections. The phone's go through a service of its own, with limits, when the page is built
   with `VITE_TUNNEL_URL` ([docs/network.md](docs/network.md)). Without it the phone reaches only what the page answers: the
-  clock and the shell. There is no UDP, nothing can connect to the phone, and programs started in the shell have no network.
+  clock and the shell. There is no UDP, nothing can connect to the phone, and of the programs started in the shell only those in
+  `/apps/vsh` have the network.
 - There is no language model behind the chat. What you type runs in the phone's shell, or goes into a prompt for a coding
   agent of yours.
 - The phone's disk lives in the browser (OPFS). Clearing site data erases it.

@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 /** Makes packs/violetos, what the web app and scripts/native.py boot, from the
- *  phone's image and the shell scripts/build-vsh.sh built. tinyarm64.bin stays
- *  as it is; the shell goes into initfs.cpio.
+ *  phone's image, the shell scripts/build-vsh.sh built and the tools
+ *  scripts/build-tools.sh built. tinyarm64.bin stays as it is; the programs go
+ *  into initfs.cpio.
  *
  *    node scripts/pack.mjs
  */
 import {createHash} from 'node:crypto';
-import {copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs';
-import {join, dirname} from 'node:path';
+import {existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {basename, dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,7 +18,12 @@ const SOURCES = ['built', 'app-bundle'].map(name => join(ROOT, 'packs/source', n
 export const SOURCE = SOURCES.find(folder => existsSync(join(folder, 'source.json'))) ?? SOURCES[0];
 /** The licenses of what is in the image. The app's copy has none. */
 const NOTICES = 'THIRD_PARTY_NOTICES.txt';
+/** Where scripts/publish-pack.mjs puts the sources that a licence asks to offer. */
+const SOURCES_URL = process.env.SOURCES_URL || 'https://cdn.violetos.dev/sources';
+const GPL = /GNU GENERAL PUBLIC LICENSE\s+Version [23]/;
 export const SHELL = join(ROOT, 'phone/vsh/target/aarch64-unknown-linux-musl/release/vsh');
+const RECIPES = join(ROOT, 'phone/tools');
+const TOOLS = join(ROOT, 'packs/tools');
 const OUT = join(ROOT, 'packs/violetos');
 
 /** The phone maps this much from INITFS_ADDR. */
@@ -25,6 +31,8 @@ export const INITFS_WINDOW = 0x0600_0000;
 const INITFS_ADDR = 0x4a00_0000;
 /** Two megabytes are far more than the shell needs, and a sign of a debug build. */
 const SHELL_LIMIT = 2 << 20;
+/** The phone's loader reads no larger program. */
+const PROGRAM_LIMIT = 16 << 20;
 
 /** Entries of a "newc" cpio archive: {name, mode, head, start, end}, offsets in `bytes`. */
 export function* entries(bytes) {
@@ -50,22 +58,36 @@ function entry(name, mode, data) {
   return Buffer.concat([header, named, pad(header.length + named.length), data, pad(data.length)]);
 }
 
-/** The archive with /apps/vsh and its manifest. A later entry of the same name
- *  replaces an earlier one on the phone, so the old archive stays as it is up
- *  to its trailer. */
-export function addShell(initfs, shell) {
+const PROGRAM = 0o100755;
+const FILE = 0o100644;
+/** Programs that look for a shell find this one: it answers as bash does. */
+const AS_SCRIPT = Buffer.from('#!/apps/vsh/main\n');
+/** Every app has user 0. */
+const PASSWD = Buffer.from('root:x:0:0:root:/data/vsh:/bin/bash\n');
+
+/** The archive with the shell as the app /apps/vsh, the tools beside it
+ *  ({name, data}), and what makes it the phone's /bin/sh. Only programs under
+ *  /apps/vsh have the permissions of its manifest. A later entry of the same
+ *  name replaces an earlier one on the phone, so the old archive stays as it is
+ *  up to its trailer. */
+export function addPrograms(initfs, shell, tools = []) {
   let manifests;
   let trailer;
   for (const {name, head, start, end} of entries(initfs)) {
-    if (name === 'apps/vsh') throw new Error('the archive already has a shell');
+    if (/^(apps\/vsh|bin\/(ba)?sh|etc\/passwd)$/.test(name)) throw new Error(`the archive already has ${name}`);
     if (name === 'apps/.manifests') manifests = initfs.toString('utf8', start, end);
     if (name === 'TRAILER!!!') trailer = head;
   }
   if (manifests === undefined) throw new Error('not a VioletOS archive: no apps/.manifests');
   const packed = Buffer.concat([
     initfs.subarray(0, trailer),
-    entry('apps/.manifests', 0o100644, Buffer.from(`${manifests.trimEnd()}\n@vsh\ncaps: net audio-out system\n`)),
-    entry('apps/vsh', 0o100755, shell),
+    entry('apps/.manifests', FILE, Buffer.from(`${manifests.trimEnd()}\n@vsh\ncaps: net audio-out system\n`)),
+    entry('apps/vsh', 0o040755, Buffer.alloc(0)),
+    entry('apps/vsh/main', PROGRAM, shell),
+    ...tools.map(({name, data}) => entry(`apps/vsh/${name}`, PROGRAM, data)),
+    entry('bin/sh', PROGRAM, AS_SCRIPT),
+    entry('bin/bash', PROGRAM, AS_SCRIPT),
+    entry('etc/passwd', FILE, PASSWD),
     entry('TRAILER!!!', 0, Buffer.alloc(0)),
   ]);
   if (packed.length > INITFS_WINDOW) throw new Error(`initfs.cpio is ${packed.length} bytes: over the phone's ${INITFS_WINDOW}`);
@@ -76,9 +98,9 @@ const PAGE = 0x1_0000;
 
 /** What the phone's loader asks of a program. It would answer a wrong one with a
  *  bare "Exec format error", so it is refused here. */
-export function checkProgram(program) {
+export function checkProgram(program, name = 'the shell') {
   const refuse = what => {
-    throw new Error(`the shell ${what}`);
+    throw new Error(`${name} ${what}`);
   };
   const {length} = program;
   if (length < 64 || program.toString('latin1', 0, 4) !== '\x7fELF' || program[4] !== 2 || program[5] !== 1) refuse('is not a 64-bit ELF file');
@@ -101,6 +123,7 @@ export function checkProgram(program) {
     }
   }
   if (!used.size) refuse('has nothing to load');
+  if (length > PROGRAM_LIMIT) refuse(`is ${length} bytes, more than the phone loads`);
 }
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -117,6 +140,43 @@ function readShell() {
   return shell;
 }
 
+const archives = folder => (existsSync(folder) ? readdirSync(folder) : []).filter(name => name.endsWith('.tar.gz')).sort().map(name => join(folder, name));
+
+/** The sentence that goes before the licences, for the archives with the sources. */
+export const offer = names => `The seL4 kernel, and GNU bash and htop where they are listed, are under the GNU General Public License.
+The complete source of what is in this image, with the changes made to it and the scripts that build it:
+
+${names.map(name => `  ${SOURCES_URL}/${name}\n`).join('')}`;
+
+export function checkSource(tool, notice, sources) {
+  if (GPL.test(notice) && !sources.length) throw new Error(`${tool} is under the GPL: its tool.json needs "publish_source": true`);
+}
+
+/** What scripts/build-tools.sh built: {programs: [{name, data}], notices, sources: paths} */
+function readTools() {
+  const programs = [];
+  const notices = [];
+  const sources = [];
+  for (const tool of existsSync(RECIPES) ? readdirSync(RECIPES).sort() : []) {
+    const built = join(TOOLS, tool);
+    if (!existsSync(join(built, 'recipe'))) {
+      console.error(`pack: without ${tool}, which is not built: make tools`);
+      continue;
+    }
+    for (const name of readdirSync(join(built, 'bin')).sort()) {
+      const data = readFileSync(join(built, 'bin', name));
+      if (data.toString('latin1', 0, 2) !== '#!') checkProgram(data, name);
+      programs.push({name, data});
+    }
+    const notice = readFileSync(join(built, 'NOTICE'), 'utf8');
+    const source = archives(join(built, 'source'));
+    checkSource(tool, notice, source);
+    notices.push(notice);
+    sources.push(...source);
+  }
+  return {programs, notices, sources};
+}
+
 function pack() {
   if (!existsSync(join(SOURCE, 'source.json'))) throw new Error('no image in packs/source: run make image (or make source)');
   const json = name => JSON.parse(readFileSync(join(SOURCE, name), 'utf8'));
@@ -127,7 +187,12 @@ function pack() {
     if (sha256(bytes) !== sums[file]) throw new Error(`${join(SOURCE, file)} is not the file source.json names`);
     return bytes;
   });
-  const packed = addShell(initfs, readShell());
+  const tools = readTools();
+  const packed = addPrograms(initfs, readShell(), tools.programs);
+  const notices = [join(SOURCE, NOTICES)].filter(existsSync).map(path => readFileSync(path, 'utf8')).concat(tools.notices);
+
+  const sources = notices.length ? [...archives(SOURCE), ...tools.sources] : [];
+  if (sources.length) notices.unshift(offer(sources.map(path => basename(path))));
 
   const image = (file, addr, bytes) => ({file, addr, size: bytes.length, sha256: sha256(bytes)});
   const manifest = {
@@ -137,7 +202,8 @@ function pack() {
     entry: plan.entry,
     images: [image(plan.image, plan.load, kernel), image('initfs.cpio', INITFS_ADDR, packed)],
     shell: true,
-    ...(existsSync(join(SOURCE, NOTICES)) && {notices: NOTICES}),
+    ...(notices.length && {notices: NOTICES}),
+    ...(sources.length && {sources: sources.map(path => basename(path))}),
   };
 
   // Built beside the old pack and renamed, so that nothing reads half a file.
@@ -154,7 +220,8 @@ function pack() {
   };
   put(plan.image, path => linkSync(join(SOURCE, plan.image), path));
   put('initfs.cpio', path => writeFileSync(path, packed));
-  if (manifest.notices) put(NOTICES, path => copyFileSync(join(SOURCE, NOTICES), path));
+  if (manifest.notices) put(NOTICES, path => writeFileSync(path, notices.join(`\n${'='.repeat(78)}\n\n`)));
+  for (const path of sources) put(basename(path), to => linkSync(path, to));
   put('manifest.json', path => writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`));
   for (const name of old) rmSync(join(OUT, name), {force: true});
   return manifest;

@@ -6,6 +6,21 @@ tries them there. The rest was read in source or measured in the image file, not
 protocol are little-endian. PA = guest physical address; RAM offset = PA - 0x40000000. NET2 and VSHM details that are not about the
 shell are in `host-services.md` and `phone-controller.md`.
 
+**As built**, where it differs from the text below:
+
+- The app is a folder: the shell is `/apps/vsh/main`, and `/apps/vsh` also holds the programs of `phone/tools`, which so have its
+  permissions. `/bin/sh` and `/bin/bash` are scripts that start the shell as a program.
+- busybox (section 5) is not used. toybox is, one `#!/apps/vsh/toybox` file for each command: it takes the command's name from the
+  path of the script.
+- The VioletOS pinned here, the branch `unix-tools` of the fork, changes tables 3.1 and 3.2. It adds statx, preadv, pwritev, getsid,
+  process groups, sessions, orphans, renaming of folders, `/proc/self/exe` as a program, and `/proc/PID` for a process's own tree; a
+  signal ends the call that a 64-bit thread waits in; an app that was only started in advance makes room for any new process; a read of
+  no bytes from a pipe or a socket does not wait ([tools.md](../tools.md)). It also has `select`, stops (SIGSTOP and SIGTSTP until SIGCONT, `wait4` with
+  WUNTRACED), and in `/proc` what `htop`, `top` and `ps` read.
+- With an image that has pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`, Linux's ioctls for them), a program that is started in a pane gets a
+  real terminal: section 8.4. Without them, as in the image that this text was written for, it gets pipes.
+- `PATH` is `/apps/vsh:/bin`, so `bash` is GNU bash, a program of `phone/tools`. `/bin/bash`, `/bin/sh` and the panes are this shell.
+
 ## 0. The design in one page
 
 1. One static AArch64 Rust program, **`/apps/vsh`**, added to `initfs.cpio` together with an `@vsh` manifest entry. It is then
@@ -14,8 +29,9 @@ shell are in `host-services.md` and `phone-controller.md`.
 3. It **dials out**: TCP connect to the name `shell.violet`, port 7681. The browser's NET2 relay answers that name in the page;
    no real socket, no listener on the phone (section 8.2).
 4. One connection carries all panes in 8-byte-header frames (section 8.3).
-5. The phone has **no tty of any kind**. `vsh` itself is the terminal's line editor, line discipline and shell: prompt editing,
-   echo, `^C`, `^D`, NL to CR LF, window size. Common commands are built in; external programs run with pipes on 0/1/2.
+5. This image has **no tty of any kind**. `vsh` itself is the terminal's line editor, line discipline and shell: prompt editing,
+   echo, `^C`, `^D`, NL to CR LF, window size. Common commands are built in; external programs run with pipes on 0/1/2, or on a
+   pseudo-terminal where the image has them (section 8.4).
 6. It stays alive behind Home by holding `/dev/violet/audio` open and writing nothing to it (section 6.2).
 
 Not possible without an OS rebuild: section 9.
@@ -194,7 +210,7 @@ Exact ENOSYS lines: syscall.rs:506 (clone3), 521, 695, 994 (statx), 1224 (pselec
 
 **ioctl** (syscall.rs:1906-1972): FIONBIO 0x5421, FIONREAD 0x541b, and the screen and audio ioctls. **All others are ENOTTY**, so TCGETS,
 TCSETS*, TIOCGWINSZ, TIOCSWINSZ, TIOCSCTTY, TIOCSPGRP and TIOCGPGRP all fail; `isatty()` is false on every descriptor, `/dev/tty` included.
-There is no `/dev/ptmx`, no `/dev/pts`.
+There is no `/dev/ptmx`, no `/dev/pts`. An image with pseudo-terminals has all of these.
 
 ### 3.2 Processes, slots and limits
 
@@ -256,7 +272,8 @@ Use stderr of `vsh` for diagnostics only; panics land there.
 | `/dev/null, urandom, random, tty, stdout, stderr, console, violet/*` | as devices |
 | `/proc/self/{fd,task,status,cgroup,exe}`, `/proc/OWNPID/`, `/proc/sys/vm/overcommit_memory` | read. No list of other processes |
 
-Files are at most 16 MiB. There are no links. Modes are stored for show; chmod/chown succeed and do nothing. Put history in
+Files are at most 16 MiB. There are no links. Modes are stored for show; chmod/chown succeed and do nothing. (An image of this repository's
+VioletOS keeps modes, times and a umask, and has `/dev/fd`, `/dev/stdin` and `/dev/pts`: `runtime/open/README.md` there.) Put history in
 `/data/vsh/history`; create `/data/vsh` first. With a passcode, `/data` is an empty folder until the first unlock: reads answer ENOENT, writes
 succeed, and the unlock puts the files of the disk in place of what was written (seen on the phone). Home, and so the shell, starts only after
 that unlock, unless the host sends HOME before it.
@@ -389,7 +406,8 @@ A checked-in binary plus its SHA-256 lets the web app build without a Rust targe
 ### 8.1 Processes
 
 `vsh` is one process with these threads: **link reader** (socket to panes), **link writer** (one queue to the socket), one **pane** thread per pane (line
-editor and interpreter), and per external command one **pump** thread (child's output pipe to the pane). Pane threads never touch the socket.
+editor and interpreter), one **pump** thread per pane from its first program on (what programs write to their terminal, to the page), and one for each
+pipe of a program that has no terminal. Pane threads never touch the socket.
 
 ### 8.2 Transport
 
@@ -440,20 +458,52 @@ Per pane: `cols, rows, term, cwd, env, history, state`.
 | State | Input bytes |
 |---|---|
 | Prompt | line editor: printable UTF-8 inserts; CR runs; 0x7f and 0x08 erase; ^A ^E ^B ^F ^K ^U ^W ^Y; ^L clears; ^C new prompt; ^D on an empty line closes the pane; Tab completes; `ESC [ A/B/C/D/H/F`, `ESC O A..`, `ESC [ 3 ~`, `ESC [ 1 ; 5 C/D` move; `ESC [ 200 ~ .. 201 ~` bracketed paste |
-| External command in front | "cooked": echo each character; collect a line; CR sends the line + LF to the child's stdin and echoes CR LF; 0x7f erases (`\b \b`, twice for a wide character); ^U clears the line; ^L clears the screen and shows the line again; ^D sends the pending line, or closes stdin if there is none; ^C echoes `^C`, drops the line and signals; ^\ sends SIGQUIT |
+| External command in front, on a terminal | as they are, to the terminal's master end; but `^C` and `^\` are the shell's while ISIG is on, and `^L` clears the screen while ICANON is on (after `^V` it goes through) |
+| External command in front, on pipes, or a built-in that reads | "cooked": echo each character; collect a line; CR sends the line + LF to the child's stdin and echoes CR LF; 0x7f erases (`\b \b`, twice for a wide character); ^U clears the line; ^L clears the screen and shows the line again; ^D sends the pending line, or closes stdin if there is none; ^C echoes `^C`, drops the line and signals; ^\ sends SIGQUIT |
 | Built-in in front | ^C sets the pane's cancel flag, which every built-in tests at least once per 64 KiB or per entry; a pager built-in (`less`) reads raw keys |
+
+**Programs on a terminal** (`phone/vsh/src/pty.rs`; its other end speaks Linux's own interface, nothing else). A pane makes one pseudo-terminal with its first
+program and keeps it, with one slave descriptor open. Commands that the page gives (OPEN with a command line), `$(...)`, pipes and files stay as they are.
+
+- **Start**: `posix_spawn` with POSIX_SPAWN_SETSID, so each program leads a session and a group of its own. The one that may own the terminal opens
+  `/dev/pts/N` itself, by a file action, and has it as its controlling terminal; the others get it open. In a pipeline the last part that may run a program may:
+  a program, `command less`, `$PAGER`, `{ }`, a loop. In the background none may. For `< <(PROGRAM)` it is what reads from it.
+- **^C and ^\**: the shell echoes them as ECHOCTL says, drops what is on its way (not with NOFLSH), and signals once: the terminal's front group
+  (TIOCGPGRP on the master) for the program that owns it, the group of each other program, and its own job. There is no SIGKILL for a second ^C. The terminal itself never sees
+  these two, or a program would get two signals for one key. A program that takes the signal and goes on, or ends in its own way, keeps the rest of the line.
+- **^Z** goes through. The program leads a session, so its group is orphaned and the terminal's stop does nothing to it. A program in front that stops itself
+  (SIGSTOP) gets SIGCONT at once: its line has not ended, so there is no prompt from which anybody could continue it. GNU bash makes groups of its own within its
+  session, and its job control works as on Linux.
+- **Typed ahead**: what is typed while no program reads is with the shell, and goes to the terminal, without another echo, when a program starts. What that leaves unread the
+  shell takes back from the slave end, read raw. While a built-in reads (`{ PROGRAM; read x; }`), it has the keys. Nothing is lost or comes twice;
+  only of more than 4 KB typed ahead the rest is echoed again. A `^D` stays where it was typed: it ends the input of one reader, and the lines after it are for the next.
+- **Left behind**: when a line has ended, the keys are the prompt's, also if a program of the line goes on, as after `read x < <(PROGRAM)`. One that starts
+  then gets `/dev/null`. One that has the terminal and reads from it goes on taking keys, as in bash.
+- **Output** goes to the page as it is: the terminal has made CR LF of LF, unless the program turned that off. After a program has ended, the shell goes on when all is
+  shown that was there by then.
+- **Modes** stay as a program leaves them, and are put back if a signal ended it, together with the resets below. `stty sane` and `reset` put them in order.
+- **Window size**: RESIZE goes to the terminal, which tells its front group (SIGWINCH); the shell tells the others, and all of them if the size is the
+  same: a page that has connected again wants everything drawn again. No `COLUMNS` and `LINES`, which would hide a new size.
+- **CLOSE** hangs up: the owner gets SIGHUP from the system, the others from the shell, and after 3 s all that is left SIGKILL.
+- **The end of the owner** is the end of a session, so the system sends SIGHUP to what is still in its group.
+
+**Programs on pipes**, where there is no `/dev/ptmx`:
 
 - **^C on a child**: `kill(pid, SIGINT)` for every process of the foreground pipeline. If they wrote nothing for 500 ms after a ^C, the next ^C sends
   SIGKILL; two quick ones are both SIGINT, and output in between starts the count again. There is no group to signal, so a grandchild is not
   reached until its parent dies.
-- **A child that a signal ended** had no chance to undo its terminal modes: `vsh` writes the resets (the other screen, margins, mouse, cursor, colours).
 - Output of children: LF not preceded by CR becomes CR LF. Built-ins write CR LF themselves.
-- Prompt: bracketed paste on (`ESC [ ? 2004 h`) before reading a line, off before running a command.
-- **Window size**: kept in the pane; children get `COLUMNS` and `LINES` at start; a running child cannot learn of a change. The editor and the pager redraw.
-- Child environment: the start environment (keep `PYTHONHOME=/`) with `TERM` from OPEN, `COLUMNS`, `LINES`, `PWD`, `HOME=/data/vsh`, `PATH=/bin`.
-- Child descriptors: a pipe for 0; **one** pipe for 1 and 2 together (dup), so their order is kept. In a pipeline, stage N's 1 goes to stage N+1's 0. All
-  other descriptors are FD_CLOEXEC.
+- **Window size**: children get `COLUMNS` and `LINES` at start; a running child cannot learn of a change.
+- Child descriptors: a pipe for 0; **one** pipe for 1 and 2 together (dup), so their order is kept.
 - `python3` typed with no script: run `/bin/python3 -i -u`, so that it prompts on a pipe.
+
+**Both**:
+
+- **A child that a signal ended** had no chance to undo its terminal modes: `vsh` writes the resets (the other screen, margins, mouse, cursor, colours).
+- Prompt: bracketed paste on (`ESC [ ? 2004 h`) before reading a line, off before running a command.
+- The editor and the pager redraw when the window's size changes.
+- Child environment: the start environment (keep `PYTHONHOME=/`) with `TERM` from OPEN, `COLORTERM=truecolor`, `PWD`, `HOME=/data/vsh`, `PATH=/apps/vsh:/bin`.
+- In a pipeline, stage N's 1 goes to stage N+1's 0. All descriptors above 2 are FD_CLOEXEC.
 - Unknown command: PATH, then `/apps/NAME` is **not** tried (another app's program would run without its caps and, if it draws, without a screen); if
   `/bin/busybox` is present, `busybox NAME args`; else "not found".
 - A script in `/data/vsh`: the kernel answers EACCES. For a `#!` file or `sh FILE`, `vsh` interprets it itself.
@@ -605,10 +655,13 @@ editor, the parser, the built-ins and the framing can then be tested with `cargo
 
 ## 9. What cannot work without rebuilding the OS
 
+This is about the image that this text was written for. The one that is built from the pinned VioletOS has terminals, window sizes, `^Z` with `fg` and `bg` (in GNU
+bash), process groups, sessions, `select()`, and a `/proc` for `ps`, `top` and `htop`: see "As built" above.
+
 | Wanted | Why not |
 |---|---|
-| A real tty or pty for programs: `vi`, `less`, `top`, `tmux`, `ssh`, readline in Python, coloured output by default | no /dev/ptmx; TCGETS, TIOCGWINSZ and the rest are ENOTTY in the runtime (inside qemu64.bin) |
-| Window size changes seen by a running program | no TIOCGWINSZ; SIGWINCH could be sent but there is nothing to read |
+| A real tty or pty for programs: `vi`, `less`, `top`, `tmux`, `ssh`, readline in Python, coloured output by default | no /dev/ptmx; TCGETS, TIOCGWINSZ and the rest are ENOTTY in the runtime (inside qemu64.bin). `vsh` uses them where they are |
+| Window size changes seen by a running program | the same: no TIOCGWINSZ; SIGWINCH could be sent but there is nothing to read |
 | ^Z, fg/bg, process groups, sessions | setpgid does nothing, stop signals are dropped |
 | `select()` | pselect6 = ENOSYS (use poll) |
 | Symbolic and hard links, device files, mounts, real permissions, users | ENOSYS or no-ops |
@@ -624,7 +677,7 @@ editor, the parser, the built-ins and the framing can then be tested with `cargo
 Possible with only an archive patch, not proposed now: dynamically linked programs (add `lib/ld-musl-aarch64.so.1` and libraries), busybox, more Python modules,
 CA files.
 
-If the OS is ever rebuilt, the smallest useful change is a pty pair in runtime/open/device.rs and the termios ioctls in syscall.rs:1906-1972; then `vsh` becomes a thin relay in front of busybox ash.
+The smallest useful change to the OS was a pty pair in runtime/open and the terminal ioctls. `vsh` stays the shell with it: its panes, pipelines and `$(...)` are threads and take no app slot.
 
 ## 10. Alternatives rejected
 

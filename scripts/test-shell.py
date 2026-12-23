@@ -55,7 +55,7 @@ def command(pane, line, seconds=60):
 
 @step
 def built_ins(machine):
-    equal(run(machine, "echo hello; echo $((" + "1"), (2, "$(( )) is not supported; python3 -c does sums\n"))
+    equal(run(machine, "echo hello; echo $((6 * 7"), (2, "the line is not complete\n"))
     equal(run(machine, "echo hello  'from  the' phone"), (0, "hello from  the phone\n"))
     contains(run(machine, "uname -a")[1], "Linux violet", "aarch64")
     contains(run(machine, "ls /apps")[1], "chess\n", "home\n", "vsh\n")
@@ -96,7 +96,7 @@ def files(machine):
           (1, "one\none\na\nc\nls: t: No such file or directory\n"))
     equal(run(machine, "echo x > /tmp/vsh-t && mv /tmp/vsh-t ~/t && cat ~/t; rm ~/t; touch /etc/x"),
           (1, "x\ntouch: /etc/x: Read-only file system\n"))
-    equal(run(machine, "sha256sum /apps/chess | wc -c; find /apps -name 'ch*'"), (0, "78\n/apps/chess\n"))
+    equal(run(machine, "sha256sum /apps/chess | wc -c; find /apps -name 'ches*'"), (0, "78\n/apps/chess\n"))
 
 
 @step
@@ -108,6 +108,48 @@ def programs(machine):
     equal(run(machine, "printf '#!/usr/bin/env python3\\nimport sys\\nprint(sys.argv[1:])\\n' > ~/s; ~/s a 'b c'; rm ~/s"), (0, "['a', 'b c']\n"))
     status, output = run(machine, "cp /apps/calculator ~/calculator; ~/calculator; rm ~/calculator")
     contains(output, "no programs from /data")
+
+
+def from_python(machine, command):
+    """What python3 gets from a command that it starts: VioletOS makes room for that process too."""
+    return run(machine, f"python3 -c 'import os; os._exit(os.system(\"{command}\") >> 8)'")
+
+
+@step
+def scripts(machine):
+    """The shell as programs find it, and the language they expect."""
+    equal(run(machine, "/bin/bash --noprofile --norc -c 'echo $0 $1; exit 3' name one"), (3, "name one\n"))
+    equal(from_python(machine, "set -u; declare -A m=([a]=1); echo ${m[a]} $((6 * 7)); exit 5"), (5, "1 42\n"))
+    equal(run(machine, "set -euo pipefail; f() { local x=${1^^}; echo $x; }; f a | cat; false | true; echo no"), (1, "A\n"))
+    equal(run(machine, "exec 3>&1; for i in {1..3}; do [[ $i == 2 ]] || echo $i >&3; done; cat <(echo a) - <<< b"), (0, "1\n3\na\nb\n"))
+    equal(run(machine, "f() { f; }; f"), (1, "too many commands within commands\n"))
+    # Signals: to a script, to the shell as a process of its own, and to a program.
+    equal(run(machine, "sh -c 'trap \"echo ended; exit 3\" TERM; (sleep 0.3; kill $$) & sleep 60; echo no'"), (3, "ended\n"))
+    equal(from_python(machine, "trap \\\"echo again\\\" USR1; kill -USR1 $$; echo on; exit 6"), (6, "again\non\n"))
+    equal(run(machine, "python3 -c 'import time; time.sleep(60)' & sleep 0.5; kill $!; wait $!; echo $?"), (0, "143\n"))
+    equal(run(machine, "[[ é =~ ^.$ ]] && echo aéb | sed 's/a.b/one/' | grep -E '^[[:alpha:]]{3}$'; cd /tmp; mkdir -p d; touch d d/ && rmdir d"), (0, "one\n"))
+
+
+@step
+def tools(machine):
+    """The programs of phone/tools, those that are in the image."""
+    if run(machine, "which toybox")[0] == 0:
+        equal(run(machine, "echo a:b | awk -F: '{print $2}' | sed s/b/c/; seq 2 | xargs -I{} echo n{}"), (0, "c\nn1\nn2\n"))
+        # Another program finds them, and an option that the shell's own command does not know goes there.
+        equal(from_python(machine, "env ls /apps/vsh/toybox"), (0, "/apps/vsh/toybox\n"))
+        equal(run(machine, "date -u -d @0 +%Y"), (0, "1970\n"))
+    if run(machine, "which fx")[0] == 0:
+        contains(run(machine, "fx --version")[1], "0.")
+    if run(machine, "which htop")[0] == 0:
+        contains(run(machine, "htop --version")[1], "htop 3.")
+    if run(machine, "which bash") == (0, "/apps/vsh/bash\n"):
+        equal(run(machine, "bash -c 'x=$(echo 1 | cat); (exit 3); echo $x $? ${BASH_VERSION%%.*}; command -p date -u -d @0 +%Y'"), (0, "1 3 5\n1970\n"))
+        # Names mean what the path says.
+        equal(run(machine, "for by in '/usr/bin/env bash' /apps/vsh/bash /bin/bash /usr/bin/bash; do printf \"#!$by\\necho \\${BASH_VERSION#*-}\" > /tmp/s; "
+                           "chmod +x /tmp/s; /tmp/s; done; rm /tmp/s"), (0, "release\nrelease\nvsh\nvsh\n"))
+        # More jobs than the phone has places: a job waits for one.
+        output = run(machine, "bash -c 'for i in {1..12}; do (sleep 1; echo $i) & done; wait; echo all'")[1]
+        equal(sorted(line for line in output.splitlines() if line.isalnum()), sorted([*map(str, range(1, 13)), "all"]))
 
 
 @step
@@ -124,8 +166,7 @@ def typing(machine):
     pane.expect(PROMPT)
     pane.resize(40, 10)
     pane.expect(PROMPT)
-    contains(command(pane, "env | grep -E 'COL|TERM'; python3 -c 'import os; print(os.environ[\"COLUMNS\"], os.environ[\"LINES\"])'")[1],
-             "=xterm-256color", "40 10")
+    contains(command(pane, "env | grep TERM; python3 -c 'import shutil; print(*shutil.get_terminal_size())'")[1], "=xterm-256color", "=truecolor", "40 10")
     pane.type("\x04")
     if not pane.wait(lambda pane: pane.status is not None, 10):
         raise AssertionError("^D did not end the pane")
@@ -137,9 +178,9 @@ def interrupting(machine):
     for line, status in (
         ("sleep 60", 130),
         ("python3 -c 'print(\"on\", flush=True)\nwhile 1: pass'", 130),
-        # The phone does not wake these: a signal they handle waits for the call to end.
-        ("python3 -c 'print(\"on\", flush=True); input()'", 137),
-        ("python3 -c 'import time; print(\"on\", flush=True); time.sleep(60)'", 137),
+        # A phone where a signal does not end the call that a program waits in needs a second ^C for these.
+        ("python3 -c 'print(\"on\", flush=True); input()'", None),
+        ("python3 -c 'import time; print(\"on\", flush=True); time.sleep(60)'", None),
     ):
         pane.type(f"\x1b[200~{line}\x1b[201~\r")
         pane.expect("\x1b]133;C;")
@@ -149,9 +190,13 @@ def interrupting(machine):
         started = time.monotonic()
         pane.type("\x03")
         pane.expect("^C")
-        if status == 137:
-            pane.expect("python3 still runs; ^C again ends it\r\n")
-            pane.type("\x03")
+        if status is None:
+            told = b"python3 still runs; ^C again ends it\r\n"
+            pane.wait(lambda pane: told in pane.output or b"\x1b]133;D;" in pane.output, 30)
+            status = 130
+            if told in pane.output:
+                pane.type("\x03")
+                status = 137
         pane.expect(f"\x1b]133;D;{status}\x07", 30)
         machine.note(f"^C on {line!r}: {time.monotonic() - started:.2f} s")
     pane.type("yes\r")
@@ -170,8 +215,115 @@ def terminal_modes(machine):
     pane.type("python3 -c 'import os; print(\"\\33[?1049h\\33[?25lon\", flush=True); print([input()]); os.kill(os.getpid(), 9)'\r")
     pane.expect("on\r\n", 60)
     pane.type("ha\x0clf\r")
-    pane.expect("ha\x1b[H\x1b[2Jhalf\r\n['half']\r\n")
+    pane.expect("\x1b[H\x1b[2J")
+    pane.expect("lf\r\n['half']\r\n")
     contains(pane.expect(PROMPT), "\x1b[?1049l", "\x1b[?25h", "closed by the phone", "\x1b]133;D;137\x07")
+    pane.close()
+
+
+# The phone's python3 has no termios: stty does that.
+KEYS = """import os, signal
+signal.signal(signal.SIGWINCH, lambda *_: print(*os.get_terminal_size(), end='.', flush=True))
+print(os.ttyname(0), os.ttyname(os.open('/dev/tty', os.O_RDWR)), end='.', flush=True)
+while (keys := os.read(0, 99)) != b'q':
+    print(keys, end='.', flush=True)
+"""
+
+
+@step
+def real_terminals(machine):
+    """What programs find in a pane where the phone has /dev/ptmx. Else they have pipes, which the other steps try."""
+    pane = session(machine)
+    if command(pane, "python3 -c 'import os; print(os.isatty(0), os.isatty(1), os.isatty(2))'")[1] != "True True True\r\n":
+        machine.note("programs have no terminal")
+        return pane.close()
+    name = command(pane, "tty")[1].strip()
+    contains(name, "/dev/pts/")
+    command(pane, "cat > /tmp/keys << 'END'\r" + KEYS.replace("\n", "\r") + "END")
+    pane.type("stty raw -echo; python3 /tmp/keys; echo $?; stty sane\r")
+    pane.expect(f"{name} /dev/tty.", 60)
+    for keys in ("a", "\x1b[A", "\x03", "\r", "\x1b[1;1R"):
+        pane.type(keys)
+        pane.expect(f"{keys.encode()}.", 10)
+    for cols, rows in ((100, 30), (100, 30), (80, 24)):
+        pane.resize(cols, rows)
+        pane.expect(f"{cols} {rows}.", 10)
+    pane.type("q")
+    pane.expect("0\r\n", 10)
+    pane.expect(PROMPT)
+    # Typed ahead: shown once, and read by whoever reads next.
+    pane.type("sleep 2; python3 -c 'print([input()])'\r")
+    pane.expect("\x1b]133;C;")
+    pane.type("one\recho two\r")
+    contains(pane.expect(PROMPT, 60), "one\r\necho two\r\n['one']\r\n")
+    contains(pane.expect(PROMPT, 10), "\x07two\r\n")
+    pane.type("sleep 2; toybox cat; echo two; cat; echo four\r")
+    pane.expect("\x1b]133;C;")
+    pane.type("one\r\x04three\r\x04")
+    contains(pane.expect(PROMPT, 60), "one\r\nthree\r\none\r\ntwo\r\nthree\r\nfour\r\n")
+    # What a line leaves behind gets no keys.
+    equal(command(pane, "read x < <(python3 -c 'import time; print(1, flush=True); time.sleep(600)'); echo $x"), (0, "1\r\n"))
+    equal(command(pane, "echo here; python3 -c 'print([input()])' <<< there"), (0, "here\r\n['there']\r\n"))
+    equal(command(pane, "stty size; stty -echo; stty | tail -1; stty sane; rm /tmp/keys"), (0, "24 80\r\n-echo\r\n"))
+    equal(command(pane, "python3 -c 'print(\"a\\nb\")' | cat; python3 -c 'import sys; sys.stdout.write(\"x\" * 5000)' | wc -c"), (0, "a\r\nb\r\n5000\r\n"))
+    pane.close()
+
+
+@step
+def job_control(machine):
+    """GNU bash in a pane, where the phone has terminals and a signal can stop a program."""
+    pane = session(machine)
+    probe = "bash -c 'set -m; sleep 9 & kill -STOP $!; sleep 1; jobs; kill -KILL $!' 2>&1"
+    if command(pane, "tty")[1] == "not a tty\r\n" or "Stopped" not in command(pane, probe)[1]:
+        machine.note("no job control")
+        return pane.close()
+    # A script of the phone's own shell stops and goes on with what it runs.
+    command(pane, "printf '#!/bin/bash\\necho on; /apps/vsh/sleep 2 | cat; echo end\\n' > /tmp/job; chmod +x /tmp/job")
+    pane.type("PS1='job% ' bash --norc\r")
+    pane.expect("\x07")
+    pane.expect("job% ", 60)
+    for keys, *shows in (
+        ("cat\r", "cat\r\n"),
+        ("\x1a", "Stopped", "job% "),
+        ("jobs\r", "Stopped", "job% "),
+        ("fg\r", "fg\r\n", "cat\r\n"),
+        ("a\r", "a\r\n", "a\r\n"),
+        ("\x03", "^C", "job% "),
+        ("echo $?\r", "130\r\n", "job% "),
+        ("/tmp/job\r", "on\r\n"),
+        ("\x1a", "Stopped", "job% "),
+        ("bg\r", "/tmp/job &", "job% "),
+        ("jobs\r", "Running", "job% "),
+        ("wait\r", "end\r\n", "job% "),
+        ("rm /tmp/job; exit 5\r", "exit\r\n", "\x1b]133;D;5\x07"),
+    ):
+        pane.type(keys)
+        for text in shows:
+            pane.expect(text, 20)
+        # bash gives a program the terminal a little later than it shows the line.
+        time.sleep(0.5)
+    pane.expect(PROMPT)
+    # A program that the pane's own shell has started does not stop: nothing would continue it.
+    pane.type("python3 -c 'print(\"on\", flush=True); print([input()])'\r")
+    pane.expect("on\r\n", 60)
+    pane.type("\x1aa\r")
+    pane.expect("['a']\r\n", 20)
+    pane.expect("\x1b]133;D;0\x07", 20)
+    pane.close()
+
+
+@step
+def processes(machine):
+    """A screen of htop, where the phone has a terminal and /proc."""
+    pane = session(machine)
+    if command(pane, "tty; [ -e /proc/stat ] && which htop")[0] != 0:
+        machine.note("htop has nothing to show")
+        return pane.close()
+    pane.type("htop\r")
+    pane.expect("PID", 60)
+    pane.expect("vsh", 20)
+    pane.type("q")
+    pane.expect("\x1b]133;D;0\x07", 20)
     pane.close()
 
 

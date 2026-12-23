@@ -2,6 +2,7 @@
 #
 #   make init     fetch the submodules, build WraithTerm, install packages (once)
 #   make image    build the phone's image from VioletOS's sources (needs Docker)
+#   make tools    build the programs that go beside the shell (needs Docker)
 #   make all      build TinyARM, the phone's shell and the pack
 #   make dev      http://127.0.0.1:7780
 #   make test     type check, unit tests, and the shell on a native boot
@@ -19,7 +20,7 @@ ZIG            ?= $(shell [ -x /opt/zig-0.17.0/zig ] && echo /opt/zig-0.17.0/zig
 STATE          ?= $(TMPDIR)violetos-native
 export TINYARM_DIR VIOLETOS_TREE DEV_PORT ZIG
 
-.PHONY: help init wraithterm image source all tinyarm vsh pack install dev build preview deploy-site
+.PHONY: help init wraithterm image source tools all tinyarm vsh pack install dev build preview deploy-site
 .PHONY: test typecheck test-web test-vsh test-pack test-shell native clean
 .PHONY: tunnel install-worker test-tunnel test-worker
 
@@ -41,6 +42,9 @@ source: ## Shortcut without Docker: the image of the installed Violet Agent.app,
 	rm -f packs/source/app-bundle/*  # packs/violetos hard-links the old files
 	python3 image/finish.py --app "$(EMULATOR_DIR)" packs/source/app-bundle
 
+tools: ## Build the programs of phone/tools in Docker: packs/tools (TOOLS='fx' for one)
+	scripts/builder-image.sh --run scripts/build-tools.sh $(TOOLS)
+
 all: tinyarm pack ## Build everything the page loads
 
 tinyarm: ## Build TinyARM for the browser into webapp/public/vm
@@ -49,7 +53,7 @@ tinyarm: ## Build TinyARM for the browser into webapp/public/vm
 vsh: ## Build the phone's shell, phone/vsh
 	scripts/build-vsh.sh
 
-pack: vsh ## Put the shell into the image: packs/violetos
+pack: vsh ## Put the shell and the tools into the image: packs/violetos
 	node scripts/pack.mjs
 
 install:
@@ -104,5 +108,5 @@ $(TINYARM_DIR)/zig-out/bin/tinyarm:
 native: $(TINYARM_DIR)/zig-out/bin/tinyarm ## Boot the phone without a browser: make native ARGS='--shot home.png'
 	scripts/native.py --state "$(STATE)" $(ARGS)
 
-clean: ## Remove what was built here (not packs/source, not the checkouts)
+clean: ## Remove what was built here (not packs/source and packs/tools, not the checkouts)
 	rm -rf webapp/dist packs/violetos phone/vsh/target

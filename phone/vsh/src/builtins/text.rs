@@ -1,8 +1,11 @@
 //! Commands that read text and write text.
 
 use super::regex::{Regex, literal};
-use super::{Builtin, Call, Options, number, pager, pause, usage};
+use super::{Builtin, Call, Options, number, pager, pause, unknown, usage};
+use crate::bytes::{byte, decode, encode, from_os};
+use crate::glob::CLASSES;
 use crate::streams::{Input, Reader};
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -12,23 +15,24 @@ use std::time::Duration;
 pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "cat", usage: "[-n] [FILE]..", run: cat },
     Builtin { name: "less", usage: "[FILE]  a page at a time: space b j k g G / n q", run: pager::less },
-    Builtin { name: "head", usage: "[-n LINES | -c BYTES] [FILE]..", run: head },
-    Builtin { name: "tail", usage: "[-n LINES | -n +LINE | -c BYTES] [-f] [FILE]..", run: tail },
-    Builtin { name: "grep", usage: "[-E|-F] [-i] [-v] [-w] [-r] [-n] [-c] [-l|-L] [-o] [-q] [-h|-H] PATTERN [FILE]..", run: grep },
-    Builtin { name: "sort", usage: "[-n] [-r] [-u] [-f] [-k FIELD] [-t CHARACTER] [FILE]..", run: sort },
+    Builtin { name: "head", usage: "[-n LINES | -c BYTES] [FILE]..  -n -5: all but the last 5", run: head },
+    Builtin { name: "tail", usage: "[-n LINES | -c BYTES] [-f] [FILE]..  -n +5: from the fifth on", run: tail },
+    Builtin { name: "grep", usage: "[-E|-F] [-i] [-v] [-w] [-r] [-n] [-c] [-l|-L] [-o] [-q] [-h|-H] PATTERN | -e PATTERN.. [FILE]..", run: grep },
+    Builtin { name: "sort", usage: "[-n] [-r] [-u] [-f] [-k FIELD[,FIELD][nrf]].. [-t CHARACTER] [FILE]..", run: sort },
     Builtin { name: "uniq", usage: "[-c] [-d] [-u] [FILE]", run: uniq },
     Builtin { name: "cut", usage: "-d CHARACTER -f LIST | -c LIST  [FILE]..", run: cut },
-    Builtin { name: "tr", usage: "[-d] [-s] SET [SET]", run: tr },
+    Builtin { name: "tr", usage: "[-c] [-d] [-s] SET [SET]", run: tr },
     Builtin { name: "tee", usage: "[-a] FILE..", run: tee },
     Builtin { name: "wc", usage: "[-l] [-w] [-c] [FILE]..", run: wc },
     Builtin { name: "xxd", usage: "[-l BYTES] [-s START] [FILE]", run: xxd },
     Builtin { name: "seq", usage: "[FIRST] LAST", run: seq },
     Builtin { name: "yes", usage: "[TEXT]", run: yes },
+    Builtin { name: "xargs", usage: "[-0rt] [-d END] [-E LAST] [-I MARK | -L LINES] [-n COUNT] [COMMAND]..  the input as its arguments", run: super::xargs::xargs },
 ];
 
 /// Whether the input is typed, so that what it gives has to be shown at once.
 fn is_typed(reader: &Reader) -> bool {
-    matches!(reader.from, Input::Tty(_))
+    reader.from.is_terminal()
 }
 
 /// Lines with their newline, which the last may lack, for as long as `each` wants more.
@@ -38,7 +42,19 @@ fn each_line(reader: Reader, mut each: impl FnMut(&[u8]) -> io::Result<bool>) ->
     while reader.read_until(b'\n', &mut line)? > 0 && each(&line)? {
         line.clear();
     }
+    leave_rest(&reader);
     Ok(())
+}
+
+/// What was read ahead is for whoever reads next: a file goes back, as POSIX says, and typed text is typed again.
+/// A pipe cannot.
+fn leave_rest(reader: &BufReader<Reader>) {
+    let rest = reader.buffer();
+    match &reader.get_ref().from {
+        Input::File(file) if !rest.is_empty() => drop((&**file).seek(SeekFrom::Current(-(rest.len() as i64)))),
+        Input::Tty(tty) => tty.unread(rest),
+        _ => {}
+    }
 }
 
 fn without_newline(line: &[u8]) -> &[u8] {
@@ -88,13 +104,18 @@ fn cat(call: &mut Call) -> io::Result<i32> {
     Ok(0)
 }
 
-/// "-20" as "-n 20", for head and tail.
+/// "-20" as "-n 20", for head and tail, unless it is what -n or -c needs.
 fn with_count(call: &Call, flags: &str) -> io::Result<Options> {
-    let args: Vec<String> = call.args.iter().flat_map(|arg| match arg.strip_prefix('-') {
-        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => vec!["-n".to_string(), digits.into()],
-        _ => vec![arg.clone()],
-    }).collect();
-    super::parse_options(&args, flags, "nc")
+    let mut args: Vec<String> = Vec::new();
+    for arg in call.args {
+        let digits = arg.strip_prefix('-').filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+        let wanted = args.last().is_some_and(|last| last.starts_with('-') && last.ends_with(['n', 'c']));
+        match digits.filter(|_| !wanted) {
+            Some(digits) => args.extend(["-n".to_string(), digits.into()]),
+            None => args.push(arg.clone()),
+        }
+    }
+    super::parse_options(&args, flags, "nc", false)
 }
 
 fn title(call: &mut Call, options: &Options, name: &str, first: bool) -> io::Result<()> {
@@ -106,48 +127,71 @@ fn title(call: &mut Call, options: &Options, name: &str, first: bool) -> io::Res
 
 fn head(call: &mut Call) -> io::Result<i32> {
     let options = with_count(call, "q")?;
-    let (lines, bytes) = (options.number('n')?.unwrap_or(10), options.number('c')?);
+    let (unit, count) = options.all("nc").next_back().unwrap_or(('n', "10"));
+    let without_last = count.starts_with('-');
+    let count = number(count.strip_prefix('-').unwrap_or(count))?;
     let mut first = true;
-    call.each_file(&options.rest, |call, name, reader| {
+    call.each_file(&options.rest, |call, name, mut reader| {
         title(call, &options, name, std::mem::take(&mut first))?;
-        if let Some(bytes) = bytes {
-            return io::copy(&mut reader.take(bytes as u64), &mut call.out).map(drop);
-        }
-        let mut reader = BufReader::new(reader);
-        let mut line = Vec::new();
-        for _ in 0..lines {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
-                break;
+        match unit {
+            'c' if without_last => {
+                let mut all = Vec::new();
+                reader.read_to_end(&mut all)?;
+                call.out.write_all(&all[..all.len().saturating_sub(count)])
             }
-            call.out.write_all(&line)?;
+            'c' => io::copy(&mut reader.take(count as u64), &mut call.out).map(drop),
+            _ if without_last => {
+                let mut kept = VecDeque::new();
+                each_line(reader, |line| {
+                    kept.push_back(line.to_vec());
+                    if kept.len() > count {
+                        call.out.write_all(&kept.pop_front().unwrap())?;
+                    }
+                    Ok(true)
+                })
+            }
+            _ if count == 0 => Ok(()),
+            _ => {
+                let mut left = count;
+                each_line(reader, |line| {
+                    left -= 1;
+                    call.out.write_all(line).map(|()| left > 0)
+                })
+            }
         }
-        Ok(())
     })?;
     Ok(0)
 }
 
 fn tail(call: &mut Call) -> io::Result<i32> {
     let options = with_count(call, "fq")?;
-    let from_line = options.value('n').and_then(|value| value.strip_prefix('+')).map(number).transpose()?;
-    let lines = if from_line.is_some() { 0 } else { options.number('n')?.unwrap_or(10) };
-    let bytes = options.number('c')?;
+    let (unit, count) = options.all("nc").next_back().unwrap_or(('n', "10"));
+    // "+3": from the third on.
+    let from = count.strip_prefix('+').map(number).transpose()?;
+    let count = if from.is_some() { 0 } else { number(count.strip_prefix('-').unwrap_or(count))? };
+    if options.has('f') && options.rest.len() > 1 {
+        return Err(unknown("-f is for one file"));
+    }
     let mut first = true;
     call.each_file(&options.rest, |call, name, mut reader| {
         title(call, &options, name, std::mem::take(&mut first))?;
-        if let Some(bytes) = bytes {
+        if unit == 'c' {
+            if let Some(from) = from {
+                io::copy(&mut (&mut reader).take(from.saturating_sub(1) as u64), &mut io::sink())?;
+                return io::copy(&mut reader, &mut call.out).map(drop);
+            }
             let mut all = Vec::new();
             reader.read_to_end(&mut all)?;
-            return call.out.write_all(&all[all.len().saturating_sub(bytes)..]);
+            return call.out.write_all(&all[all.len().saturating_sub(count)..]);
         }
         let (mut kept, mut number) = (VecDeque::new(), 0);
         each_line(reader, |line| {
             number += 1;
-            if from_line.is_some_and(|from| number >= from) {
+            if from.is_some_and(|from| number >= from) {
                 call.out.write_all(line)?;
-            } else if from_line.is_none() {
+            } else if from.is_none() {
                 kept.push_back(line.to_vec());
-                if kept.len() > lines {
+                if kept.len() > count {
                     kept.pop_front();
                 }
             }
@@ -155,8 +199,8 @@ fn tail(call: &mut Call) -> io::Result<i32> {
         })?;
         kept.iter().try_for_each(|line| call.out.write_all(line))
     })?;
-    if options.has('f') {
-        let name = options.rest.first().ok_or_else(|| usage("-f needs a file"))?;
+    // The input ended above: nothing comes after that.
+    if let Some(name) = options.rest.first().filter(|name| options.has('f') && *name != "-") {
         follow(call, name)?;
     }
     Ok(0)
@@ -188,14 +232,27 @@ struct Search {
     found: bool,
 }
 
+/// 2 is for what went wrong, 1 for no match.
 fn grep(call: &mut Call) -> io::Result<i32> {
+    match look_for(call) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            call.complain(&error.to_string());
+            Ok(2)
+        }
+        result => result,
+    }
+}
+
+fn look_for(call: &mut Call) -> io::Result<i32> {
     let mut options = call.options("EFivwrRnclLoqhH", "e")?;
-    let pattern = match options.value('e') {
-        Some(pattern) => pattern.to_string(),
-        None if options.rest.is_empty() => return Err(usage("needs a pattern")),
-        None => options.rest.remove(0),
-    };
-    let patterns = pattern.split('\n').map(|line| {
+    let mut patterns: Vec<String> = options.all("e").map(|(_, pattern)| pattern.to_string()).collect();
+    if patterns.is_empty() {
+        if options.rest.is_empty() {
+            return Err(usage("needs a pattern"));
+        }
+        patterns.push(options.rest.remove(0));
+    }
+    let patterns = patterns.iter().flat_map(|pattern| pattern.split('\n')).map(|line| {
         let (mut line, mut extended) = (line.to_string(), options.has('E'));
         if options.has('F') {
             (line, extended) = (literal(&line), true);
@@ -215,7 +272,8 @@ fn grep(call: &mut Call) -> io::Result<i32> {
     } else {
         call.each_file(&names, |call, name, reader| search.file(call, name, reader))?;
     }
-    Ok(!search.found as i32)
+    call.failed &= !(search.found && search.options.has('q'));
+    Ok(if call.failed { 2 } else { !search.found as i32 })
 }
 
 impl Search {
@@ -225,10 +283,14 @@ impl Search {
             let result = call.open(name).and_then(|reader| self.file(call, name, reader));
             return call.about(name, result);
         }
-        let mut names: Vec<_> = path.read_dir()?.flatten().map(|entry| entry.file_name()).collect();
+        let entries = match path.read_dir() {
+            Ok(entries) => entries,
+            Err(error) => return call.about(name, Err(error)),
+        };
+        let mut names: Vec<_> = entries.flatten().map(|entry| entry.file_name()).collect();
         names.sort();
         for inside in names {
-            let shown = format!("{}/{}", name.trim_end_matches('/'), inside.to_string_lossy());
+            let shown = format!("{}/{}", name.trim_end_matches('/'), from_os(&inside));
             self.folder(call, &shown, &path.join(&inside))?;
         }
         Ok(())
@@ -302,16 +364,16 @@ impl Search {
 
     /// The line with its matches marked, or with -o only them.
     fn show(&self, call: &mut Call, line: &CString, before: &str, first: Option<(usize, usize)>, tty: bool) -> io::Result<()> {
-        let bytes = line.as_bytes();
+        let (bytes, before) = (line.as_bytes(), &*encode(before));
         let only = self.options.has('o');
         if !only {
-            call.out.write_all(before.as_bytes())?;
+            call.out.write_all(before)?;
         }
         let (mark, unmark): (&[u8], &[u8]) = if tty { (b"\x1b[1;31m", b"\x1b[0m") } else { (b"", b"") };
         let (mut shown, mut next) = (0, first);
         while let Some((start, end)) = next.filter(|_| only || tty) {
             if end > start {
-                call.out.write_all(if only { before.as_bytes() } else { &bytes[shown..start] })?;
+                call.out.write_all(if only { before } else { &bytes[shown..start] })?;
                 for part in [mark, &bytes[start..end], unmark, if only { b"\n" } else { b"" }] {
                     call.out.write_all(part)?;
                 }
@@ -329,46 +391,113 @@ impl Search {
 
 // ---------------------------------------------------------------- sort, uniq, cut, tr
 
-/// The number a line begins with; 0 when it does not.
-fn leading_number(text: &[u8]) -> f64 {
-    let text = String::from_utf8_lossy(text);
-    let text = text.trim_start();
-    let end = text.char_indices().find(|&(i, c)| !(c.is_ascii_digit() || c == '.' || (i == 0 && c == '-'))).map_or(text.len(), |(i, _)| i);
-    text[..end].parse().unwrap_or(0.0)
+/// The number a line begins with, however long it is: whether it is below zero, its digits before the point, and those
+/// after it. 0 when there is none. "1.2.3" begins with 1.2.
+fn leading_number(text: &[u8]) -> (bool, &[u8], &[u8]) {
+    let digits = |text: &[u8]| text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let text = text.trim_ascii_start();
+    let (below, text) = text.strip_prefix(b"-").map_or((false, text), |text| (true, text));
+    let (whole, rest) = text.split_at(digits(text));
+    let part = rest.strip_prefix(b".").map_or(&[][..], |rest| &rest[..digits(rest)]);
+    let whole = &whole[whole.iter().take_while(|byte| **byte == b'0').count()..];
+    let part = &part[..part.len() - part.iter().rev().take_while(|byte| **byte == b'0').count()];
+    (below && !(whole.is_empty() && part.is_empty()), whole, part)
 }
+
+fn compare_numbers(a: &[u8], b: &[u8]) -> Ordering {
+    let ((below, whole, part), (other_below, other_whole, other_part)) = (leading_number(a), leading_number(b));
+    let size = whole.len().cmp(&other_whole.len()).then(whole.cmp(other_whole)).then(part.cmp(other_part));
+    other_below.cmp(&below).then(if below { size.reverse() } else { size })
+}
+
+/// What `-k` asks for: the fields it is about, and how they are compared.
+struct SortKey {
+    first: usize,
+    last: Option<usize>,
+    numeric: bool,
+    reverse: bool,
+    fold: bool,
+}
+
+impl SortKey {
+    /// "2": from field 2 on; "2,3n". Letters replace those of the whole sort.
+    fn new(text: &str, options: &Options) -> io::Result<SortKey> {
+        let (first, last) = text.split_once(',').map_or((text, None), |(first, last)| (first, Some(last)));
+        let mut letters = String::new();
+        let mut field = |text: &str| {
+            let digits = text.trim_end_matches(char::is_alphabetic);
+            letters += &text[digits.len()..];
+            number(digits).and_then(|field| if field == 0 { Err(usage("fields are counted from 1")) } else { Ok(field) })
+        };
+        let (first, last) = (field(first)?, last.map(&mut field).transpose()?);
+        if let Some(letter) = letters.chars().find(|letter| !"nrf".contains(*letter)) {
+            return Err(unknown(&format!("no {letter} for a field")));
+        }
+        let has = |letter| if letters.is_empty() { options.has(letter) } else { letters.contains(letter) };
+        Ok(SortKey { first, last, numeric: has('n'), reverse: has('r'), fold: has('f') })
+    }
+
+    /// Where it is in the line.
+    fn place(&self, line: &[u8], separator: Option<u8>) -> (usize, usize) {
+        let start = field(line, self.first, separator).0;
+        (start, self.last.map_or(line.len(), |last| field(line, last, separator).1).max(start))
+    }
+
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+        let order = if self.numeric {
+            compare_numbers(a, b)
+        } else if self.fold {
+            a.iter().map(u8::to_ascii_uppercase).cmp(b.iter().map(u8::to_ascii_uppercase))
+        } else {
+            a.cmp(b)
+        };
+        if self.reverse { order.reverse() } else { order }
+    }
+}
+
+/// Start and end of a field, or of nothing at the line's end. Without a separator the blanks before a field are its own.
+fn field(line: &[u8], number: usize, separator: Option<u8>) -> (usize, usize) {
+    let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+    let (mut start, mut at) = (0, 1);
+    loop {
+        let rest = &line[start..];
+        let blanks = if separator.is_none() { rest.iter().take_while(|byte| blank(byte)).count() } else { 0 };
+        let length = rest[blanks..].iter().position(|byte| separator.map_or(blank(byte), |separator| *byte == separator));
+        if at == number {
+            return (start, start + blanks + length.unwrap_or(rest.len() - blanks));
+        }
+        let Some(length) = length else { return (line.len(), line.len()) };
+        start += blanks + length + separator.is_some() as usize;
+        at += 1;
+    }
+}
+
+/// A line, and where its keys are.
+type Placed = (Vec<(usize, usize)>, Vec<u8>);
 
 fn sort(call: &mut Call) -> io::Result<i32> {
     let options = call.options("nruf", "kt")?;
-    let separator = options.value('t').map(|value| value.bytes().next().unwrap_or(b' '));
-    // "2", "2n", "2,2": from field 2 on, or that field alone.
-    let field = options.value('k').map(|key| {
-        let (first, last) = key.split_once(',').map_or((key, None), |(first, last)| (first, Some(last)));
-        let digits = |text: &str| number(text.trim_end_matches(char::is_alphabetic));
-        Ok::<_, io::Error>((digits(first)?, last.map(digits).transpose()?, key.contains('n'), key.contains('r')))
-    });
-    let field = field.transpose()?;
-    if field.is_some_and(|(first, ..)| first == 0) {
-        return Err(usage("fields are counted from 1"));
-    }
-    let numeric = options.has('n') || field.is_some_and(|(_, _, numeric, _)| numeric);
-    let reverse = options.has('r') || field.is_some_and(|(.., reverse)| reverse);
-    let key = |line: &[u8]| -> Vec<u8> {
-        let Some((first, last, ..)) = field else { return if options.has('f') { line.to_ascii_lowercase() } else { line.to_vec() } };
-        let fields: Vec<&[u8]> = match separator {
-            Some(separator) => line.split(|&byte| byte == separator).collect(),
-            None => line.split(|byte| byte.is_ascii_whitespace()).filter(|part| !part.is_empty()).collect(),
-        };
-        let end = last.unwrap_or(fields.len()).min(fields.len());
-        let key = fields.get(first - 1..end).unwrap_or_default().join(&separator.unwrap_or(b' '));
-        if options.has('f') { key.to_ascii_lowercase() } else { key }
+    let separator = match options.value('t').map(encode).as_deref() {
+        None => None,
+        Some([separator]) => Some(*separator),
+        Some(_) => return Err(unknown("-t needs one character")),
     };
-    let mut lines: Vec<(Vec<u8>, Vec<u8>)> = all_lines(call, &options.rest)?.into_iter().map(|line| (key(&line), line)).collect();
-    let compare = |a: &(Vec<u8>, Vec<u8>), b: &(Vec<u8>, Vec<u8>)| {
-        if numeric { leading_number(&a.0).total_cmp(&leading_number(&b.0)) } else { a.0.cmp(&b.0) }
+    let mut keys = options.all("k").map(|(_, key)| SortKey::new(key, &options)).collect::<io::Result<Vec<_>>>()?;
+    if keys.is_empty() {
+        keys.push(SortKey::new("1", &options)?);
+    }
+    let place = |line: Vec<u8>| (keys.iter().map(|key| key.place(&line, separator)).collect(), line);
+    let mut lines: Vec<Placed> = all_lines(call, &options.rest)?.into_iter().map(place).collect();
+    let compare = |a: &Placed, b: &Placed| {
+        let mut orders = keys.iter().enumerate().map(|(i, key)| key.compare(&a.1[a.0[i].0..a.0[i].1], &b.1[b.0[i].0..b.0[i].1]));
+        orders.find(|order| order.is_ne()).unwrap_or(Ordering::Equal)
     };
     lines.sort_by(|a, b| {
-        let order = compare(a, b).then_with(|| if options.has('u') { std::cmp::Ordering::Equal } else { a.1.cmp(&b.1) });
-        if reverse { order.reverse() } else { order }
+        compare(a, b).then_with(|| match () {
+            () if options.has('u') => Ordering::Equal,
+            () if options.has('r') => b.1.cmp(&a.1),
+            () => a.1.cmp(&b.1),
+        })
     });
     if options.has('u') {
         lines.dedup_by(|a, b| compare(a, b).is_eq());
@@ -382,6 +511,9 @@ fn sort(call: &mut Call) -> io::Result<i32> {
 
 fn uniq(call: &mut Call) -> io::Result<i32> {
     let options = call.options("cdui", "")?;
+    if options.rest.len() > 1 {
+        return Err(unknown("writes to no file"));
+    }
     let lines = all_lines(call, &options.rest)?;
     let same = |a: &Vec<u8>, b: &Vec<u8>| if options.has('i') { a.eq_ignore_ascii_case(b) } else { a == b };
     for group in lines.chunk_by(same) {
@@ -405,105 +537,189 @@ fn ranges(text: &str) -> io::Result<Vec<(usize, usize)>> {
         let last = if last.is_empty() { usize::MAX } else { number(last)? };
         if first == 0 || first > last { Err(usage(&format!("{part} is not a range"))) } else { Ok((first, last)) }
     };
-    text.split(',').map(range).collect()
+    text.split([',', ' ']).map(range).collect()
 }
 
 fn cut(call: &mut Call) -> io::Result<i32> {
     let options = call.options("s", "dfcb")?;
-    let by_field = options.value('f');
-    let list = by_field.or(options.value('c')).or(options.value('b')).ok_or_else(|| usage("needs -f or -c"))?;
+    let mut lists = options.all("fcb");
+    let (kind, list) = lists.next().ok_or_else(|| usage("needs -f or -c"))?;
+    if lists.next().is_some() {
+        return Err(unknown("takes one list"));
+    }
     let ranges = ranges(list)?;
     let chosen = |at: usize| ranges.iter().any(|&(first, last)| (first..=last).contains(&(at + 1)));
-    let separator = options.value('d').unwrap_or("\t").to_string();
+    let &[separator] = options.value('d').unwrap_or("\t").as_bytes() else { return Err(unknown("-d needs one character")) };
     call.each_file(&options.rest, |call, _, reader| {
         each_line(reader, |line| {
-            let line = String::from_utf8_lossy(without_newline(line)).into_owned();
-            let kept: String = if by_field.is_none() {
-                line.chars().enumerate().filter(|(at, _)| chosen(*at)).map(|(_, c)| c).collect()
+            let line = without_newline(line);
+            let kept: Vec<u8> = if kind == 'c' {
+                let line = decode(line);
+                encode(&line.chars().enumerate().filter(|(at, _)| chosen(*at)).map(|(_, c)| c).collect::<String>()).into_owned()
+            } else if kind == 'b' {
+                line.iter().enumerate().filter(|(at, _)| chosen(*at)).map(|(_, byte)| *byte).collect()
             } else if !line.contains(&separator) {
                 if options.has('s') {
                     return Ok(true);
                 }
-                line
+                line.to_vec()
             } else {
-                line.split(&separator).enumerate().filter(|(at, _)| chosen(*at)).map(|(_, part)| part).collect::<Vec<_>>().join(&separator)
+                let fields = line.split(|byte| *byte == separator).enumerate();
+                fields.filter(|(at, _)| chosen(*at)).map(|(_, part)| part).collect::<Vec<_>>().join(&separator)
             };
-            writeln!(call.out, "{kept}")?;
+            call.out.write_all(&kept)?;
+            call.out.write_all(b"\n")?;
             Ok(true)
         })
     })?;
     Ok(0)
 }
 
-/// "a-z\n[:digit:]" as its characters.
-fn set(text: &str) -> Vec<char> {
-    let mut out = Vec::new();
-    let mut chars: VecDeque<char> = text.chars().collect();
-    while let Some(c) = chars.pop_front() {
-        let rest: String = std::iter::once(c).chain(chars.iter().copied()).collect();
-        let class = [
-            ("[:alpha:]", (|c| c.is_ascii_alphabetic()) as fn(&char) -> bool),
-            ("[:digit:]", |c| c.is_ascii_digit()),
-            ("[:alnum:]", |c| c.is_ascii_alphanumeric()),
-            ("[:upper:]", |c| c.is_ascii_uppercase()),
-            ("[:lower:]", |c| c.is_ascii_lowercase()),
-            ("[:space:]", |c| c.is_ascii_whitespace() || *c == '\x0b'),
-            ("[:punct:]", |c| c.is_ascii_punctuation()),
-        ];
-        if let Some((name, is)) = class.into_iter().find(|(name, _)| rest.starts_with(name)) {
-            chars.drain(..name.len() - 1);
+/// One character, or what a `\` makes of those after it: `\n`, `\101`.
+fn unescaped(chars: &mut VecDeque<char>) -> Option<char> {
+    let c = chars.pop_front()?;
+    if c != '\\' {
+        return Some(c);
+    }
+    Some(match chars.pop_front() {
+        Some('n') => '\n',
+        Some('t') => '\t',
+        Some('r') => '\r',
+        Some('a') => '\x07',
+        Some('b') => '\x08',
+        Some('f') => '\x0c',
+        Some('v') => '\x0b',
+        Some(digit @ '0'..='7') => {
+            let mut code = digit as u32 - '0' as u32;
+            for _ in 0..2 {
+                let Some(next) = chars.front().and_then(|c| c.to_digit(8)).filter(|next| code * 8 + next < 256) else { break };
+                chars.pop_front();
+                code = code * 8 + next;
+            }
+            char::from(code as u8)
+        }
+        Some(other) => other,
+        None => '\\',
+    })
+}
+
+/// "a-z\n[:digit:]" as its characters. In the second set `[x*3]` is three times x, and `[x*]` as many as `first` needs.
+fn set(mut chars: VecDeque<char>, first: Option<&[char]>) -> io::Result<Vec<char>> {
+    let (mut out, mut fill) = (Vec::new(), None);
+    while !chars.is_empty() {
+        let rest: String = chars.iter().collect();
+        if let Some((name, is)) = CLASSES.into_iter().find(|(name, _)| rest.starts_with(name)) {
+            chars.drain(..name.len());
             out.extend((0..128u8).map(char::from).filter(is));
             continue;
         }
-        let c = if c != '\\' { c } else {
-            match chars.pop_front() {
-                Some('n') => '\n',
-                Some('t') => '\t',
-                Some('r') => '\r',
-                Some('0') | None => '\0',
-                Some(other) => other,
+        if rest.strip_prefix("[:").and_then(|rest| rest.find(":]")).is_some_and(|length| length > 0) {
+            return Err(usage(&format!("no such class: {rest}")));
+        }
+        if let Some((c, count, length)) = repeated(&chars) {
+            let first = first.ok_or_else(|| usage("[x*] is for the second set"))?;
+            chars.drain(..length);
+            if count == 0 {
+                fill = Some((out.len(), c));
             }
-        };
+            out.extend(std::iter::repeat_n(c, count.min(first.len())));
+            continue;
+        }
+        let c = unescaped(&mut chars).unwrap_or_default();
         if chars.front() == Some(&'-') && chars.len() > 1 {
             chars.pop_front();
-            out.extend(c..=chars.pop_front().unwrap());
+            let last = unescaped(&mut chars).unwrap_or_default();
+            if last < c {
+                return Err(usage("a range ends before it begins"));
+            }
+            out.extend(c..=last);
         } else {
             out.push(c);
         }
     }
-    out
+    if let (Some((at, c)), Some(first)) = (fill, first) {
+        out.splice(at..at, std::iter::repeat_n(c, first.len().saturating_sub(out.len())));
+    }
+    Ok(out)
+}
+
+/// "[x*3]" at the front: x, 3, and how many characters say so. 0: as many as it takes.
+fn repeated(chars: &VecDeque<char>) -> Option<(char, usize, usize)> {
+    let mut rest = chars.clone();
+    let c = rest.pop_front().filter(|c| *c == '[').and_then(|_| unescaped(&mut rest))?;
+    if rest.pop_front() != Some('*') {
+        return None;
+    }
+    let digits: String = rest.iter().take_while(|c| c.is_ascii_digit()).collect();
+    rest.drain(..digits.len());
+    let count = if digits.is_empty() { 0 } else { usize::from_str_radix(&digits, if digits.starts_with('0') { 8 } else { 10 }).ok()? };
+    (rest.pop_front() == Some(']')).then_some((c, count, chars.len() - rest.len()))
+}
+
+/// Whether a set has `\200` or more in it, or a byte itself that is no character.
+fn names_a_byte(set: &str) -> bool {
+    if set.chars().any(|c| byte(c).is_some()) {
+        return true;
+    }
+    let mut chars: VecDeque<char> = set.chars().collect();
+    while let Some(&c) = chars.front() {
+        let number = c == '\\' && chars.get(1).is_some_and(char::is_ascii_digit);
+        if unescaped(&mut chars).is_some_and(|c| number && !c.is_ascii()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn tr(call: &mut Call) -> io::Result<i32> {
-    let options = call.options("dsc", "")?;
-    let from = set(options.rest.first().ok_or_else(|| usage("needs a set of characters"))?);
-    let to = options.rest.get(1).map(|text| set(text)).unwrap_or_default();
-    if to.is_empty() && !options.has('d') && !options.has('s') {
+    let options = call.leading_options("dsc", "")?;
+    let (first, second) = match options.rest.as_slice() {
+        [] => return Err(usage("needs a set of characters")),
+        [first] => (first, None),
+        [first, second] => (first, Some(second)),
+        _ => return Err(unknown("takes two sets")),
+    };
+    let sets = |bytes: bool| {
+        let chars = |text: &str| -> VecDeque<char> { if bytes { encode(text).iter().copied().map(char::from).collect() } else { text.chars().collect() } };
+        let from = set(chars(first), None)?;
+        let to = second.map_or(Ok(Vec::new()), |second| set(chars(second), Some(&from)))?;
+        Ok::<_, io::Error>((from, to))
+    };
+    // Bytes are for a line that is not UTF-8, and for sets that name one which is no character: `\377`.
+    let (characters, bytes) = (sets(false)?, sets(true)?);
+    let only_bytes = options.rest.iter().any(|set| names_a_byte(set));
+    if characters.1.is_empty() && !options.has('d') && !options.has('s') {
         return Err(usage("needs a second set"));
     }
-    let within = |c: char| from.contains(&c) != options.has('c');
-    let squeezed = if to.is_empty() { &from } else { &to };
     let mut last = None;
     each_line(call.input(), |line| {
-        let mut out = String::with_capacity(line.len());
-        for c in String::from_utf8_lossy(line).chars() {
-            let mut c = c;
+        let text = std::str::from_utf8(line).ok().filter(|_| !only_bytes);
+        let (from, to) = if text.is_some() { &characters } else { &bytes };
+        let within = |c: char| from.contains(&c) != options.has('c');
+        let squeezed = |c: char| if to.is_empty() { within(c) } else { to.contains(&c) };
+        let chars: Vec<char> = text.map_or_else(|| line.iter().copied().map(char::from).collect(), |text| text.chars().collect());
+        let mut out = Vec::with_capacity(line.len());
+        for mut c in chars {
             if within(c) {
                 if options.has('d') {
                     continue;
                 }
                 if !to.is_empty() {
-                    let at = from.iter().position(|&known| known == c).unwrap_or(usize::MAX);
+                    // The last of the same characters in a set counts.
+                    let at = from.iter().rposition(|&known| known == c).unwrap_or(usize::MAX);
                     c = to[at.min(to.len() - 1)];
                 }
             }
-            if options.has('s') && last == Some(c) && squeezed.contains(&c) {
+            if options.has('s') && last == Some(c) && squeezed(c) {
                 continue;
             }
             last = Some(c);
-            out.push(c);
+            match text {
+                Some(_) => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                None => out.push(c as u8),
+            }
         }
-        call.out.write_all(out.as_bytes())?;
+        call.out.write_all(&out)?;
         Ok(true)
     })?;
     Ok(0)
@@ -539,6 +755,9 @@ fn tee(call: &mut Call) -> io::Result<i32> {
 
 fn wc(call: &mut Call) -> io::Result<i32> {
     let options = call.options("lwcm", "")?;
+    if options.has('c') && options.has('m') {
+        return Err(unknown("counts bytes or characters, not both"));
+    }
     let all = !"lwcm".chars().any(|letter| options.has(letter));
     let mut total = [0; 3];
     let print = |call: &mut Call, counts: [usize; 3], name: &str| {
@@ -573,6 +792,9 @@ fn wc(call: &mut Call) -> io::Result<i32> {
 
 fn xxd(call: &mut Call) -> io::Result<i32> {
     let options = call.options("", "ls")?;
+    if options.rest.len() > 1 {
+        return Err(unknown("writes to no file"));
+    }
     let start = options.number('s')?.unwrap_or(0);
     let most = options.number('l')?.unwrap_or(usize::MAX);
     call.each_file(&options.rest, |call, _, mut reader| {
@@ -595,11 +817,11 @@ fn xxd(call: &mut Call) -> io::Result<i32> {
 }
 
 fn seq(call: &mut Call) -> io::Result<i32> {
-    let integer = |text: &String| text.parse::<i64>().map_err(|_| usage(&format!("{text} is not a number")));
+    let integer = |text: &String| text.parse::<i64>().map_err(|_| unknown(&format!("{text} is not a whole number")));
     let (first, last) = match call.args {
         [last] => (1, integer(last)?),
         [first, last] => (integer(first)?, integer(last)?),
-        _ => return Err(usage("needs [FIRST] LAST")),
+        _ => return Err(unknown("needs [FIRST] LAST")),
     };
     for i in first..=last {
         writeln!(call.out, "{i}")?;
@@ -611,6 +833,6 @@ fn yes(call: &mut Call) -> io::Result<i32> {
     let line = if call.args.is_empty() { "y\n".to_string() } else { call.args.join(" ") + "\n" };
     let many = line.repeat((4096 / line.len()).max(1));
     loop {
-        call.out.write_all(many.as_bytes())?;
+        call.out.write_all(&encode(&many))?;
     }
 }

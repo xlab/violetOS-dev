@@ -6,6 +6,7 @@
 [submodule "vendor/wraithterm"]
 	path = vendor/wraithterm
 	url = https://trylle.com/trylle/wraithterm-vibeduo.git
+# The branch unix-tools: https://github.com/Immortal-Protocols/VioletOS/pull/377
 [submodule "VioletOS"]
 	path = VioletOS
-	url = https://github.com/Immortal-Protocols/VioletOS.git
+	url = https://github.com/xlab/VioletOS.git

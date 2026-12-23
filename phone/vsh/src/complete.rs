@@ -1,8 +1,9 @@
 //! Tab: names of commands for the first word of a command, else of files.
 
 use crate::builtins;
+use crate::bytes::{from_os, to_os};
 use crate::editor::Editor;
-use crate::shell::Shell;
+use crate::shell::{PATH, Shell};
 use crate::width;
 use std::path::Path;
 
@@ -80,7 +81,8 @@ fn last_word(text: &str) -> Last {
 fn commands(shell: &Shell) -> Vec<String> {
     let mut out: Vec<String> = builtins::names().map(String::from).collect();
     out.extend(shell.aliases.keys().cloned());
-    for folder in shell.get("PATH").unwrap_or("/bin").split(':') {
+    out.extend(shell.functions.keys().cloned());
+    for folder in shell.get("PATH").unwrap_or(PATH).split(':') {
         out.extend(names(Path::new(folder)));
     }
     out
@@ -88,7 +90,7 @@ fn commands(shell: &Shell) -> Vec<String> {
 
 fn names(folder: &Path) -> Vec<String> {
     let entries = folder.read_dir().into_iter().flatten().flatten();
-    entries.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()
+    entries.map(|entry| from_os(entry.file_name())).collect()
 }
 
 /// `home`: the word begins with a `~` that is not quoted.
@@ -101,7 +103,7 @@ fn files(shell: &Shell, word: &str, home: bool) -> (String, Vec<String>) {
     let folder = shell.path(if folder.is_empty() { "." } else { &folder });
     let mut choices = names(&folder);
     for name in &mut choices {
-        if folder.join(&*name).is_dir() {
+        if folder.join(to_os(name)).is_dir() {
             name.push('/');
         }
     }

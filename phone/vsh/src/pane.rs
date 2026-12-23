@@ -1,22 +1,22 @@
 //! One pane: a session with prompt, editor and history, or one command line.
 
+use crate::bytes;
 use crate::complete;
 use crate::editor::{Editor, Step};
 use crate::frame::{EXIT, OPENED, Open};
 use crate::history::History;
-use crate::job::Job;
+use crate::job::{Job, Process, know};
 use crate::link::{Outbox, Panes};
 use crate::parse::{Error, List, parse};
 use crate::phone;
-use crate::shell::{Leave, Shell, describe};
+use crate::shell::{Leave, PATH, Shell, describe};
+use crate::stack;
 use crate::streams::{Input, Output, Streams};
 use crate::tty::{Keys, Tty};
 use crate::width;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::thread;
 
-const STACK: usize = 512 << 10;
 const CONTINUED: &str = "> ";
 /// The terminal says where a paste begins and ends, so that its lines do not run one by one.
 const PASTE_ON: &str = "\x1b[?2004h";
@@ -43,7 +43,7 @@ pub fn start(number: u16, open: Open, outbox: &Arc<Outbox>, panes: &Panes) {
             outbox.send(EXIT, number, &status.to_le_bytes());
         }
     };
-    if thread::Builder::new().stack_size(STACK).spawn(run).is_err() {
+    if stack::spawn(run).is_err() {
         panes.lock().unwrap().remove(&number);
         outbox.send(OPENED, number, &(libc::EAGAIN as u32).to_le_bytes());
     }
@@ -55,20 +55,24 @@ fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
     // Before the first unlock this does not last, so it is done for every pane.
     let _ = std::fs::create_dir_all(&home);
     let history = HISTORY.get_or_init(|| Arc::new(History::new(Path::new(&home).join("history")))).clone();
-    let mut shell = Shell::new(tty.clone(), history, &home, std::env::vars());
+    let mut shell = Shell::new(tty.clone(), history, &home, bytes::environment());
     if phone::is_phone() {
         shell.export("TZ", phone::FIRST_ZONE.into());
+        shell.export("PATH", PATH.into());
     }
     // /lib/python3.12 has no compiled modules: without a place to keep them
     // every start compiles them again, for several seconds.
     shell.variables.remove("PYTHONDONTWRITEBYTECODE");
     shell.export("PYTHONPYCACHEPREFIX", format!("{home}/.cache/python"));
+    shell.aliases.extend([("ll".into(), "ls -l".into()), ("la".into(), "ls -la".into())]);
+    shell.options.expand_aliases = true;
+    shell.count_level();
     let status = match command {
         Some(line) => run_one(&mut shell, line),
         None => converse(&mut shell),
     };
-    for background in shell.background.lock().unwrap().iter() {
-        background.job.signal(libc::SIGKILL);
+    for background in shell.background.lock().unwrap().iter().filter(|background| !background.fate().stays) {
+        background.job.hang_up();
     }
     // Wakes a job that waits for the page to draw: nothing is drawn after EXIT.
     tty.close();
@@ -86,7 +90,7 @@ fn set_zone(shell: &mut Shell) {
 
 fn streams(shell: &Shell, input: Input, job: &Arc<Job>) -> Streams {
     let out = Output::Tty(shell.tty.clone());
-    Streams { input, out: out.clone(), err: out, job: job.clone() }
+    Streams::new(input, out.clone(), out, job.clone())
 }
 
 /// Nobody types into this pane, so a command that reads finds the end at once.
@@ -94,18 +98,28 @@ fn run_one(shell: &mut Shell, line: &str) -> i32 {
     let job = Job::new();
     shell.tty.begin(&job);
     set_zone(shell);
-    let io = streams(shell, Input::Empty, &job);
-    let status = shell.run_text(line, &io);
-    if let Some(Leave::Exit(status)) = shell.leave { status } else { status }
+    let _known = job.known(&shell.tty);
+    shell.processes.push(job.number);
+    let mut io = streams(shell, Input::Empty, &job);
+    shell.run_text(line, &mut io)
 }
 
 fn converse(shell: &mut Shell) -> i32 {
+    (shell.interactive, shell.nested) = (true, 1);
+    // Many programs ask for this instead of TERM.
+    shell.export("COLORTERM", "truecolor".into());
     let tty = shell.tty.clone();
     let print = |text: &str| tty.write(text.as_bytes(), None);
     let _ = print("The shell of this phone. \x1b[1mhelp\x1b[0m lists its commands.\n");
+    // Kept from line to line: `exec > file` is for all that follow.
+    let mut io = streams(shell, Input::Tty(tty.clone()), &Job::new());
+    let _known = know(io.job.number, Process::Pane(tty.clone()));
+    shell.processes.push(io.job.number);
     loop {
         report_background(shell);
-        let Some((text, list)) = read_command(shell) else { return shell.status };
+        let Some((text, list)) = read_command(shell) else {
+            return finish(shell, Streams { input: Input::Empty, ..io });
+        };
         shell.history.add(&text);
         let list = match list {
             Ok(list) => list,
@@ -119,29 +133,37 @@ fn converse(shell: &mut Shell) -> i32 {
             continue;
         }
         let _ = print(&format!("\x1b]133;C;cmdline_url={}\x07", percent(&text)));
-        let job = Job::new();
-        let io = streams(shell, Input::Tty(tty.clone()), &job);
-        tty.begin(&job);
+        io.job = Job::new();
+        shell.changed_traps(&io.job);
+        tty.begin(&io.job);
         set_zone(shell);
-        shell.run(&list, &io);
+        shell.run_lines(&list, &mut io);
         tty.end();
         let edge = if tty.at_line_start() { "" } else { "\n" };
         if print(&format!("{edge}\x1b]133;D;{}\x07", shell.status)).is_err() {
             return shell.status;
         }
-        if let Some(Leave::Exit(status)) = shell.leave.take() {
-            return status;
+        if matches!(shell.leave, Some(Leave::Exit(_))) {
+            return finish(shell, io);
         }
     }
 }
 
+/// The shell ends. What its `trap ... EXIT` runs is in front as a line is: it gets keys, and ^C.
+fn finish(shell: &mut Shell, io: Streams) -> i32 {
+    let (tty, io) = (shell.tty.clone(), Streams { job: Job::new(), ..io });
+    shell.changed_traps(&io.job);
+    tty.begin(&io.job);
+    let status = shell.finish(&io);
+    tty.end();
+    status
+}
+
 /// Jobs that ended since the last prompt.
 fn report_background(shell: &Shell) {
-    shell.background.lock().unwrap().retain(|background| {
-        let Some(status) = *background.status.lock().unwrap() else { return true };
-        let _ = shell.tty.write(format!("[{}] {}  {}\n", background.number, ending(status), background.source).as_bytes(), None);
-        false
-    });
+    for job in shell.take_ended() {
+        let _ = shell.tty.write(format!("[{}] {}  {}\n", job.number, ending(job.ended().unwrap_or(0)), job.source).as_bytes(), None);
+    }
 }
 
 /// How a background job ended.
@@ -260,6 +282,7 @@ fn percent(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     #[test]

@@ -51,8 +51,9 @@ wall clock and all network sockets are rings and words at fixed physical address
 
 ## The shell
 
-VioletOS has no terminal and no shell. `phone/vsh`, one static Rust program, is both: line editing, completion, pipes, jobs
-and some sixty commands. It is added to the image as `/apps/vsh`. The page starts it, and it dials `shell.violet:7681`, a
+VioletOS has no terminal app and no shell. `phone/vsh`, one static Rust program, is both: line editing, completion, pipes, jobs
+and some sixty commands. What it starts in a pane runs on a pseudo-terminal of VioletOS. It is added to the image as `/apps/vsh/main`, and
+answers as `/bin/sh` and `/bin/bash` to programs that start one. GNU bash is a program beside it ([tools.md](tools.md)). The page starts it, and it dials `shell.violet:7681`, a
 name that only the page's relay answers. That one connection carries every pane.
 
 ## Storage
@@ -65,7 +66,7 @@ site's data erases the phone. A phone that cannot open its disk never starts, so
 
 | Path | Project | Pinned to |
 | --- | --- | --- |
-| `VioletOS` | [VioletOS](https://github.com/Immortal-Protocols/VioletOS), the operating system | a commit of `main` |
+| `VioletOS` | [VioletOS](https://github.com/Immortal-Protocols/VioletOS), the operating system | a commit of [our fork](https://github.com/xlab/VioletOS), branch `unix-tools` |
 | `vendor/tinyarm` | [TinyARM](https://trylle.com/xlab/tinyarm), the emulator, in Zig | a release tag |
 | `vendor/wraithterm` | [WraithTerm](https://wraithterm.com), the terminal, on Ghostty's engine | a release tag of the VibeDuo fork |
 

@@ -8,7 +8,11 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 pub fn less(call: &mut Call) -> io::Result<i32> {
-    let name = call.args.first().cloned().unwrap_or("-".into());
+    let options = call.options("", "")?;
+    if options.rest.len() > 1 {
+        return Err(usage("shows one file"));
+    }
+    let name = options.rest.first().cloned().unwrap_or("-".into());
     if name == "-" && matches!(call.io.input, Input::Tty(_) | Input::Empty) {
         return Err(usage("needs a file"));
     }

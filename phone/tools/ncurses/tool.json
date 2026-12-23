@@ -1,0 +1,7 @@
+{
+  "version": "6.6",
+  "source": "https://github.com/ThomasDickey/ncurses-snapshots",
+  "commit": "0096bd402c4a9c8f39bd7ed266e1b8920327e4d8",
+  "licenses": ["COPYING"],
+  "publish_source": true
+}

@@ -16,6 +16,7 @@ installs Linux packages into `webapp/node_modules`: run `make install` before go
 git clone --recurse-submodules https://trylle.com/xlab/violetOS-dev.git && cd violetOS-dev
 make init      # builds WraithTerm, installs packages
 make image     # builds the phone's image from VioletOS: minutes the first time, seconds after
+make tools     # builds the programs that go beside the shell: minutes the first time
 make all       # TinyARM for the browser, the phone's shell, and the pack that holds both
 make dev       # http://127.0.0.1:7780
 ```
@@ -29,6 +30,7 @@ updates as you save; the phone keeps running unless the change is in the code th
 | --- | --- |
 | `webapp/` | Nothing: the page updates |
 | `phone/vsh` | `make vsh pack`, then restart the phone |
+| `phone/tools` | `make tools pack`, then restart the phone |
 | `vendor/tinyarm`, or another checkout with `TINYARM_DIR=...` | `make tinyarm`, then reload |
 | `VioletOS`, or another checkout with `VIOLETOS_TREE=...` | `make image pack`, then restart the phone |
 | `tunnel/`, `worker/` | See [network.md](network.md) |

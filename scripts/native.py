@@ -16,7 +16,8 @@ does through the shared WebAssembly memory (docs/specs/phone-controller.md).
 --shell PORT serves the phone's network (net_relay.py of a VioletOS checkout,
 VIOLETOS_TREE), starts /apps/vsh and answers it on 127.0.0.1:PORT (0: any port).
 --shell-run runs a command line in a pane of its own, after --script, and prints
-what it printed; the script ends with the status of the last one.
+what it printed; the script ends with the status of the last one. A line may have
+up to 4074 bytes.
 
 Without --seconds it runs until the steps are done, or 30 s if there are none.
 """
@@ -24,7 +25,7 @@ import argparse, binascii, hashlib, importlib.util, json, mmap, os, struct, subp
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from native_shell import Shell  # noqa: E402
+from native_shell import LONGEST_LINE, Shell  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 RAM = 0x4000_0000
@@ -126,7 +127,8 @@ def start_relay(ram: Path, hosts):
     spec.loader.exec_module(module)
     # It would send the phone's traffic through a Violet Agent running on this Mac.
     module.local_companion = lambda: None
-    os.environ["VIOLET_NET_HOSTS"] = json.dumps(hosts)
+    # The caller's own names stay: a stand-in for some server, for one.
+    os.environ["VIOLET_NET_HOSTS"] = json.dumps({**json.loads(os.environ.get("VIOLET_NET_HOSTS") or "{}"), **hosts})
 
     class Relay(module.Relay):
         def put(self, slot, i, value):
@@ -420,6 +422,10 @@ def main():
     args = parser.parse_args()
     if args.shell_run and args.shell is None:
         parser.error("--shell-run needs --shell PORT")
+    for line in args.shell_run:
+        if (size := len(line.encode())) > LONGEST_LINE:
+            parser.error(f"--shell-run {line[:40]!r}...: this line has {size} bytes, and the phone's shell takes it in one frame, "
+                         f"which has room for {LONGEST_LINE}; write a longer one into a file on the phone first, in parts")
     steps = [step for step in args.script.split(";") if step.strip()]
     busy = steps or args.shell is not None
     seconds = args.seconds if args.seconds is not None else 0 if busy else 30
