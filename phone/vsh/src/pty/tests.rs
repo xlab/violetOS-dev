@@ -182,6 +182,37 @@ fn an_interrupt_comes_once() {
     assert_eq!(page.run("echo $?"), "130\r\n");
 }
 
+/// A program that takes ^C or ^\ does not end the line that it is in.
+#[test]
+fn a_key_that_a_program_takes_is_not_for_the_line() {
+    let (mut page, _) = pane("pty-takes", &[(
+        "takes",
+        "
+say = lambda text: os.write(2, text.encode())
+for number in (signal.SIGINT, signal.SIGQUIT): signal.signal(number, lambda number, _: say('%d.' % number))
+say('on.')
+input()
+sys.exit(7)
+",
+    )]);
+    for line in ["./takes; echo $?", "(./takes); echo $?", "echo $(./takes; echo $?)", "trap : QUIT; ./takes; echo $?; trap - QUIT"] {
+        for (key, shows) in [("\x03", "^C2."), ("\x1c", "^\\3.")] {
+            page.starts(line, "on.");
+            page.types(key);
+            page.until(1, shows);
+            page.types("\r");
+            assert_eq!(page.shows(), "\r\n7\r\n", "{line}");
+        }
+    }
+    // But one that comes after it does.
+    page.starts("./takes; echo two; sleep 60; echo no", "on.");
+    page.types("\r");
+    page.until(1, "two\r\n");
+    page.types("\x1c");
+    assert_eq!(page.shows(), "^\\\r\n");
+    assert_eq!(page.run("echo $?"), "131\r\n");
+}
+
 #[test]
 fn what_is_typed_is_neither_lost_nor_doubled() {
     let (mut page, _) = pane("pty-typed", &[

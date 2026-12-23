@@ -196,9 +196,9 @@ impl Shell {
         }
 
         let status = wait(pid);
-        // Only a ^C that came while it ran can be one that it took.
-        let interrupts = |job: &Job| (signals::interrupts(), !signals::is_on() && job.has(libc::SIGINT));
-        let taken = interrupts(&io.job);
+        // Only what came while it ran can be something that it took.
+        let keys = |job: &Job| (signals::interrupts(), if signals::is_on() { 0 } else { job.keys() });
+        let taken = keys(&io.job);
         io.job.remove(pid);
         signals::after(pid, status.as_ref().ok().and_then(ExitStatus::signal), &io.job);
         if let Some(typing) = typing {
@@ -220,7 +220,7 @@ impl Shell {
             self.complain(io, &format!("{name}: closed by the phone, which needed its app slot or its memory"));
         }
         if status.code().is_some() {
-            if was_interrupted || interrupts(&io.job) != taken { io.job.answer() } else { io.job.resume() }
+            if was_interrupted || keys(&io.job) != taken { io.job.answer() } else { io.job.resume() }
         }
         Ok(code)
     }

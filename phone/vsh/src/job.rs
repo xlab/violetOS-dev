@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicUsi
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+/// ^C and ^\, as bits: a program may take one and go on.
+const KEYS: u64 = 1 << (libc::SIGINT - 1) | 1 << (libc::SIGQUIT - 1);
 /// A ^C that no program answered for this long: the next one kills.
 const PATIENCE: Duration = Duration::from_millis(500);
 /// How long a job may take to come to a program, as `cd folder && program` does.
@@ -35,8 +37,8 @@ pub struct Job {
     alone: AtomicU64,
     /// And those of these that what runs has got since.
     passed: AtomicU64,
-    /// It took a ^C and went on, so the shell around it does too.
-    survived: AtomicBool,
+    /// Those `KEYS` that it took and went on after, so the shell around it does too.
+    survived: AtomicU64,
     /// How many signals had come from outside when it last heard of one, or when it began (signals.rs).
     heard: AtomicUsize,
     /// How many threads of the shell it needs to go on.
@@ -197,7 +199,7 @@ impl Job {
             pending: 0.into(),
             alone: 0.into(),
             passed: 0.into(),
-            survived: false.into(),
+            survived: 0.into(),
             heard: signals::heard().into(),
             busy: 0.into(),
             leaves_terminal: false.into(),
@@ -342,9 +344,7 @@ impl Job {
 
     fn goes_on(&self, signal: i32) {
         let before = self.pending.fetch_and(!bit(signal), SeqCst);
-        if signal == libc::SIGINT && before & bit(signal) != 0 {
-            self.survived.store(true, SeqCst);
-        }
+        self.survived.fetch_or(before & bit(signal) & KEYS, SeqCst);
     }
 
     /// For what is done at the end (`trap ... EXIT`): only what comes from now on ends it. What there was until now.
@@ -356,21 +356,22 @@ impl Job {
         self.pending.fetch_or(pending, SeqCst);
     }
 
-    /// A program took the ^C and went on, or ended in its own way: the line goes on too, unless there is a trap for that.
+    /// A program took ^C or ^\ and went on, or ended in its own way: the line goes on too, unless there is a trap for that.
     pub fn resume(&self) {
-        if !self.takes(libc::SIGINT) {
-            self.goes_on(libc::SIGINT);
-        }
+        self.resume_after(KEYS);
+    }
+
+    fn resume_after(&self, keys: u64) {
+        let is_over = |signal: &i32| keys & bit(*signal) != 0 && !self.takes(*signal);
+        [libc::SIGINT, libc::SIGQUIT].into_iter().filter(is_over).for_each(|signal| self.goes_on(signal));
         self.answer();
     }
 
-    /// Its shell has ended. After a ^C the one around it does as after a program.
+    /// Its shell has ended. After such a key the one around it does as after a program.
     pub fn leave(&self) {
-        if let Some(outer) = &self.outer
-            && (self.survived.load(SeqCst) || self.ignores(libc::SIGINT))
-            && !self.has(libc::SIGINT)
-        {
-            outer.resume();
+        let went_on = (self.survived.load(SeqCst) | self.trapped().ignored) & KEYS & !self.pending.load(SeqCst);
+        if let Some(outer) = self.outer.as_ref().filter(|_| went_on != 0) {
+            outer.resume_after(went_on);
         }
     }
 
@@ -423,7 +424,7 @@ impl Job {
     }
 
     /// A program of it runs now. What ended the shell while that started was too early for it, so it gets that here.
-    /// Whether there was a ^C before it: it is not this program then that takes it.
+    /// Whether there was a ^C or ^\ before it: it is not this program then that takes it.
     pub fn add(&self, pid: i32, pty: Option<Arc<Pty>>) -> bool {
         let mut state = self.state.lock().unwrap();
         let pending = self.pending.load(SeqCst);
@@ -432,7 +433,12 @@ impl Job {
             program.send(signal);
         }
         state.programs.push(program);
-        pending & bit(libc::SIGINT) != 0
+        pending & KEYS != 0
+    }
+
+    /// Those of ^C and ^\ that its shell has still to see to.
+    pub fn keys(&self) -> u64 {
+        self.pending.load(SeqCst) & KEYS
     }
 
     pub fn remove(&self, pid: i32) {
