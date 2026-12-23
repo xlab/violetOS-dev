@@ -123,9 +123,8 @@ itself have three of them. So a pipeline of nine programs runs, after every othe
 16 scripts (functions, arrays, pipelines, subshells, traps, `wait`, `coproc`, `set -e`, here documents, `select`, `set -m`
 with `jobs` and `fg` ...) were compared with the same bash on Linux. What differs comes from the phone:
 
-- `<(...)` and `>(...)` do not work, as there is no `/dev/fd`. Nor do programs find `/dev/stdin`. bash itself knows
-  `/dev/stdin`, `/dev/stdout` and `/dev/stderr` after `<` and `>`. In the phone's own shell `<(...)` works.
-- `umask` changes nothing, and `mkfifo` and `ln -s` fail. `touch`, which is toybox's here, makes no new file and does not say so.
+- `ln`, `ln -s` and `mkfifo` fail: the phone's files have no links and no names for pipes yet.
+- `tty` and `stty` are commands of the phone's own shell and no programs, so GNU bash does not find them.
 - `kill $$` in a subshell gives `Operation not permitted`, see above.
 
 `htop` shows every app of the phone, its memory and its share of the processors. It needs a terminal and `/proc`, so an image built with this repository's
@@ -159,4 +158,5 @@ What it took to run, beyond building it:
 The changes to VioletOS are on the branch `unix-tools` of [our fork](https://github.com/xlab/VioletOS), which this repository
 pins until [pull request 377](https://github.com/Immortal-Protocols/VioletOS/pull/377) is in VioletOS itself.
 
-Not possible on the phone yet: links (`ln`).
+Not possible on the phone yet: links (`ln`) and named pipes (`mkfifo`), and a command that a model asks `fx` to run in a terminal of its own (`tty`):
+`fx` answers `pty_unavailable`, and commands without that run.

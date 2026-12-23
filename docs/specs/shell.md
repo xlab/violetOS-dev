@@ -272,7 +272,8 @@ Use stderr of `vsh` for diagnostics only; panics land there.
 | `/dev/null, urandom, random, tty, stdout, stderr, console, violet/*` | as devices |
 | `/proc/self/{fd,task,status,cgroup,exe}`, `/proc/OWNPID/`, `/proc/sys/vm/overcommit_memory` | read. No list of other processes |
 
-Files are at most 16 MiB. There are no links. Modes are stored for show; chmod/chown succeed and do nothing. Put history in
+Files are at most 16 MiB. There are no links. Modes are stored for show; chmod/chown succeed and do nothing. (An image of this repository's
+VioletOS keeps modes, times and a umask, and has `/dev/fd`, `/dev/stdin` and `/dev/pts`: `runtime/open/README.md` there.) Put history in
 `/data/vsh/history`; create `/data/vsh` first. With a passcode, `/data` is an empty folder until the first unlock: reads answer ENOENT, writes
 succeed, and the unlock puts the files of the disk in place of what was written (seen on the phone). Home, and so the shell, starts only after
 that unlock, unless the host sends HOME before it.
