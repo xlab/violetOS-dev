@@ -114,6 +114,45 @@ if sys.platform == 'linux':
     assert_eq!(page.run("/bin/echo $'a\\n\\tb'; echo c; /usr/bin/printf d; echo e"), "a\r\n\tb\r\nc\r\nde\r\n");
 }
 
+/// Of those that run at the same time, as a pager needs it. On Linux only: elsewhere the first who opens it has it as well.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_last_program_has_the_terminal_for_its_own() {
+    let (mut page, folder) = pane("pty-own", &[
+        ("first", "say('a')\nos.write(2, b'')\ntime.sleep(0.4)"),
+        ("own", "os.read(0, 1)\nos.close(os.open('/dev/tty', os.O_RDWR))\nsay('own.\\n')\nwhile os.read(0, 9): pass"),
+    ]);
+    page.run("own() { if false; then own; fi; ./own; }; empty() { empty; }; OWN=./own");
+    std::fs::write(folder.join("with"), "./own").unwrap();
+    for line in [
+        "./first | ./own",
+        "./first | command ./own",
+        "./first | command -p env X=1 ./own",
+        "./first | $OWN",
+        "./first | own",
+        "./first | { :; ./own; }",
+        "./first | (./own)",
+        "./first | while :; do ./own; break; done",
+        "./first | if ./own; then :; fi",
+        "./first | case a in a) ./own;; esac",
+        "./first | eval ./own",
+        "./first | . ./with",
+        "./first | sh -c ./own",
+        "./first | (exec ./own)",
+        "./first | ./own | cat",
+        "./first | ./own | { read x; echo $x; }",
+        "./own < <(./first)",
+        "$OWN < <(./first)",
+        "while :; do ./own; break; done < <(./first)",
+        "exec 3< <(./first); ./own <&3",
+        // And these leave it to the only one.
+        "cat < <(./first | ./own)",
+        "echo a | ./own | while read x; do echo $x; false && empty; done",
+    ] {
+        assert_eq!(page.run(line), "own.\r\n", "{line}");
+    }
+}
+
 #[test]
 fn keys_go_to_a_program_that_wants_them() {
     let (mut page, _) = pane("pty-keys", &[("keys", KEYS)]);

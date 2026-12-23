@@ -1079,7 +1079,7 @@ impl Shell {
         let (last, others) = stages.split_last().unwrap();
         self.tell_command(last);
         // The last program is the one that asks for keys, as in `git log | less`: /dev/tty is for that.
-        let last_program = stages.iter().rposition(|stage| self.names_a_program(stage)).unwrap_or(0);
+        let last_program = stages.iter().rposition(|stage| self.runs_programs(stage, &mut Vec::new())).unwrap_or(0);
         let run = |mut shell: Shell, stage: &Command, streams: Streams| {
             let mut streams = shell.inside(streams);
             if stages[..last_program].iter().any(|before| std::ptr::eq(before, stage)) {
@@ -1127,10 +1127,43 @@ impl Shell {
         if self.options.pipefail { failures.next().unwrap_or(0) } else { *self.statuses.last().unwrap() }
     }
 
-    /// Whether it runs one, as far as that can be seen before.
-    fn names_a_program(&self, command: &Command) -> bool {
-        let Body::Simple(simple) = &command.body else { return false };
-        simple.words.first().and_then(Word::plain).is_some_and(|name| !self.functions.contains_key(name) && builtins::find(stands_in(name)).is_none())
+    /// Whether it may run a program, as far as that can be seen before. `seen`: functions that are looked through already.
+    fn runs_programs(&self, command: &Command, seen: &mut Vec<String>) -> bool {
+        let mut any = |lists: &[&List]| {
+            let items = lists.iter().flat_map(|list| &list.0);
+            let mut pipelines = items.flat_map(|item| [&item.first].into_iter().chain(item.rest.iter().map(|(_, next)| next)));
+            pipelines.any(|pipeline| pipeline.stages.iter().any(|stage| self.runs_programs(stage, seen)))
+        };
+        match &command.body {
+            Body::Simple(simple) => self.names_a_program(simple.words.iter().map(Word::plain), seen),
+            Body::If { arms, otherwise } => arms.iter().any(|(test, body)| any(&[test, body])) || otherwise.as_ref().is_some_and(|body| any(&[body])),
+            Body::Loop { test, body, .. } => any(&[test, body]),
+            Body::For { body, .. } | Body::Count { body, .. } | Body::Group(body) | Body::Subshell(body) => any(&[body]),
+            Body::Case { arms, .. } => arms.iter().any(|arm| any(&[&arm.body])),
+            Body::Condition(_) | Body::Sum(_) | Body::Function { .. } => false,
+        }
+    }
+
+    /// The same for the words of a command. None: what that word will be is not known yet.
+    fn names_a_program<'a>(&self, mut words: impl Iterator<Item = Option<&'a str>>, seen: &mut Vec<String>) -> bool {
+        let Some(word) = words.next() else { return false };
+        let Some(name) = word.map(stands_in) else { return true };
+        if let Some(function) = self.functions.get(name) {
+            let is_new = !seen.iter().any(|seen| seen == name);
+            seen.push(name.into());
+            return is_new && self.runs_programs(&function.function.body, seen);
+        }
+        match name {
+            "command" | "builtin" | "env" | "exec" => {
+                let mut rest = words.skip_while(|word| word.is_some_and(|word| word.starts_with('-') || word.contains('='))).peekable();
+                // What `exec` opens is for all that comes later.
+                if rest.peek().is_none() { name == "exec" } else { self.names_a_program(&mut rest as &mut dyn Iterator<Item = _>, seen) }
+            }
+            "eval" | "source" | "." | "sh" => true,
+            "find" => words.any(|word| word.is_none_or(|word| word.starts_with("-exec"))),
+            // Not `xargs`: when its program begins the ones before it have ended.
+            _ => builtins::find(name).is_none(),
+        }
     }
 
     fn tell_command(&mut self, command: &Command) {
@@ -1153,7 +1186,7 @@ impl Shell {
         let result = match &command.body {
             Body::Simple(simple) => self.simple(simple, &command.redirects, io),
             body if command.redirects.is_empty() => self.compound(body, io),
-            body => match self.redirect(&command.redirects, io) {
+            body => match self.redirect(&command.redirects, io, self.runs_programs(command, &mut Vec::new())) {
                 Ok((streams, _)) if self.is_last() => {
                     *io = streams;
                     self.compound(body, io)
@@ -1326,7 +1359,7 @@ impl Shell {
                 self.give(assignment, io)?;
             }
             self.last_word.clear();
-            match self.redirect(redirects, io) {
+            match self.redirect(redirects, io, false) {
                 Ok((streams, changed)) => io.follow(streams, &changed),
                 Err(error) => {
                     self.complain(io, &error);
@@ -1360,7 +1393,8 @@ impl Shell {
         };
         let mut redirected = None;
         if !redirects.is_empty() {
-            let (streams, changed) = match self.redirect(redirects, io) {
+            let is_program = self.names_a_program(words.iter().map(|word| Some(word.as_str())), &mut Vec::new());
+            let (streams, changed) = match self.redirect(redirects, io, is_program) {
                 Ok(redirected) => redirected,
                 Err(error) => {
                     trace(self, io);
@@ -1580,7 +1614,7 @@ impl Shell {
     }
 
     /// Also gives the descriptors that are others now.
-    fn redirect(&mut self, redirects: &[Redirect], io: &Streams) -> Result<(Streams, Vec<u8>), String> {
+    fn redirect(&mut self, redirects: &[Redirect], io: &Streams, runs_programs: bool) -> Result<(Streams, Vec<u8>), String> {
         let (mut streams, mut changed) = (io.clone(), Vec::new());
         for Redirect { fd, name, to } in redirects {
             let end = match to {
@@ -1597,7 +1631,7 @@ impl Shell {
                     Some(End::Output(output.map_err(|error| format!("{name}: {}", why(&error)))?))
                 }
                 Target::Text(word) => Some(End::Input(Input::File(Arc::new(self.document(word, io)?)))),
-                Target::Output(list) => Some(End::Input(Input::File(Arc::new(self.output(list, io)?)))),
+                Target::Output(list) => Some(End::Input(Input::File(Arc::new(self.output(list, io, runs_programs)?)))),
                 Target::Same(from) => Some(streams.get(*from)?),
                 Target::Named { word, both } => {
                     let name = self.name_of_a_file(word, io)?;
@@ -1729,14 +1763,17 @@ impl Shell {
         Ok(reader)
     }
 
-    /// `< <(...)`: a pipe that these commands write to.
-    fn output(&mut self, list: &List, io: &Streams) -> Result<File, String> {
+    /// `< <(...)`: a pipe that these commands write to. As in a pipeline, /dev/tty is for the one that reads it.
+    fn output(&mut self, list: &List, io: &Streams, is_for_program: bool) -> Result<File, String> {
         if self.depth == DEEPEST {
             return Err(self.fatal(TOO_DEEP.into()));
         }
         let (reader, writer) = pipe().map_err(|error| why(&error))?;
         let (mut shell, list) = (Shell { depth: self.depth + 1, ..self.aside() }, list.clone());
         let mut streams = shell.inside(Streams { out: Output::File(Arc::new(writer)), ..io.clone() });
+        if is_for_program {
+            streams.job.leave_terminal();
+        }
         let busy = io.job.busy(1);
         let run = move || {
             let _busy = busy;
