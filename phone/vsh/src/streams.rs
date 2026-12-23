@@ -132,8 +132,8 @@ impl Output {
     }
 }
 
-/// How long the system waits for a pipe before the shell looks whether it still has to.
-const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// How long the shell waits for a pipe or a terminal before it looks whether it still has to.
+pub const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 /// Whether a built-in that has more to do goes on. One that waits always looks at `Job::check` too.
 type Check = fn(&Job) -> io::Result<()>;

@@ -6,7 +6,7 @@
 
 use crate::bytes::to_os;
 use crate::signals::kill;
-use crate::streams::{arrives, pipe, set_nonblocking};
+use crate::streams::{LOOK_AGAIN, arrives, pipe, set_nonblocking};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -203,14 +203,17 @@ impl Pty {
         let _ = (&self.waker).write(&[0]);
     }
 
-    /// Waits until everything is shown that was written until now. What a program in the background goes on writing
-    /// does not count, so this ends after as much as can have been there.
-    pub fn drain(&self) {
+    /// Waits until everything is shown that was written until now, and the echo of all that a program has read; or until
+    /// `stop` says so. What a program in the background goes on writing does not count, so this ends after as much as can
+    /// have been there.
+    pub fn drain(&self, stop: impl Fn() -> bool) {
+        // A program has a line before Linux has passed on the echo of it. Any write does that first, also one of nothing.
+        let _ = (&self.slave).write(&[]);
         let mut output = self.output.lock().unwrap();
         let enough = output.shown + HOLDS;
         let has_more = || self.with_master(|master| arrives(master, Instant::now())).unwrap_or(false);
-        while !output.over && output.shown < enough && (output.shown < output.taken || has_more()) {
-            output = self.changed.wait(output).unwrap();
+        while !output.over && output.shown < enough && (output.shown < output.taken || has_more()) && !stop() {
+            output = self.changed.wait_timeout(output, LOOK_AGAIN).unwrap().0;
         }
     }
 

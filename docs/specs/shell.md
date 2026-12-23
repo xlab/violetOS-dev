@@ -480,7 +480,8 @@ program and keeps it, with one slave descriptor open. Commands that the page giv
 - **Left behind**: when a line has ended, the keys are the prompt's, also if a program of the line goes on, as after `read x < <(PROGRAM)`. One that starts
   then gets `/dev/null`. One that has the terminal and reads from it goes on taking keys, as in bash.
 - **Output** goes to the page as it is: the terminal has made CR LF of LF, unless the program turned that off. After a program has ended, the shell goes on when all is
-  shown that was there by then.
+  shown that was there by then. A built-in that writes beside one (`PROGRAM | cat`) waits for the same, as its output does not go through the terminal: the
+  echo of what the program has read comes first.
 - **Modes** stay as a program leaves them, and are put back if a signal ended it, together with the resets below. `stty sane` and `reset` put them in order.
 - **Window size**: RESIZE goes to the terminal, which tells its front group (SIGWINCH); the shell tells the others, and all of them if the size is the
   same: a page that has connected again wants everything drawn again. No `COLUMNS` and `LINES`, which would hide a new size.

@@ -510,6 +510,30 @@ fn output_is_all_there_when_the_next_command_runs() {
     assert_eq!(page.run("echo quiet"), "quiet\r\n");
 }
 
+/// What a program writes to its terminal, and the echo of what it reads, goes another way to the pane than what a command of
+/// the shell makes of its output.
+#[test]
+fn a_command_writes_after_what_the_terminal_has() {
+    let (mut page, _) = pane("pty-order", &[
+        ("lines", "say('on.\\n')\nfor line in iter(input, 'end'): say('<%s>\\n' % line)"),
+        ("both", "for at in range(300):\n os.write(2, b'a%d.' % at)\n say('b%d.\\n' % at)\n time.sleep(0.001)"),
+    ]);
+    for line in ["./lines | cat", "./lines | while read x; do echo \"$x\"; done"] {
+        page.starts(line, "on.\r\n");
+        // Some with a line behind them that is there to be read.
+        for at in 0..60 {
+            let ahead = if at % 4 == 0 { "\r" } else { "" };
+            page.types(&format!("{at}\r{ahead}"));
+            let shown = page.until(1, &if ahead.is_empty() { format!("<{at}>\r\n") } else { "<>\r\n".into() });
+            assert!(shown.find(&format!("{at}\r\n")) < shown.find(&format!("<{at}>")), "{line}: {shown:?}");
+        }
+        page.types("end\r");
+        assert_eq!(page.shows(), "end\r\n");
+    }
+    let shown = page.run("./both | cat");
+    assert!((0..300).all(|at| shown.find(&format!("a{at}.")).unwrap() < shown.find(&format!("b{at}.")).unwrap()), "{shown:?}");
+}
+
 #[test]
 fn the_background_writes_while_a_line_is_edited() {
     let (mut page, folder) = pane("pty-background", &[("later", "time.sleep(0.3)\nprint(os.isatty(0), os.isatty(1))\nopen('done', 'w')\nprint('here')")]);

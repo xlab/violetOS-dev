@@ -88,6 +88,8 @@ struct Front {
     /// How many programs have the terminal now, and how many commands of the shell read beside them.
     programs: usize,
     readers: usize,
+    /// And how many of its programs may have written there what is not shown yet: one that has ended counts until it is.
+    writers: usize,
     /// What the terminal did before the first of these programs came, and whether a signal ended one of them.
     before: Option<Modes>,
     broken: bool,
@@ -255,7 +257,7 @@ impl Tty {
         if state.closed {
             job.signal(libc::SIGKILL);
         }
-        state.front = Some(Front { job: job.clone(), programs: 0, readers: 0, before: None, broken: false });
+        state.front = Some(Front { job: job.clone(), programs: 0, readers: 0, writers: 0, before: None, broken: false });
         state.kept.drain(..).for_each(|signal| job.tell(signal, false));
         state.uncooked_to_cooked();
     }
@@ -353,6 +355,7 @@ impl Tty {
         if let Some(front) = front {
             front.before.get_or_insert_with(|| pty.modes());
             front.programs += 1;
+            front.writers += 1;
             state.hand_over();
         }
         Some(Loan { tty: self.clone(), pty, job: job.clone(), in_front })
@@ -440,7 +443,17 @@ impl Tty {
     }
 
     /// Shows `bytes`; waits while the browser is too far behind. With a job, ^C ends the wait.
+    ///
+    /// What the programs of the line have written to their terminal by now comes first, and the echo of what they have
+    /// read: it goes another way, through `show_all`.
     pub fn write(&self, bytes: &[u8], job: Option<&Job>) -> io::Result<()> {
+        let pty = {
+            let state = self.lock();
+            if state.front.as_ref().is_some_and(|front| front.writers > 0) { state.pty.clone() } else { None }
+        };
+        if let Some(pty) = pty {
+            pty.drain(|| job.is_some_and(Job::is_cancelled));
+        }
         self.show(bytes, true, job)
     }
 
@@ -523,7 +536,10 @@ impl Drop for Loan {
             self.pty.set_modes(before);
         }
         drop(state);
-        self.pty.drain();
+        self.pty.drain(|| false);
+        if let Some(front) = self.tty.lock().front_of(&self.job).filter(|_| self.in_front) {
+            front.writers -= 1;
+        }
         if broken.is_some() {
             let _ = self.tty.write(RESET_MODES.as_bytes(), None);
         }
@@ -756,6 +772,7 @@ impl Column {
 mod tests {
     use super::*;
     use crate::frame::Decoder;
+    use std::io::Write;
     use std::thread;
 
     fn tty() -> (Tty, Arc<Outbox>) {
@@ -873,6 +890,30 @@ mod tests {
         }
         tty.typed(b"\x03");
         assert!(writer.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_command_waits_for_what_programs_have_written() {
+        let ends: [fn(&Tty); 3] = [|tty| tty.drawn(WINDOW), |tty| tty.typed(b"\x03"), Tty::close];
+        for (end, is_shown) in ends.into_iter().zip([true, false, false]) {
+            let (tty, outbox) = tty();
+            let (tty, job) = (Arc::new(tty), Job::new());
+            tty.begin(&job);
+            let loan = tty.lend(&job).unwrap();
+            // The browser draws nothing more.
+            tty.write(&vec![b'x'; WINDOW], None).unwrap();
+            loan.pty.file().write_all(b"a").unwrap();
+            let writer = thread::spawn({
+                let tty = tty.clone();
+                move || tty.write(b"b", Some(&job))
+            });
+            thread::sleep(Duration::from_millis(30));
+            assert!(!writer.is_finished());
+            end(&tty);
+            assert_eq!(writer.join().unwrap().is_ok(), is_shown);
+            assert_eq!(shown(&outbox).ends_with("xab"), is_shown);
+            tty.close();
+        }
     }
 
     #[test]
