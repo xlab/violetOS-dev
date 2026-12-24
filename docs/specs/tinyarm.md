@@ -347,6 +347,10 @@ wasm32-wasi with threads. Memory is imported and shared: initial 512 pages (32 M
 - Since v1.7.8 `TinyArmJitHost` and the `init` message of tinyarm-cpu-worker.js take `maxTouchPoints`, and the page has to pass its
   `navigator.maxTouchPoints` on: Safari on an iPad says that it is a Mac, and its workers cannot see the touch points. The JIT keeps
   to smaller limits there.
+- What the JIT does depends on the browser's engine, which `detectFeatureBits` of tinyarm-jit.js tells the emulator. Safari compiles
+  only a fixed number of regions with its optimizing compiler, those that prove hot. v1.7.8 left out regions without a loop on iPhones
+  and iPads, which made interpreters such as Python almost three times slower there; since v1.7.9 they get a quarter of that number.
+  Chrome on Android has limits of its own since v1.7.9 (`CAP_ANDROID_V8`): with 4 cores, 1,536 compiled regions for each.
 - N comes from `parseSmpCount(args)` only (tinyarm-worker.js:116-127, 223, 267). With `cpus: 4` in the config but no `-smp 4` in args, spawn returns -1.
   TODO: pass `-smp 4`, or have the worker read `cpus`.
 - `args` for the config: `["-smp", "4", "--config", "/pack/config"]` (the default config path is /pack/config, main.zig).
