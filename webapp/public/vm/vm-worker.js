@@ -143,7 +143,7 @@ function sharedMemory() {
   throw new Error(`This browser cannot give the phone its ${RAM_MIB / 1024} GB of memory.`);
 }
 
-async function boot({manifestUrl, wasmUrl, words, ring, jit, env}) {
+async function boot({manifestUrl, wasmUrl, words, ring, jit, maxTouchPoints, env}) {
   const manifest = await fetch(manifestUrl, {cache: 'no-cache'}).then(response => {
     if (!response.ok) throw new Error(`No VioletOS image at ${manifestUrl} (HTTP ${response.status}).`);
     return response.json();
@@ -199,8 +199,8 @@ async function boot({manifestUrl, wasmUrl, words, ring, jit, env}) {
   system.wasiImport.poll_oneoff = (...pointers) => pollOneoff(system, stdin, ...pointers);
 
   const memory = sharedMemory();
-  const mailbox = await startCores({module, memory, cores: manifest.cores, jit});
-  const jitHost = new TinyArmJitHost({memory, cpuIndex: 0, enabled: jit});
+  const mailbox = await startCores({module, memory, cores: manifest.cores, jit, maxTouchPoints});
+  const jitHost = new TinyArmJitHost({memory, cpuIndex: 0, enabled: jit, maxTouchPoints});
   const instance = await WebAssembly.instantiate(module, {
     env: {memory},
     wasi_snapshot_preview1: system.wasiImport,
@@ -227,7 +227,7 @@ async function boot({manifestUrl, wasmUrl, words, ring, jit, env}) {
 }
 
 /** Workers for cores 1 and up, ready and waiting for core 0 to start them. */
-async function startCores({module, memory, cores, jit}) {
+async function startCores({module, memory, cores, jit, maxTouchPoints}) {
   const mailbox = new Int32Array(new SharedArrayBuffer(cores * 16));
   const starting = [];
   for (let cpuIndex = 1; cpuIndex < cores; cpuIndex++) {
@@ -252,6 +252,7 @@ async function startCores({module, memory, cores, jit}) {
         mailboxSab: mailbox.buffer,
         jitEnabled: jit,
         jitStats: false,
+        maxTouchPoints,
         baseTimeOrigin: performance.timeOrigin,
       },
       [core],

@@ -155,8 +155,9 @@ What it took to run, beyond building it:
 | Runs commands with the login shell, which must be bash, zsh or sh, and first asks it for its functions, aliases and options | `/etc/passwd`, `/bin/bash`, and a shell that speaks bash: *this repository* |
 | Refuses pages at addresses that are not public | One line less in its list, 198.18.0.0/15: `phone/tools/fx/stand-in-addresses.patch` |
 
-The changes to VioletOS are on the branch `unix-tools` of [our fork](https://github.com/xlab/VioletOS), which this repository
-pins until [pull request 377](https://github.com/Immortal-Protocols/VioletOS/pull/377) is in VioletOS itself.
+The changes to VioletOS are on the branch `unix-tools` of [our fork](https://github.com/xlab/VioletOS), offered to
+VioletOS in [pull request 377](https://github.com/Immortal-Protocols/VioletOS/pull/377). This repository pins the branch
+`violetos-dev`, which contains it ([architecture.md](architecture.md#other-projects)).
 
 Not possible on the phone yet: links (`ln`) and named pipes (`mkfifo`), and a command that a model asks `fx` to run in a terminal of its own (`tty`):
 `fx` answers `pty_unavailable`, and commands without that run.

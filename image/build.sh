@@ -43,6 +43,13 @@ export VIOLET_ARCH=aarch64 RUSTC="$rust/rustc" VIOLET_HOST_RUSTC="$rust/rustc"
 VIOLET_LADYBIRD_RUSTC=$(rustup which --toolchain 1.98.0 rustc)
 export VIOLET_LADYBIRD_RUSTC VIOLET_SSL_CERTS=/etc/ssl/certs/ca-certificates.crt
 
+# The kernel's sources are patched in place, and the patches only fit untouched
+# ones: a cache from another version of VioletOS would stop the build.
+rm -rf build/sel4/qemu-aarch64/upstream
+python3 -c 'import pathlib, runpy
+kernel = runpy.run_path("kernel/sel4/build.py")
+kernel["source"](kernel["KERNEL"], pathlib.Path("build/sel4/qemu-aarch64/upstream").resolve())'
+
 # The image has Python only when it was built before. It would name the minute it
 # was built in, and no two images would be the same.
 SOURCE_DATE_EPOCH=0 python3 tools/build_python.py ensure

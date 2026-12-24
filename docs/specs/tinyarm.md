@@ -344,6 +344,9 @@ wasm32-wasi with threads. Memory is imported and shared: initial 512 pages (32 M
   Worker → page: `{type: "stdout" | "stderr", buffer}` (transferred), `{type: "status", status, detail, code}`.
 - `_start` runs synchronously until power-off, so **the core 0 worker handles no message after boot**; `stdin` messages sent later are never seen. Live input must use shared memory.
 - Cores 1..N-1: tinyarm-cpu-worker.js, spawned before boot, waiting on a mailbox SharedArrayBuffer (64 * 16 bytes; slot = cpu*4: [0 state, 1 arg, 2 stackTop]).
+- Since v1.7.8 `TinyArmJitHost` and the `init` message of tinyarm-cpu-worker.js take `maxTouchPoints`, and the page has to pass its
+  `navigator.maxTouchPoints` on: Safari on an iPad says that it is a Mac, and its workers cannot see the touch points. The JIT keeps
+  to smaller limits there.
 - N comes from `parseSmpCount(args)` only (tinyarm-worker.js:116-127, 223, 267). With `cpus: 4` in the config but no `-smp 4` in args, spawn returns -1.
   TODO: pass `-smp 4`, or have the worker read `cpus`.
 - `args` for the config: `["-smp", "4", "--config", "/pack/config"]` (the default config path is /pack/config, main.zig).

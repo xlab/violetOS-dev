@@ -88,8 +88,16 @@ site's data erases the phone. A phone that cannot open its disk never starts, so
 
 | Path | Project | Pinned to |
 | --- | --- | --- |
-| `VioletOS` | [VioletOS](https://github.com/Immortal-Protocols/VioletOS), the operating system | a commit of [our fork](https://github.com/xlab/VioletOS), branch `unix-tools` |
+| `VioletOS` | [VioletOS](https://github.com/Immortal-Protocols/VioletOS), the operating system | a commit of [our fork](https://github.com/xlab/VioletOS), branch `violetos-dev` |
 | `vendor/tinyarm` | [TinyARM](https://trylle.com/xlab/tinyarm), the emulator, in Zig | a release tag |
 | `vendor/wraithterm` | [WraithTerm](https://wraithterm.com), the terminal, on Ghostty's engine | a release tag of the VibeDuo fork |
+
+Our branch of VioletOS has two parts:
+
+- `unix-tools`, which runs more ordinary Unix programs ([tools.md](tools.md)). It is offered to VioletOS in
+  [pull request 377](https://github.com/Immortal-Protocols/VioletOS/pull/377).
+- What only a phone in a web page needs, on `violetos-dev`. The phone has no Mac beside it, and some apps in the Store are
+  only a screen for an application on a Mac: Synth since its version 2.0.0, for example. The Store passes over such a
+  release, takes the newest one that runs on the phone itself, and says so.
 
 The page began as Microterm, which boots Linux with the same emulator and terminal.

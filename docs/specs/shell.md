@@ -12,7 +12,7 @@ shell are in `host-services.md` and `phone-controller.md`.
   permissions. `/bin/sh` and `/bin/bash` are scripts that start the shell as a program.
 - busybox (section 5) is not used. toybox is, one `#!/apps/vsh/toybox` file for each command: it takes the command's name from the
   path of the script.
-- The VioletOS pinned here, the branch `unix-tools` of the fork, changes tables 3.1 and 3.2. It adds statx, preadv, pwritev, getsid,
+- The VioletOS pinned here, which contains the branch `unix-tools` of the fork, changes tables 3.1 and 3.2. It adds statx, preadv, pwritev, getsid,
   process groups, sessions, orphans, renaming of folders, `/proc/self/exe` as a program, and `/proc/PID` for a process's own tree; a
   signal ends the call that a 64-bit thread waits in; an app that was only started in advance makes room for any new process; a read of
   no bytes from a pipe or a socket does not wait ([tools.md](../tools.md)). It also has `select`, stops (SIGSTOP and SIGTSTP until SIGCONT, `wait4` with

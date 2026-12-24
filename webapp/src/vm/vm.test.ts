@@ -72,6 +72,12 @@ test('ends with the reason when a core after the first fails', async () => {
   port2.close();
 });
 
+test('tells the emulator the touch points, which only the page of an iPad knows', () => {
+  vi.stubGlobal('navigator', {maxTouchPoints: 5});
+  startVm(options(new AbortController().signal)).catch(() => {});
+  expect(worker.postMessage).toHaveBeenCalledWith(expect.objectContaining({jit: true, maxTouchPoints: 5}));
+});
+
 test('says why the disk cannot be erased while another tab uses it', async () => {
   vi.useFakeTimers();
   const removeEntry = vi.fn().mockRejectedValue(new DOMException('modifications are not allowed', 'NoModificationAllowedError'));

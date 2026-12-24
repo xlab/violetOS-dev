@@ -1,4 +1,4 @@
-# v1.7.7
+# v1.7.8
 [submodule "vendor/tinyarm"]
 	path = vendor/tinyarm
 	url = https://trylle.com/xlab/tinyarm.git
@@ -6,7 +6,8 @@
 [submodule "vendor/wraithterm"]
 	path = vendor/wraithterm
 	url = https://trylle.com/trylle/wraithterm-vibeduo.git
-# The branch unix-tools: https://github.com/Immortal-Protocols/VioletOS/pull/377
+# The branch violetos-dev: unix-tools (https://github.com/Immortal-Protocols/VioletOS/pull/377)
+# and what only a phone in a web page needs
 [submodule "VioletOS"]
 	path = VioletOS
 	url = https://github.com/xlab/VioletOS.git

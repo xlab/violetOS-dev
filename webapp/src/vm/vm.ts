@@ -93,6 +93,8 @@ export const startVm: StartVm = async options => {
     words: options.words,
     ring,
     jit: query('no-jit') === null,
+    // Safari on an iPad says it is a Mac, and hides this from workers. The JIT compiles less for it.
+    maxTouchPoints: navigator.maxTouchPoints,
     env: (query('vm-env') ?? '').split(',').filter(Boolean),
   });
 
