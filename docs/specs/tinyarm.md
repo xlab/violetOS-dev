@@ -336,7 +336,10 @@ New Cpu fields (cntkctl_el1) already change the hash, so old snapshot files are 
 wasm32-wasi with threads. Memory is imported and shared: initial 512 pages (32 MiB), maximum 65536 (4 GiB). Table exported and growable.
 - Exports: `_start`, `wasi_thread_start`, `tinyarm_wasm_cpu_entry(arg)`, `__stack_pointer`, `__indirect_function_table`; WIP `tinyarm_machine_info() -> i32`.
 - Imports: `env.memory`; `wasi_snapshot_preview1.*`; `tinyarm_host.tinyarm_wasm_spawn_cpu(cpu, arg, stack_top) -> i32`, `tinyarm_jit_caps() -> u32`,
-  `tinyarm_jit_init_slots(n) -> i32`, `tinyarm_jit_compile(ptr, len, slot) -> i32`, `tinyarm_jit_free(slot)`.
+  `tinyarm_jit_init_slots(n) -> i32`, `tinyarm_jit_compile(ptr, len, slot) -> i32`, `tinyarm_jit_free(slot)`, and since v1.7.11
+  `tinyarm_jit_collect()`.
+- tinyarm.wasm only starts with the scripts of its own version. Browsers may keep scripts for four hours, because Cloudflare
+  replaces the `no-cache` of `_headers`. So the page asks for `/vm/vm-worker.js?v=<hash>`, and each worker hands the query on.
 - The page must be cross-origin isolated: COOP same-origin and COEP require-corp (V/web/serve.py does it).
 
 ### 9.2 Workers
@@ -351,10 +354,10 @@ wasm32-wasi with threads. Memory is imported and shared: initial 512 pages (32 M
   only a fixed number of regions with its optimizing compiler, those that prove hot. v1.7.8 left out regions without a loop on iPhones
   and iPads, which made interpreters such as Python almost three times slower there; since v1.7.9 they get a quarter of that number.
   Since v1.7.10 the cores share one pool of compiled regions, and an idle core gives back what others need. The pool has 12,288 regions
-  on Chrome for desktops and 6,144 on Android (`CAP_ANDROID_V8`), where regions with equal code count once: V8 shares their machine
-  code. Regions on Chrome are smaller and optimized before their first use. Every region costs the browser's process a few memory
-  mappings, also for a while after it was replaced. Android allows 65,530 of them and ends a page that needs more; so far only
-  minutes of heavy work on eight cores have done that.
+  on Chrome, where regions with equal code count once: V8 shares their machine code. Regions on Chrome are smaller and optimized
+  before their first use. Every region costs the browser's process a few memory mappings, also after it was replaced, until V8
+  collects garbage. Android allows 65,530 of them and ends a page that needs more. v1.7.10 reached that after minutes of heavy work
+  on eight cores; since v1.7.11 the emulator has V8 collect in time, and stays near 30,000.
 - N comes from `parseSmpCount(args)` only (tinyarm-worker.js:116-127, 223, 267). With `cpus: 4` in the config but no `-smp 4` in args, spawn returns -1.
   TODO: pass `-smp 4`, or have the worker read `cpus`.
 - `args` for the config: `["-smp", "4", "--config", "/pack/config"]` (the default config path is /pack/config, main.zig).
