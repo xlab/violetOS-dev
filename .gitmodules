@@ -1,4 +1,4 @@
-# v1.7.9
+# v1.7.10
 [submodule "vendor/tinyarm"]
 	path = vendor/tinyarm
 	url = https://trylle.com/xlab/tinyarm.git
