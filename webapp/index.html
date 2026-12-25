@@ -2,7 +2,14 @@
 <html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <script>
+      // Chrome on Android gets the height above its keyboard right only this way. Firefox and Safari do without, and
+      // Safari would obey since iOS 27.3: keyboard-state.ts measures the keyboard differently there.
+      if (/Android.*Chrome\//.test(navigator.userAgent)) {
+        document.querySelector('meta[name=viewport]').content += ', interactive-widget=resizes-content';
+      }
+    </script>
     <title>Violet</title>
     <meta name="description" content="VioletOS, an seL4 phone, running in your browser with a shell on it. Booted by TinyARM, the fastest and most correct AArch64 WebAssembly JIT emulator." />
     <meta name="theme-color" content="#0b0b0b" />

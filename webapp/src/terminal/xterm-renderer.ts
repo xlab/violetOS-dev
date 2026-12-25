@@ -1,5 +1,6 @@
 import 'wraithterm/css/xterm.css';
 import {Terminal, type ITheme} from 'wraithterm/xterm';
+import {attachAndroidIme, hasAndroidKeyboard} from './android-ime';
 import {SCROLLBACK, type BarKey, type Look, type Modifiers, type Renderer, type RendererEvents} from './renderer';
 import {openLink} from './links';
 import {opensLinks} from './shortcuts';
@@ -115,7 +116,19 @@ export async function mountXterm(host: HTMLElement, look: Look, events: Renderer
   const input = term.textarea!;
   input.addEventListener('focus', () => events.onFocus(true));
   input.addEventListener('blur', () => events.onFocus(false));
-  term.attachCustomKeyEventHandler(event => events.onKey(event));
+  const android = hasAndroidKeyboard();
+  term.attachCustomKeyEventHandler(event => {
+    // xterm would compare the field's value before and after this key; the text comes through `ime` instead.
+    if (android && event.type === 'keydown' && event.keyCode === 229) return false;
+    return events.onKey(event);
+  });
+  const pressKey = (key: BarKey, modifiers: Modifiers) =>
+    term.input(encodeKey(key, modifiers, term.modes.applicationCursorKeysMode));
+  const ime = attachAndroidIme(input, {
+    onKey: key => pressKey(key, {ctrl: false, alt: false, shift: false}),
+    onPaste: text => term.paste(text),
+    onText: text => term.input(text),
+  });
   term.onData(text => events.onData(text));
   term.onResize(grid => events.onResize(grid));
   term.onTitleChange(title => events.onTitle(title));
@@ -141,7 +154,7 @@ export async function mountXterm(host: HTMLElement, look: Look, events: Renderer
       term.options.fontSize = fontSize;
       requestAnimationFrame(fit);
     },
-    pressKey: (key, modifiers) => term.input(encodeKey(key, modifiers, term.modes.applicationCursorKeysMode)),
+    pressKey,
     paste: text => term.paste(text),
     scroll: rows => term.scrollLines(rows),
     scrollToEnd: () => term.scrollToBottom(),
@@ -153,6 +166,7 @@ export async function mountXterm(host: HTMLElement, look: Look, events: Renderer
     selectAll: () => term.selectAll(),
     clearSelection: () => term.clearSelection(),
     dispose() {
+      ime.dispose();
       observer.disconnect();
       term.dispose();
       box.remove();

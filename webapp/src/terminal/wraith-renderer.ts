@@ -1,4 +1,5 @@
 import {Wraith, type WraithPool, type WraithTheme} from 'wraithterm';
+import {attachAndroidIme, codeOfKeyEvent} from './android-ime';
 import {SCROLLBACK, type Look, type Renderer, type RendererEvents} from './renderer';
 import type {TermTheme} from './themes';
 
@@ -50,7 +51,19 @@ export async function mountWraith(
   term.canvas.addEventListener('click', ({detail, clientX, clientY}) => {
     if (detail === 1 && Math.hypot(clientX - pressed.x, clientY - pressed.y) < CLICK_SLOP) attempt(() => term.clearSelection());
   });
-  term.attachCustomKeyEventHandler(event => events.onKey(event));
+  term.attachCustomKeyEventHandler(event => {
+    if (!events.onKey(event)) return false;
+    const code = event.type === 'keydown' && codeOfKeyEvent(event);
+    if (!code) return true;
+    event.preventDefault();
+    const {ctrlKey: ctrl, altKey: alt, shiftKey: shift, key} = event;
+    attempt(() => term.pressKey(code, {ctrl, alt, shift, text: key.length === 1 ? key : ''}));
+    return false;
+  });
+  const ime = attachAndroidIme(term.input, {
+    onKey: key => attempt(() => term.pressKey(key)),
+    onPaste: text => attempt(() => term.paste(text)),
+  });
   term.onData(text => events.onData(text));
   term.onResize(grid => events.onResize(grid));
   term.onTitleChange(title => events.onTitle(title));
@@ -106,6 +119,9 @@ export async function mountWraith(
       }
       return older ? term.findNext(text) : term.findPrevious(text);
     },
-    dispose: () => void term.dispose(),
+    dispose() {
+      ime.dispose();
+      void term.dispose();
+    },
   };
 }

@@ -1,5 +1,7 @@
-import {useEffect, useRef, useState, type RefObject} from 'react';
-import {KEYBOARD_CLOSED, keyboardAsked, keyboardCovers, keyboardFocus, type KeyboardState} from './keyboard-state';
+import {useEffect, useMemo, useRef, useState, type RefObject} from 'react';
+import {
+  KEYBOARD_CLOSED, keyboardAsked, keyboardCovers, keyboardFocus, keyboardMeter, pageResizesContent, type KeyboardState,
+} from './keyboard-state';
 
 const SETTLED_MS = 700;
 
@@ -8,18 +10,21 @@ export function useSoftKeyboard(enabled: boolean, typing: boolean, root: RefObje
   const [state, setState] = useState<KeyboardState>(KEYBOARD_CLOSED);
   const [covered, setCovered] = useState(0);
   const settle = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const taken = useMemo(() => keyboardMeter(pageResizesContent()), []);
 
   const measure = useRef(() => {
     const view = window.visualViewport;
     const box = root.current?.getBoundingClientRect();
     if (!view || !box) return;
-    setState(now => keyboardCovers(now, window.innerHeight - view.height, performance.now()));
+    const pixels = taken(window, view.height * view.scale);
+    setState(now => keyboardCovers(now, pixels, performance.now()));
     setCovered(Math.max(0, Math.round(box.bottom - view.offsetTop - view.height)));
   }).current;
 
   useEffect(() => {
     const view = window.visualViewport;
     if (!enabled || !view) return;
+    measure(); // the bars, while no keyboard is up
     view.addEventListener('resize', measure);
     view.addEventListener('scroll', measure);
     return () => {
