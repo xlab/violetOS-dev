@@ -1,3 +1,6 @@
+import type {Grid} from './pane-session';
+import type {Cell} from './renderer';
+
 export interface LinkSpan {
   row: number;
   /** First and last cell, both part of the link. */
@@ -7,7 +10,7 @@ export interface LinkSpan {
 
 export interface Link {
   url: string;
-  /** More than one when the address wraps. */
+  /** More than one when it wraps. */
   spans: LinkSpan[];
 }
 
@@ -30,11 +33,11 @@ function trimUrl(raw: string): string {
   }
 }
 
-/** The address to open, or null for anything but http and https. */
+/** The address to open, or null for anything but http, https and mailto. */
 export function safeUrl(raw: string): string | null {
-  const text = trimUrl(raw.trim());
   try {
-    const url = new URL(/^www\./i.test(text) ? `https://${text}` : text);
+    const url = new URL(/^www\./i.test(raw) ? `https://${raw}` : raw);
+    if (url.protocol === 'mailto:') return url.pathname.includes('@') ? url.href : null;
     const web = url.protocol === 'http:' || url.protocol === 'https:';
     return web && (url.hostname.includes('.') || url.hostname === 'localhost') ? url.href : null;
   } catch {
@@ -42,10 +45,19 @@ export function safeUrl(raw: string): string | null {
   }
 }
 
-export function openLink(raw: string): boolean {
-  const url = safeUrl(raw);
-  if (url) window.open(url, '_blank', 'noopener,noreferrer');
-  return url !== null;
+/** Opens what safeUrl() gave. */
+export function openLink(url: string): void {
+  if (!url.startsWith('mailto:')) return void window.open(url, '_blank', 'noopener,noreferrer');
+  // In a tab too: from this one it would raise the question about leaving the page, or put a mail site in its place.
+  const tab = window.open(url, '_blank');
+  // With a mail program the tab may stay empty. Not closed sooner: the browser may still ask there which program to use.
+  window.addEventListener('focus', () => {
+    try {
+      if (tab?.location.href === 'about:blank') tab.close();
+    } catch {
+      // A mail site.
+    }
+  }, {once: true});
 }
 
 /** Cells a character takes: 0 for marks that join the one before, 2 for wide ones. */
@@ -108,6 +120,37 @@ export function findLinks(lines: readonly string[], cols: number): Link[] {
     }
   }
   return links;
+}
+
+/**
+ * All cells of a link whose address a program hides behind a label (OSC 8): in the row of `cell`, and in
+ * the rows next to it while they have some. The terminal only knows the address of one cell.
+ */
+export async function labelSpans(
+  addressAt: (cell: Cell) => Promise<string>,
+  {cols, rows}: Grid,
+  cell: Cell,
+  address: string,
+): Promise<LinkSpan[]> {
+  const inRow = async (row: number): Promise<LinkSpan[]> => {
+    const addresses = await Promise.all(Array.from({length: cols}, (_, x) => addressAt({x, y: row})));
+    const spans: LinkSpan[] = [];
+    for (const [col, other] of addresses.entries()) {
+      if (other !== address) continue;
+      const last = spans.at(-1);
+      if (last?.to === col - 1) last.to = col;
+      else spans.push({row, from: col, to: col});
+    }
+    return spans;
+  };
+  const spans = await inRow(cell.y);
+  for (const step of [-1, 1])
+    for (let row = cell.y + step; row >= 0 && row < rows; row += step) {
+      const more = await inRow(row);
+      if (!more.length) break;
+      spans.push(...more);
+    }
+  return spans.sort((a, b) => a.row - b.row);
 }
 
 export function linkAt(links: readonly Link[], col: number, row: number): Link | undefined {

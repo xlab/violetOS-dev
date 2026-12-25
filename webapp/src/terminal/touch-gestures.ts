@@ -5,7 +5,9 @@ export interface GestureHost {
   scroll(rows: number, x: number, y: number): void;
   /** Whole words between two cells; the same cell twice is one word. */
   select(from: Cell, to: Cell): void;
-  tap(x: number, y: number): void;
+  /** A finger landed; what it does is not known yet. */
+  press(x: number, y: number): void;
+  tap(): void;
   menu(x: number, y: number): void;
 }
 
@@ -66,6 +68,7 @@ export function bindGestures(el: HTMLElement, host: GestureHost): () => void {
     start = {x, y};
     last = {x, y, at: event.timeStamp};
     [moved, anchor, rest, speed, twoSince] = [false, null, 0, 0, 0];
+    host.press(x, y);
     press = setTimeout(() => {
       anchor = cell(x, y);
       if (anchor) host.select(anchor, anchor);
@@ -106,7 +109,7 @@ export function bindGestures(el: HTMLElement, host: GestureHost): () => void {
     start = null;
     event.preventDefault();
     if (anchor) return;
-    if (!moved) return host.tap(x, y);
+    if (!moved) return host.tap();
     let step = speed * 16;
     const go = () => {
       step *= 0.94;

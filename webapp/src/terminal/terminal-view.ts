@@ -68,7 +68,8 @@ export class TerminalView {
         this.renderer?.selectWords?.(from, to);
         this.selected = true;
       },
-      tap: (x, y) => this.tap(x, y),
+      press: (x, y) => this.links.press(x, y),
+      tap: () => this.tap(),
       menu: (x, y) => host.onMenu(x, y),
     });
     this.ready = this.mount(hasWebGpu());
@@ -96,7 +97,7 @@ export class TerminalView {
     if (gpu) {
       try {
         const {mountWraith} = await import('./wraith-renderer');
-        return await mountWraith(this.el, look, visible, COARSE_POINTER, this.events());
+        return await mountWraith(this.el, look, visible, this.events());
       } catch (error) {
         console.warn('terminal: no WebGPU, using the page instead:', error);
       }
@@ -117,9 +118,6 @@ export class TerminalView {
         this.host.onFocus(focused);
       },
       onTitle: title => this.host.onTitle(title),
-      onDraw: () => {
-        if (COARSE_POINTER) this.links.screenChanged();
-      },
       onKey: event => this.key(event),
       onBroken: error => {
         console.warn('terminal: the renderer broke, using the page instead:', error);
@@ -148,13 +146,13 @@ export class TerminalView {
     return false;
   }
 
-  private tap(x: number, y: number): void {
+  private tap(): void {
     if (this.selected) {
       this.selected = false;
       this.renderer?.clearSelection();
       return;
     }
-    if (!this.links.tap(x, y)) this.focus();
+    this.links.tap(() => this.focus());
   }
 
   /** Settles when the renderer has read the data, drawn or not. */

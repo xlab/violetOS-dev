@@ -16,7 +16,6 @@ export async function mountWraith(
   host: HTMLElement,
   look: Look,
   painting: boolean,
-  watchDrawing: boolean,
   events: RendererEvents,
 ): Promise<Renderer> {
   pool ??= Wraith.pool({workers: 2});
@@ -67,7 +66,6 @@ export async function mountWraith(
   term.onData(text => events.onData(text));
   term.onResize(grid => events.onResize(grid));
   term.onTitleChange(title => events.onTitle(title));
-  if (watchDrawing) term.onRender(() => events.onDraw());
   term.onError(error => {
     try {
       term.scroll(0); // throws only when the terminal is dead
@@ -108,7 +106,7 @@ export async function mountWraith(
     selectWords: (from, to) => attempt(() => term.selectWords(from, to)),
     clearSelection: () => attempt(() => term.clearSelection()),
     async hyperlink({x, y}) {
-      // Not public: Wraith asks its worker this for its own Ctrl+click, which also opens mailto.
+      // Not public: Wraith asks its worker this for its own Ctrl+click.
       const {request} = term as unknown as {request?(command: {type: 'link'; x: number; y: number}): Promise<string>};
       return (await request?.call(term, {type: 'link', x, y})) ?? '';
     },

@@ -1,5 +1,7 @@
-import {describe, expect, it} from 'vitest';
-import {findLinks, linkAt, safeUrl} from './links';
+import {afterEach, describe, expect, it, vi} from 'vitest';
+import {findLinks, labelSpans, linkAt, openLink, safeUrl} from './links';
+
+afterEach(() => vi.restoreAllMocks());
 
 describe('links', () => {
   it('leaves the punctuation around an address alone', () => {
@@ -33,9 +35,44 @@ describe('links', () => {
     expect(text.spans[0].from).toBe(2);
   });
 
-  it('opens http and https only', () => {
+  it('opens http, https and mailto only', () => {
     expect(safeUrl('http://localhost:8080/')).toBe('http://localhost:8080/');
-    for (const bad of ['javascript:alert(1)', 'mailto:a@b.dev', 'file:///etc/passwd', 'data:text/html,x', 'https://word', 'nothing'])
+    expect(safeUrl('mailto:a@b.dev?subject=Hi')).toBe('mailto:a@b.dev?subject=Hi');
+    for (const bad of ['', 'javascript:alert(1)', 'mailto:nobody', 'file:///etc/passwd', 'data:text/html,x', 'https://word', 'nothing'])
       expect(safeUrl(bad)).toBeNull();
+  });
+
+  it('takes the address a program gives as it is', () => {
+    expect(safeUrl('https://a.dev/search?q=what?')).toBe('https://a.dev/search?q=what?');
+  });
+
+  it('finds all of a label from any of its cells', async () => {
+    const screen = ['  aaaa  b ', '      aaaa', 'aa  a  bbb', '          ', 'aaa       '];
+    const spans = (x: number, y: number) =>
+      labelSpans(async cell => screen[cell.y][cell.x].trim(), {cols: 10, rows: screen.length}, {x, y}, screen[y][x]);
+    const label = [
+      {row: 0, from: 2, to: 5},
+      {row: 1, from: 6, to: 9},
+      {row: 2, from: 0, to: 1},
+      {row: 2, from: 4, to: 4},
+    ];
+    expect(await spans(3, 0)).toEqual(label);
+    expect(await spans(0, 2)).toEqual(label);
+    expect(await spans(8, 0)).toEqual([{row: 0, from: 8, to: 8}]);
+  });
+
+  it('closes the tab of a mail program when it stayed empty', () => {
+    const tab = {location: {href: 'about:blank'}, close: vi.fn()};
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    openLink('mailto:a@b.dev');
+    expect(tab.close).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event('focus'));
+    window.dispatchEvent(new Event('focus'));
+    expect(tab.close).toHaveBeenCalledOnce();
+
+    openLink('mailto:a@b.dev');
+    tab.location.href = 'https://mail.dev/';
+    window.dispatchEvent(new Event('focus'));
+    expect(tab.close).toHaveBeenCalledOnce();
   });
 });

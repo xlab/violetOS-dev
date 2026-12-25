@@ -53,7 +53,6 @@ export interface RendererEvents {
   onResize(grid: Grid): void;
   onFocus(focused: boolean): void;
   onTitle(title: string): void;
-  onDraw(): void;
   /** False keeps the key from the terminal. */
   onKey(event: KeyboardEvent): boolean;
   /** It will not draw again. */
@@ -82,8 +81,8 @@ export interface Renderer {
   /** Whole words from one cell to another. Not on the fallback. */
   selectWords?(from: Cell, to: Cell): void;
   clearSelection(): void;
-  /** The address behind a cell that a program marked as a link (OSC 8). Not on the fallback, which opens them itself. */
-  hyperlink?(cell: Cell): Promise<string>;
+  /** The address that a program hid behind a cell (OSC 8), or ''. */
+  hyperlink(cell: Cell): Promise<string>;
   /** Not on the fallback. An empty text ends the search. */
   find?(text: string, older: boolean): Promise<FindResult>;
   dispose(): void;

@@ -2,8 +2,6 @@ import 'wraithterm/css/xterm.css';
 import {Terminal, type ITheme} from 'wraithterm/xterm';
 import {attachAndroidIme, hasAndroidKeyboard} from './android-ime';
 import {SCROLLBACK, type BarKey, type Look, type Modifiers, type Renderer, type RendererEvents} from './renderer';
-import {openLink} from './links';
-import {opensLinks} from './shortcuts';
 import type {TermTheme} from './themes';
 
 const FONT = '"JetBrains Mono Variable"';
@@ -86,11 +84,8 @@ export async function mountXterm(host: HTMLElement, look: Look, events: Renderer
     scrollback: SCROLLBACK,
     theme: xtermTheme(look.theme),
     cursorBlink: true,
-    linkHandler: {
-      activate(event, url) {
-        if (opensLinks(event)) openLink(url);
-      },
-    },
+    // LinkLayer opens them, for both renderers.
+    linkHandler: {activate() {}},
   });
   term.open(box);
 
@@ -135,7 +130,6 @@ export async function mountXterm(host: HTMLElement, look: Look, events: Renderer
   term.onRender(() => {
     // Opened while hidden: it knows the size of a cell only now.
     if (!fitted) fit();
-    events.onDraw();
   });
 
   return {
@@ -165,6 +159,13 @@ export async function mountXterm(host: HTMLElement, look: Look, events: Renderer
     selection: async () => term.getSelection(),
     selectAll: () => term.selectAll(),
     clearSelection: () => term.clearSelection(),
+    async hyperlink({x, y}) {
+      // Not public: a cell has the number of its link, and a service of xterm the addresses.
+      const cell = term.buffer.active.getLine(term.buffer.active.viewportY + y)?.getCell(x);
+      const id = (cell as {extended?: {urlId: number}} | undefined)?.extended?.urlId ?? 0;
+      const {_core} = term as unknown as {_core: {_oscLinkService: {getLinkData(id: number): {uri: string} | undefined}}};
+      return _core._oscLinkService.getLinkData(id)?.uri ?? '';
+    },
     dispose() {
       ime.dispose();
       observer.disconnect();
