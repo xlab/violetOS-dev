@@ -474,6 +474,40 @@
   display: none;
 }
 
+/* In the terminal it stays in reach, as a low row above the panes: the keys below them belong right on the keyboard. */
+@media (orientation: portrait) {
+  [data-keyboard] [data-mode='compact'][data-terminal='full']:not([data-phone]) {
+    --switcher: calc(38px + env(safe-area-inset-top));
+  }
+
+  [data-keyboard] [data-mode='compact'][data-terminal='full']:not([data-phone]) > .app-main {
+    inset: var(--switcher) 0 0;
+  }
+
+  [data-keyboard] [data-mode='compact'][data-terminal='full']:not([data-phone]) .app-terminal {
+    margin-top: 0;
+  }
+
+  [data-keyboard] [data-mode='compact'][data-terminal='full']:not([data-phone]) > .app-switcher {
+    display: flex;
+    inset: 0 0 auto;
+    padding: env(safe-area-inset-top) 8px 0;
+    border-top: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  [data-keyboard] [data-mode='compact'][data-terminal='full']:not([data-phone]) > .app-switcher button {
+    flex-direction: row;
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  [data-keyboard] [data-mode='compact'][data-terminal='full']:not([data-phone]) > .app-switcher svg {
+    width: 16px;
+    height: 16px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .app-side,
   .app-phone,
