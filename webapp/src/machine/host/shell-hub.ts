@@ -9,8 +9,8 @@ export interface ShellHubOptions {
   launch(): Promise<void>;
   onPhase(phase: ShellPhase): void;
   log(line: string): void;
-  /** `open NAME` or `home`, typed in a pane: the phone lets no app in the background do it. */
-  onHostRequest?(text: string): void;
+  /** `open NAME`, `open ADDRESS` or `home`: the phone lets no app in the background do it. Gives 'ok', or why not. */
+  onHostRequest(text: string): Promise<string>;
 }
 
 /** Joins the phone's one shell connection to any number of panes. */
@@ -133,7 +133,7 @@ export function createShellHub({launch, onPhase, log, onHostRequest}: ShellHubOp
       const next = new Link(sink, {
         greeted: banner => greeted(next, banner),
         ended: message => ended(next, message),
-        hostRequest: text => onHostRequest?.(text),
+        hostRequest: onHostRequest,
       });
       return {
         onData: bytes => {
@@ -189,9 +189,9 @@ type Send = (type: number, payload?: Uint8Array) => void;
 
 interface LinkEvents {
   greeted(banner: string): void;
-  /** Once. Its panes have been told. */
+  /** Once, and not after a request alone. Its panes have been told. */
   ended(message: string): void;
-  hostRequest(text: string): void;
+  hostRequest(text: string): Promise<string>;
 }
 
 /** One connection from the phone: its frames (docs/specs/shell.md 8.3) and the panes on it. */
@@ -203,6 +203,7 @@ class Link {
   #lastPane = 0;
   #held = new Uint8Array();
   #greeted = false;
+  #asked = false;
   #over = false;
   #heard = true;
   #heardAt = 0;
@@ -252,7 +253,7 @@ class Link {
     this.#over = true;
     this.#sink.end();
     for (const pane of this.#panes.values()) pane.end(null, message);
-    this.#events.ended(message);
+    if (!this.#asked) this.#events.ended(message);
   }
 
   #send(type: number, pane: number, payload: Uint8Array = new Uint8Array()): void {
@@ -267,7 +268,9 @@ class Link {
   }
 
   #frame(type: number, id: number, payload: Uint8Array): void {
+    if (this.#asked) return;
     if (type === HELLO) return this.#hello(payload);
+    if (!this.#greeted && type === HOSTREQ) return void this.#answer(payload);
     if (!this.#greeted) return this.end('Something else than the shell called.');
     const pane = this.#panes.get(id);
     switch (type) {
@@ -290,8 +293,16 @@ class Link {
         break;
       }
       case HOSTREQ:
-        this.#events.hostRequest(new TextDecoder().decode(payload));
+        void this.#events.hostRequest(new TextDecoder().decode(payload));
     }
+  }
+
+  /** A shell that a program started has no panes: it calls with one request, and waits for the answer. */
+  async #answer(request: Uint8Array): Promise<void> {
+    this.#asked = true;
+    const answer = await this.#events.hostRequest(new TextDecoder().decode(request));
+    this.#send(HOSTREQ, 0, new TextEncoder().encode(answer).subarray(0, MAX_PAYLOAD));
+    this.end('');
   }
 
   #hello(payload: Uint8Array): void {

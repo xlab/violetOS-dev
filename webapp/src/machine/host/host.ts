@@ -42,7 +42,7 @@ export class Host {
       launch: () => this.#launchShell(),
       onPhase: phase => this.#shellPhase(phase),
       log: line => this.#log(line),
-      onHostRequest: text => void this.#shellAsks(text),
+      onHostRequest: text => this.#shellAsks(text),
     });
   }
 
@@ -161,17 +161,21 @@ export class Host {
     }
   }
 
-  /** `home` and `open NAME`, typed in a pane (docs/specs/shell.md 8.3). */
-  async #shellAsks(text: string): Promise<void> {
+  /** `home`, `open NAME` and `open ADDRESS` (docs/specs/shell.md 8.3). Gives 'ok', or why not. */
+  async #shellAsks(text: string): Promise<string> {
     const phone = this.#boot?.phone;
-    if (!phone) return;
-    const [, app] = /^open (.+)$/s.exec(text) ?? [];
+    if (!phone) return 'The phone is off.';
+    const [, what] = /^open (.+)$/s.exec(text) ?? [];
     try {
-      if (app) await phone.launch(app);
+      if (what && /^https?:/i.test(what)) this.#post({type: 'open-page', url: webAddress(what)});
+      else if (what) await phone.launch(what);
       else if (text === 'home') await phone.goHome();
       else throw new Error('this page does not know that request');
+      return 'ok';
     } catch (error) {
-      this.#log(`shell: ${text}: ${error instanceof Error ? error.message : error}`);
+      const why = error instanceof Error ? error.message : String(error);
+      this.#log(`shell: ${text.slice(0, 200)}: ${why}`);
+      return why;
     }
   }
 
@@ -185,6 +189,14 @@ export class Host {
   #log(line: string): void {
     this.#post({type: 'log', stream: 'host', text: `${line}\n`});
   }
+}
+
+/** An address for a tab of its own. Before the host somebody's name could stand, which looks like a host. */
+function webAddress(text: string): string {
+  if (!URL.canParse(text)) throw new Error('This is not a web address.');
+  const url = new URL(text);
+  if (url.username || url.password) throw new Error('An address with a name or a password in it is not opened.');
+  return url.href;
 }
 
 /**

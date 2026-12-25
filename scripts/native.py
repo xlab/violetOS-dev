@@ -146,6 +146,8 @@ class Machine:
         self.start = time.monotonic()
         self.quiet = quiet
         self.session = int.from_bytes(os.urandom(4), "little") or 1
+        # The web addresses that the shell asked to open.
+        self.pages = []
         # First: when the port is taken nothing has been started yet.
         self.shell = None if shell_port is None else Shell(shell_port, self.note, self.host_request)
         state = Path(state)
@@ -352,12 +354,16 @@ class Machine:
     # ------------------------------------------------------------ shell
 
     def host_request(self, text):
-        """What the phone refuses to an app in the background and a pane asked for."""
-        verb, _, name = text.partition(" ")
-        if verb == "home":
-            self.ask("home")
-        elif verb == "open":
-            self.ask("launch", name)
+        """What the phone refuses to an app in the background and a shell asked for."""
+        verb, _, what = text.partition(" ")
+        if what.startswith(("https://", "http://")):
+            self.pages.append(what)
+            return "ok"
+        try:
+            self.ask(*(("home",) if verb == "home" else ("launch", what)))
+            return "ok"
+        except SystemExit as refusal:
+            return str(refusal)
 
     def start_shell(self):
         """vsh dials out once it runs; launching it puts it in front, so Home follows in the same batch."""

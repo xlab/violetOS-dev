@@ -12,8 +12,9 @@ VioletOS (seL4) booted by TinyARM in a web page that looks like Violet Agent for
    merge it into `unix-tools`, then `unix-tools` into `violetos-dev`. VioletOS's `AGENTS.md` forbids editing the primary
    checkout: use a worktree.
 2. Nothing in the phone's image is changed. `scripts/pack.mjs` only adds: `/apps/vsh`, with the shell and the programs of
-   `phone/tools`, and `/bin/sh`, `/bin/bash` and `/etc/passwd`, which lead to that shell. Fix the host's half, TinyARM or
-   VioletOS itself, not its files.
+   `phone/tools`, `/bin/sh`, `/bin/bash` and `/etc/passwd`, which lead to that shell, and `/apps/synth`, an app whose recipe
+   is there too, with its title for Home and its own permissions. Fix the host's half, TinyARM or VioletOS itself, not its
+   files.
 3. A protocol's facts are in `docs/specs`. When the phone disagrees with a spec, the phone is right: fix the spec too.
 4. Every page that boots the phone needs cross-origin isolation (COOP `same-origin`, COEP `require-corp`). Assets from
    other origins do not load.

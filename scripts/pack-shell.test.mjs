@@ -21,13 +21,14 @@ test('the shell, its manifest and the tools are added, everything else stays', o
 
   const old = [...entries(before)];
   const now = [...entries(after)];
-  assert.equal(now.length, old.length + 7);
   assert.deepEqual(now.slice(0, old.length - 1), old.slice(0, -1));
   assert.equal(before.compare(after, 0, old.at(-1).head, 0, old.at(-1).head), 0);
   assert.deepEqual(now.slice(old.length - 1).map(({name, mode}) => [name, mode]), [
     ['apps/.manifests', 0o100644],
+    ['apps/.home', 0o100644],
     ['apps/vsh', 0o040755],
     ['apps/vsh/main', 0o100755],
+    ['apps/vsh/xdg-open', 0o100755],
     ['apps/vsh/fx', 0o100755],
     ['bin/sh', 0o100755],
     ['bin/bash', 0o100755],
@@ -44,6 +45,21 @@ test('the shell, its manifest and the tools are added, everything else stays', o
   assert.equal(after.length % 4, 0);
   assert.ok(after.length <= INITFS_WINDOW);
   assert.throws(() => addPrograms(after, shell), /already has apps\/vsh/);
+});
+
+test('an app of its own is on Home, with only the permissions it names', options, () => {
+  const before = readFileSync(archive);
+  const synth = {name: 'synth', title: 'Synth', caps: 'audio-out', data: Buffer.from('synth')};
+  const after = addPrograms(before, Buffer.from('shell'), [], [synth]);
+  const without = addPrograms(before, Buffer.from('shell'));
+  const list = (bytes, name) => last(bytes, `apps/${name}`).toString();
+
+  assert.deepEqual(last(after, 'apps/synth/main'), synth.data);
+  assert.equal([...entries(after)].find(({name}) => name === 'apps/synth').mode, 0o040755);
+  assert.equal(list(after, '.home'), `${list(before, '.home')}synth\tSynth\n`);
+  assert.equal(list(after, '.manifests'), `${list(without, '.manifests')}@synth\ncaps: audio-out\n`);
+  assert.equal(list(without, '.home'), list(before, '.home'));
+  assert.throws(() => addPrograms(before, Buffer.from('shell'), [], [{...synth, name: 'music'}]), /already has apps\/music/);
 });
 
 test('an archive that does not fit is refused', options, () => {

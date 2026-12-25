@@ -33,6 +33,8 @@ export type FromHost =
   | {type: 'disk-closed'; session: number; why: string}
   /** An app on the phone starts or stops to listen. */
   | {type: 'microphone'; session: number; wanted: boolean}
+  /** A program on the phone has a web page to show. */
+  | {type: 'open-page'; url: string}
   | {type: 'detached'}
   | {type: 'answer'; id: number; error: string | null}
   | {type: 'log'; stream: LogStream; text: string}

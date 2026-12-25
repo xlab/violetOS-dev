@@ -1,0 +1,7 @@
+{
+  "version": "3.0.0",
+  "source": "https://github.com/xlab/violetos-synth",
+  "commit": "01c8d56d56c9e7036da328911cd9119c484cd09d",
+  "app": {"title": "Synth", "caps": "audio-out"},
+  "licenses": ["Notices/synth/src/CREDITS.txt", "Notices/synth/src/THREE-LICENSE.txt", "Notices/synth/src/inter-license.txt"]
+}

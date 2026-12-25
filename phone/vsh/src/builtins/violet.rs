@@ -1,12 +1,13 @@
 //! Commands about this phone: its runtime answers, or the page around it.
 
 use super::{Builtin, Call, unknown, usage};
-use crate::frame::HOSTREQ;
+use crate::frame::{HOSTREQ, MAX_PAYLOAD};
+use crate::link;
 use crate::phone;
 use std::io::{self, Write};
 
 pub const BUILTINS: &[Builtin] = &[
-    Builtin { name: "open", usage: "APP  bring an app to the front", run: open },
+    Builtin { name: "open", usage: "APP | ADDRESS  bring an app to the front, or open a web address in your browser", run: open },
     Builtin { name: "home", usage: "show the Home screen", run: |call| ask_host(call, "home") },
     Builtin { name: "ps", usage: "running apps, and what this pane runs", run: ps },
     Builtin { name: "free", usage: "memory, by app", run: free },
@@ -27,16 +28,28 @@ fn ask_phone(call: &mut Call, line: &str) -> io::Result<i32> {
 
 /// The phone lets only the app in front do some things. The page around it can ask for them.
 fn ask_host(call: &mut Call, request: &str) -> io::Result<i32> {
-    call.shell.tty.outbox().send(HOSTREQ, call.shell.tty.pane(), request.as_bytes());
-    Ok(0)
+    if request.len() > MAX_PAYLOAD {
+        return Err(usage("the address is too long"));
+    }
+    let tty = &call.shell.tty;
+    // A shell that a program started is in no pane.
+    if tty.pane() != 0 {
+        tty.outbox().send(HOSTREQ, tty.pane(), request.as_bytes());
+        return Ok(0);
+    }
+    match link::ask(link::dial()?, request, &call.io.job)?.as_str() {
+        "ok" => Ok(0),
+        refusal => Err(io::Error::other(refusal)),
+    }
 }
 
 fn open(call: &mut Call) -> io::Result<i32> {
-    let [app] = call.args else { return Err(usage("needs an app's name; ls /apps shows them")) };
-    if !std::path::Path::new("/apps").join(app).exists() {
-        return Err(usage(&format!("no app {app}; ls /apps shows them")));
+    let [what] = call.args else { return Err(usage("needs an app's name, or an address; ls /apps shows the apps")) };
+    let is_address = what.split_once("://").is_some_and(|(scheme, _)| matches!(scheme.to_lowercase().as_str(), "http" | "https"));
+    if !is_address && !std::path::Path::new("/apps").join(what).exists() {
+        return Err(usage(&format!("no app {what}; ls /apps shows them, and an address begins with https:// or http://")));
     }
-    ask_host(call, &format!("open {app}"))
+    ask_host(call, &format!("open {what}"))
 }
 
 fn free(call: &mut Call) -> io::Result<i32> {

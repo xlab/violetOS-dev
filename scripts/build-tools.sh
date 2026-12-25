@@ -7,9 +7,11 @@
 # A tool is a folder with
 #
 #   tool.json   version, source (a git repository), commit, licenses (files there),
-#               needs: tools that are built first, such as a library, and
+#               needs: tools that are built first, such as a library,
 #               publish_source: true when the license asks that the source is offered
-#               too, as the GPL does, or when such a program contains the tool
+#               too, as the GPL does, or when such a program contains the tool, and
+#               app: {title, caps} when its one program NAME is not one for the shell
+#               but an app on Home, with these permissions of VioletOS
 #   *.patch     changes for the phone, applied in order
 #   build.sh    builds the sources in the current folder for aarch64-linux-musl,
 #               static, and copies its programs to $OUT, or scripts for programs

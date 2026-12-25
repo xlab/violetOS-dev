@@ -409,6 +409,21 @@ def the_page_around(machine):
 
 
 @step
+def web_pages(machine):
+    """What the page opens in a browser: from a pane, and for programs, which run xdg-open."""
+    site = "https://example.com/"
+    program = "python3 -c 'import subprocess, sys; sys.exit(subprocess.run([\"xdg-open\", sys.argv[1]]).returncode)'"
+    machine.pages.clear()
+    equal(run(machine, f"open '{site}?a=1&b=%20'; xdg-open {site}script"), (0, ""))
+    equal(run(machine, f"{program} {site}$(yes a | head -4000 | tr -d '\\n')"), (0, ""))
+    equal(run(machine, f"echo $BROWSER; python3 -m webbrowser {site}python")[1].split()[0], "xdg-open")
+    # The page answers a program: this is no app.
+    equal(run(machine, f"{program} /etc"), (1, "open: launch /etc: the phone answered -2\n"))
+    equal(run(machine, f"{program} nosuch")[0], 1)
+    equal(sorted(machine.pages), sorted(site + path for path in ("?a=1&b=%20", "script", "a" * 4000, "python")))
+
+
+@step
 def idle(machine):
     pane = session(machine)
     pings = machine.shell.pings

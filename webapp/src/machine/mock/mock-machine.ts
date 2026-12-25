@@ -29,6 +29,7 @@ export function createMockMachine({startDelayMs = 900} = {}): Machine {
   };
   let clean: Uint8Array | null = null;
   const listeners = new Set<() => void>();
+  const pageListeners = new Set<(url: string) => void>();
   const logs: Record<LogStream, {text: string; listeners: Set<(text: string) => void>}> = {
     serial: {text: '', listeners: new Set()},
     runtime: {text: '', listeners: new Set()},
@@ -124,7 +125,13 @@ export function createMockMachine({startDelayMs = 900} = {}): Machine {
     if (!name) return '';
     if (name === 'echo') return `${args.join(' ')}\r\n`;
     if (name === 'ls') return 'apps  bin  data  dev  tmp\r\n';
-    if (name === 'help') return 'mock shell: echo, ls, help\r\n';
+    if (name === 'help') return 'mock shell: echo, ls, xdg-open ADDRESS [SECONDS], help\r\n';
+    if (name === 'xdg-open' && args[0]) {
+      setTimeout(() => {
+        for (const listener of pageListeners) listener(args[0]);
+      }, Number(args[1] ?? 0) * 1000);
+      return '';
+    }
     return `${name}: not found\r\n`;
   }
 
@@ -221,6 +228,10 @@ export function createMockMachine({startDelayMs = 900} = {}): Machine {
       const output = reply(command).replaceAll('\r\n', '\n');
       onOutput?.(output);
       return {code: output.endsWith('not found\n') ? 127 : 0, output};
+    },
+    onOpenPage(listener) {
+      pageListeners.add(listener);
+      return () => void pageListeners.delete(listener);
     },
     follow(stream, listener) {
       const entry = logs[stream];

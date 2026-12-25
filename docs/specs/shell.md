@@ -20,6 +20,8 @@ shell are in `host-services.md` and `phone-controller.md`.
 - With an image that has pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`, Linux's ioctls for them), a program that is started in a pane gets a
   real terminal: section 8.4. Without them, as in the image that this text was written for, it gets pipes.
 - `PATH` is `/apps/vsh:/bin`, so `bash` is GNU bash, a program of `phone/tools`. `/bin/bash`, `/bin/sh` and the panes are this shell.
+- `/apps/vsh/xdg-open` is a script of this shell, `open "$@"`, for programs that have a web page to show. Its shell has no pane, so it calls the page
+  with one request of its own (section 8.3).
 
 ## 0. The design in one page
 
@@ -416,7 +418,8 @@ connect again. Host: in the NET2 relay's CONNECT handler (`startDial` in `host-s
 in-page endpoint: errno = 0, state = OPEN. If the relay is not implemented by name yet, any other rule there must not refuse `*.violet` first
 (the python relay refuses unknown `.violet` names with 111: tools/net_relay.py:233-234).
 
-There is no authentication: only the page can answer that name, and nothing on the phone listens. Accept one live connection; a new one replaces the old.
+There is no authentication: only the page can answer that name, and nothing on the phone listens. Accept one live connection; a new one replaces the old when
+it says HELLO. A connection that begins with HOSTREQ replaces nothing (section 8.3).
 
 For tests with tools/run.py under QEMU (needs a QEMU install): `VIOLET_NET_HOSTS='{"shell.violet":"127.0.0.1:7681"}'` makes tools/net_relay.py dial a
 listener on the Mac that speaks 8.3. An explicit mapping is looked up before the rule that refuses `.violet` names (net_relay.py:7-8, 149, 218, 227-234).
@@ -444,7 +447,17 @@ A length over 4096 is a protocol error: close the connection. Unknown types are 
 | 0x08 | EXIT | phone | i32 status (0..255, or 128 + signal). The pane id is free after it |
 | 0x09 | PING | phone, every 2 s, pane 0 | u64 counter |
 | 0x0a | CREDIT | host | u32 bytes of DATA of this pane the terminal has drawn |
-| 0x0b | HOSTREQ | phone, pane of the asker | UTF-8 `open NAME`, `home`: what the phone refuses to a background app; the host does it with VSHM |
+| 0x0b | HOSTREQ | phone, pane of the asker | UTF-8 `open NAME`, `home`: what the phone refuses to a background app; the host does it with VSHM. UTF-8 `open ADDRESS`, where the address begins with `http:` or `https:`: the page opens it in a new tab |
+| 0x0b | HOSTREQ | host, pane 0, only as the answer to a request without HELLO | UTF-8 `ok`, or why not |
+
+**A request without HELLO.** A shell that a program has started (`xdg-open`, `/bin/sh -c home`) has no pane and no connection. It dials the same name, sends one
+HOSTREQ for pane 0 as its first frame, and waits up to 5 s for the answer. The host answers and ends the connection; all that comes after the request
+is skipped. The connection of the panes stays as it is. The exit status is 0 for `ok`, else 1, with the reason on stderr. A pane gets no answer: its request is on
+the way when the command ends, and a refusal is only in the page's log.
+
+**Addresses.** The host takes only http and https, no name or password in front of the host, and what fits into the frame (4091 bytes). `ok` means that the page has
+opened a tab or shows a note with the address and a link: a browser lets a page open a tab only within a few seconds after a click or a key, and one tab for each. The page
+opens at most one a second. The new tab gets no `opener`.
 
 Flow control: the phone keeps at most **131,072 bytes** of DATA per pane beyond what CREDIT has returned; then the pane's writer blocks. This keeps one
 pane's `yes` from delaying the others, and keeps `^C` quick. The host sends CREDIT from the terminal's write callback, in steps of 16 KiB or more, or
@@ -503,7 +516,8 @@ program and keeps it, with one slave descriptor open. Commands that the page giv
 - **A child that a signal ended** had no chance to undo its terminal modes: `vsh` writes the resets (the other screen, margins, mouse, cursor, colours).
 - Prompt: bracketed paste on (`ESC [ ? 2004 h`) before reading a line, off before running a command.
 - The editor and the pager redraw when the window's size changes.
-- Child environment: the start environment (keep `PYTHONHOME=/`) with `TERM` from OPEN, `COLORTERM=truecolor`, `PWD`, `HOME=/data/vsh`, `PATH=/apps/vsh:/bin`.
+- Child environment: the start environment (keep `PYTHONHOME=/`) with `TERM` from OPEN, `COLORTERM=truecolor`, `PWD`, `HOME=/data/vsh`, `PATH=/apps/vsh:/bin`,
+  `BROWSER=xdg-open`.
 - In a pipeline, stage N's 1 goes to stage N+1's 0. All descriptors above 2 are FD_CLOEXEC.
 - Unknown command: PATH, then `/apps/NAME` is **not** tried (another app's program would run without its caps and, if it draws, without a screen); if
   `/bin/busybox` is present, `busybox NAME args`; else "not found".
@@ -511,8 +525,8 @@ program and keeps it, with one slave descriptor open. Commands that the page giv
 
 **Built-ins** (threads in the process, no app slot): `cd pwd echo printf env export unset alias history help exit clear reset true false test sleep time date uname
 uptime id hostname ls cat head tail wc grep find sort uniq cut tr tee xxd stat du df touch mkdir rmdir rm cp mv less which sha256sum kill jobs wait`, plus
-`sys LINE` (one /dev/violet/sys line and its answer), `ps` (= `sys running` and the pane's own children), `free` (= `sys memory`), `log`, `notify`, `wifi`, `open NAME`
-and `home` (HOSTREQ). Grammar: words, single and double quotes, `\`, `$VAR`, `${VAR}`, `$?`, `~`, globs, `|`, `<`, `>`, `>>`, `2>&1`, `;`, `&&`, `||`, `&`, `#`. A pipeline of built-ins
+`sys LINE` (one /dev/violet/sys line and its answer), `ps` (= `sys running` and the pane's own children), `free` (= `sys memory`), `log`, `notify`, `wifi`, `open NAME`,
+`open ADDRESS` and `home` (HOSTREQ). Grammar: words, single and double quotes, `\`, `$VAR`, `${VAR}`, `$?`, `~`, globs, `|`, `<`, `>`, `>>`, `2>&1`, `;`, `&&`, `||`, `&`, `#`. A pipeline of built-ins
 uses in-process channels.
 
 ### 8.5 Two details that matter

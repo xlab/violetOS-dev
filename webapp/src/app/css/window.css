@@ -465,6 +465,58 @@
   stroke-width: 1.75;
 }
 
+/* ----------------------------------------- a page that the phone wants to open */
+
+.app-page-note {
+  position: absolute;
+  top: calc(env(safe-area-inset-top) + var(--bar-height));
+  right: 12px;
+  z-index: 7;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(400px, calc(100vw - 24px));
+  padding: 12px 8px 12px 16px;
+  border-radius: 15px;
+  background: var(--ground);
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 4px 14px rgb(0 0 0 / 0.14);
+  animation: app-appear 140ms ease-out;
+}
+
+/* beside the phone, not over it */
+[data-phone]:not([data-mode='compact'], [data-full]) .app-page-note {
+  right: calc(var(--panel-width) + 12px);
+}
+
+.app-page-note-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.app-page-note p {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+
+.app-page-note b {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.app-page-note small {
+  overflow: hidden;
+  color: var(--ink-soft);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* the software keyboard needs the room more */
 [data-keyboard] {
   --switcher: 0px;
@@ -517,6 +569,7 @@
 
   .app-page,
   .app-scrim,
+  .app-page-note,
   .app-popover,
   .app-dialog {
     animation: none;

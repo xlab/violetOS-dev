@@ -42,6 +42,7 @@ export function machineWithoutVm(why: string): Machine {
     screenshot: refuse,
     openPane: () => ({connect: nothing, disconnect: nothing, sendInput: nothing, sendBytes: nothing, resize: nothing}),
     run: refuse,
+    onOpenPage: () => nothing,
     follow: () => nothing,
   };
 }

@@ -1,6 +1,6 @@
 """The host's end of the phone's shell: frames over one TCP connection that
 /apps/vsh opens (docs/specs/shell.md 8.3)."""
-import queue, socket, struct, threading, time
+import itertools, queue, socket, struct, threading, time
 
 HELLO, OPEN, OPENED, DATA, RESIZE, SIGNAL, CLOSE, EXIT, PING, CREDIT, HOSTREQ = range(1, 12)
 MAGIC = 0x3148_5356
@@ -49,8 +49,22 @@ class Pane:
         return taken.decode(errors="replace")
 
 
+def pack(kind, pane, payload):
+    return struct.pack("<BBHI", kind, 0, pane, len(payload)) + payload
+
+
+def frames(connection):
+    stream = connection.makefile("rb")
+    while head := stream.read(8):
+        kind, _, pane, size = struct.unpack("<BBHI", head)
+        if size > LONGEST:
+            raise ValueError(f"a frame of {size} bytes")
+        yield kind, pane, stream.read(size)
+
+
 class Shell:
-    """Listens on 127.0.0.1:port. One phone at a time: a new connection replaces the old."""
+    """Listens on 127.0.0.1:port. One phone at a time: a new connection replaces the old.
+    `host_request` is given what a shell asks for, and returns the answer: "ok", or why not."""
 
     def __init__(self, port, note, host_request):
         self.note, self.host_request = note, host_request
@@ -68,19 +82,21 @@ class Shell:
     def accept(self):
         while True:
             connection, _ = self.listener.accept()
-            if self.connection:
-                self.connection.close()
-            self.connection = connection
             threading.Thread(target=self.serve, args=(connection,), daemon=True).start()
 
     def serve(self, connection):
         try:
-            stream = connection.makefile("rb")
-            while head := stream.read(8):
-                kind, _, pane, size = struct.unpack("<BBHI", head)
-                if size > LONGEST:
-                    raise ValueError(f"a frame of {size} bytes")
-                self.frame(kind, pane, stream.read(size))
+            received = frames(connection)
+            first = next(received, None)
+            if first and first[0] == HOSTREQ:
+                # A shell that a program started asks once, and has no panes.
+                connection.sendall(pack(HOSTREQ, 0, self.host_request(first[2].decode()).encode()))
+                return connection.shutdown(socket.SHUT_RDWR)
+            if self.connection:
+                self.connection.close()
+            self.connection = connection
+            for frame in filter(None, itertools.chain([first], received)):
+                self.frame(*frame)
         except (OSError, ValueError, struct.error) as error:
             self.note(f"shell: {error}")
         self.connected.clear()
@@ -125,7 +141,7 @@ class Shell:
         if len(payload) > LONGEST:
             raise ValueError(f"{len(payload)} bytes do not fit into a frame, which has {LONGEST} at most")
         with self.lock:
-            self.connection.sendall(struct.pack("<BBHI", kind, 0, pane, len(payload)) + payload)
+            self.connection.sendall(pack(kind, pane, payload))
 
     def open(self, command="", cols=80, rows=24, term=TERM):
         pane = Pane(self, self.next)

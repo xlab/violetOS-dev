@@ -27,7 +27,6 @@ mod testing;
 mod tty;
 mod width;
 
-use std::net::TcpStream;
 use std::time::Duration;
 
 /// The phone may not dial often: its Shield counts 30 connections a minute.
@@ -38,24 +37,21 @@ fn main() {
     if !arguments.is_empty() {
         std::process::exit(stack::spawn(|| standalone::run(arguments)).map_or(1, |shell| shell.join().unwrap_or(1)));
     }
-    let host = if phone::is_phone() {
+    if phone::is_phone() {
         phone::keep_alive();
-        "shell.violet"
-    } else {
-        "127.0.0.1"
-    };
+    }
     let [name, node, release, _, machine] = phone::system();
     let banner = format!("{name} {node} {release} {machine}");
     let mut failures = 0;
     loop {
-        match TcpStream::connect((host, 7681)) {
+        match link::dial() {
             Ok(stream) => {
                 failures = 0;
                 if let Err(error) = link::serve(stream, &banner) {
                     eprintln!("vsh: {error}");
                 }
             }
-            Err(error) if failures == 0 => eprintln!("vsh: {host}: {error}"),
+            Err(error) if failures == 0 => eprintln!("vsh: {error}"),
             Err(_) => {}
         }
         std::thread::sleep(RETRY[failures.min(RETRY.len() - 1)]);

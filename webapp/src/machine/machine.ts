@@ -78,6 +78,7 @@ interface Boot {
 
 export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineOptions = {}): Machine {
   const listeners = new Set<() => void>();
+  const pageListeners = new Set<(url: string) => void>();
   const logs: Record<LogStream, KeptLog> = {serial: new KeptLog(), runtime: new KeptLog(), host: new KeptLog()};
   const sound = createAudioOut();
   const microphone = createMicrophone(micProblem => set({micProblem}), note);
@@ -102,6 +103,9 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
         return set(event.change.phase === 'running' ? {...event.change, readyAt: performance.now()} : event.change);
       case 'microphone':
         if (event.session === boot?.session && !boot.ending) microphone.listen(event.wanted);
+        return;
+      case 'open-page':
+        for (const listener of pageListeners) listener(event.url);
         return;
       case 'disk-closed': {
         if (event.session !== boot?.session || boot.ending) return;
@@ -254,6 +258,10 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
     },
     openPane: () => createPaneTransport(host.openPane()),
     run: (command, onOutput, signal) => runCommand(host.openPane(), command, onOutput, signal),
+    onOpenPage(listener) {
+      pageListeners.add(listener);
+      return () => void pageListeners.delete(listener);
+    },
     follow: (stream, listener) => logs[stream].follow(listener),
   };
 }

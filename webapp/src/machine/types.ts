@@ -212,6 +212,8 @@ export interface Machine {
     onOutput?: (text: string) => void,
     signal?: AbortSignal,
   ): Promise<{code: number | null; output: string}>;
+  /** A program on the phone has a web page to show, at this http or https address. Returns the unsubscribe function. */
+  onOpenPage(listener: (url: string) => void): () => void;
 
   /** Replays what is kept, then follows. Returns the unsubscribe function. */
   follow(stream: LogStream, listener: (text: string) => void): () => void;

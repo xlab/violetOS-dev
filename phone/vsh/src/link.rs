@@ -1,11 +1,14 @@
 //! The connection to the page: one TCP stream to `shell.violet`, which the
-//! phone's network hands to the page by name. It carries every pane.
+//! phone's network hands to the page by name. It carries every pane. A shell
+//! that a program started has none, and dials for each request.
 
 use crate::frame::{self, Decoder, Frame};
+use crate::job::Job;
 use crate::pane;
+use crate::phone;
 use crate::tty::Tty;
 use std::collections::HashMap;
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,6 +21,36 @@ const PING_EVERY: Duration = Duration::from_secs(2);
 const LOOK_AGAIN: Duration = Duration::from_millis(4);
 const LOOK_AGAIN_IDLE: Duration = Duration::from_millis(30);
 const IDLE_AFTER: Duration = Duration::from_secs(2);
+/// How long the page may take to answer a request.
+const ANSWERING: Duration = Duration::from_secs(5);
+
+pub fn dial() -> io::Result<TcpStream> {
+    let host = if phone::is_phone() { "shell.violet" } else { "127.0.0.1" };
+    TcpStream::connect((host, 7681)).map_err(|error| io::Error::new(error.kind(), format!("the page: {error}")))
+}
+
+/// One request on a connection of its own, and what the page says to it.
+pub fn ask(mut stream: TcpStream, request: &str, job: &Job) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    frame::put(&mut bytes, frame::HOSTREQ, 0, request.as_bytes());
+    stream.write_all(&bytes)?;
+    let (mut decoder, mut buffer, asked) = (Decoder::default(), [0; 1024], Instant::now());
+    while asked.elapsed() < ANSWERING {
+        match read_now(&stream, &mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                let frames = decoder.push(&buffer[..count]).map_err(io::Error::other)?;
+                if let Some(answer) = frames.into_iter().find(|frame| frame.kind == frame::HOSTREQ) {
+                    return Ok(String::from_utf8_lossy(&answer.payload).into_owned());
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => job.sleep(LOOK_AGAIN)?,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("the page does not answer"))
+}
 
 /// Frames on their way out.
 #[derive(Default)]
@@ -127,9 +160,9 @@ fn receive(stream: &TcpStream, outbox: &Arc<Outbox>, panes: &Panes) -> Result<()
 }
 
 /// Reads what is there. The stream itself stays a blocking one, for the writer.
-fn read_now(stream: &TcpStream, buffer: &mut [u8]) -> std::io::Result<usize> {
+fn read_now(stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
     let count = unsafe { libc::recv(stream.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), libc::MSG_DONTWAIT) };
-    if count < 0 { Err(std::io::Error::last_os_error()) } else { Ok(count as usize) }
+    if count < 0 { Err(io::Error::last_os_error()) } else { Ok(count as usize) }
 }
 
 /// Runs on the reader's thread: nothing here may wait for a pane or for the network.
@@ -457,6 +490,33 @@ pub mod tests {
         let mut page = Page::silent();
         page.open(1, "echo here");
         assert!(page.served.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn one_request_without_a_shell() {
+        // Longer than one read.
+        let request = format!("open https://example.com/{}", "a".repeat(3000));
+        for (answer, result) in [(Some("ok"), Ok("ok")), (Some("no"), Ok("no")), (None, Err("the page does not answer"))] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let phone = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let page = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (mut decoder, mut buffer) = (Decoder::default(), [0; 1000]);
+                loop {
+                    let count = stream.read(&mut buffer).unwrap();
+                    if let Some(frame) = decoder.push(&buffer[..count]).unwrap().pop() {
+                        let mut bytes = Vec::new();
+                        if let Some(answer) = answer {
+                            put(&mut bytes, HOSTREQ, 0, answer.as_bytes());
+                        }
+                        stream.write_all(&bytes).unwrap();
+                        return frame;
+                    }
+                }
+            });
+            assert_eq!(ask(phone, &request, &Job::new()).map_err(|error| error.to_string()), result.map(String::from).map_err(String::from));
+            assert_eq!(page.join().unwrap(), Frame { kind: HOSTREQ, pane: 0, payload: request.clone().into_bytes() });
+        }
     }
 
     #[test]

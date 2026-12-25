@@ -62,28 +62,39 @@ const PROGRAM = 0o100755;
 const FILE = 0o100644;
 /** Programs that look for a shell find this one: it answers as bash does. */
 const AS_SCRIPT = Buffer.from('#!/apps/vsh/main\n');
+/** Programs that have a web page to show run this one with its address. With a word behind it the shell runs the file;
+ *  alone, as above, it would be the shell itself. */
+const XDG_OPEN = Buffer.from('#!/apps/vsh/main sh\nopen "$@"\n');
 /** Every app has user 0. */
 const PASSWD = Buffer.from('root:x:0:0:root:/data/vsh:/bin/bash\n');
 
 /** The archive with the shell as the app /apps/vsh, the tools beside it
  *  ({name, data}), and what makes it the phone's /bin/sh. Only programs under
- *  /apps/vsh have the permissions of its manifest. A later entry of the same
- *  name replaces an earlier one on the phone, so the old archive stays as it is
- *  up to its trailer. */
-export function addPrograms(initfs, shell, tools = []) {
+ *  /apps/vsh have the permissions of its manifest. Then the apps of their own
+ *  ({name, title, caps, data}), which Home shows and which have the permissions
+ *  that `caps` names. A later entry of the same name replaces an earlier one on
+ *  the phone, so the old archive stays as it is up to its trailer. */
+export function addPrograms(initfs, shell, tools = [], apps = []) {
+  const added = new Set(['apps/vsh', 'bin/sh', 'bin/bash', 'etc/passwd', ...apps.map(({name}) => `apps/${name}`)]);
   let manifests;
+  let titles;
   let trailer;
   for (const {name, head, start, end} of entries(initfs)) {
-    if (/^(apps\/vsh|bin\/(ba)?sh|etc\/passwd)$/.test(name)) throw new Error(`the archive already has ${name}`);
+    if (added.has(name)) throw new Error(`the archive already has ${name}`);
     if (name === 'apps/.manifests') manifests = initfs.toString('utf8', start, end);
+    if (name === 'apps/.home') titles = initfs.toString('utf8', start, end);
     if (name === 'TRAILER!!!') trailer = head;
   }
-  if (manifests === undefined) throw new Error('not a VioletOS archive: no apps/.manifests');
+  if (manifests === undefined || titles === undefined) throw new Error('not a VioletOS archive: no apps/.manifests or no apps/.home');
+  const lists = [{name: 'vsh', caps: 'net audio-out system'}, ...apps].map(({name, caps}) => `@${name}\ncaps: ${caps}\n`);
   const packed = Buffer.concat([
     initfs.subarray(0, trailer),
-    entry('apps/.manifests', FILE, Buffer.from(`${manifests.trimEnd()}\n@vsh\ncaps: net audio-out system\n`)),
+    entry('apps/.manifests', FILE, Buffer.from(`${manifests.trimEnd()}\n${lists.join('')}`)),
+    entry('apps/.home', FILE, Buffer.from(`${titles.trimEnd()}\n${apps.map(({name, title}) => `${name}\t${title}\n`).join('')}`)),
+    ...apps.flatMap(({name, data}) => [entry(`apps/${name}`, 0o040755, Buffer.alloc(0)), entry(`apps/${name}/main`, PROGRAM, data)]),
     entry('apps/vsh', 0o040755, Buffer.alloc(0)),
     entry('apps/vsh/main', PROGRAM, shell),
+    entry('apps/vsh/xdg-open', PROGRAM, XDG_OPEN),
     ...tools.map(({name, data}) => entry(`apps/vsh/${name}`, PROGRAM, data)),
     entry('bin/sh', PROGRAM, AS_SCRIPT),
     entry('bin/bash', PROGRAM, AS_SCRIPT),
@@ -152,9 +163,10 @@ export function checkSource(tool, notice, sources) {
   if (GPL.test(notice) && !sources.length) throw new Error(`${tool} is under the GPL: its tool.json needs "publish_source": true`);
 }
 
-/** What scripts/build-tools.sh built: {programs: [{name, data}], notices, sources: paths} */
+/** What scripts/build-tools.sh built: {programs: [{name, data}], apps: [{name, title, caps, data}], notices, sources: paths} */
 function readTools() {
   const programs = [];
+  const apps = [];
   const notices = [];
   const sources = [];
   for (const tool of existsSync(RECIPES) ? readdirSync(RECIPES).sort() : []) {
@@ -163,10 +175,12 @@ function readTools() {
       console.error(`pack: without ${tool}, which is not built: make tools`);
       continue;
     }
-    for (const name of readdirSync(join(built, 'bin')).sort()) {
+    const {app} = JSON.parse(readFileSync(join(RECIPES, tool, 'tool.json'), 'utf8'));
+    for (const name of app ? [tool] : readdirSync(join(built, 'bin')).sort()) {
       const data = readFileSync(join(built, 'bin', name));
       if (data.toString('latin1', 0, 2) !== '#!') checkProgram(data, name);
-      programs.push({name, data});
+      if (app) apps.push({name, ...app, data});
+      else programs.push({name, data});
     }
     const notice = readFileSync(join(built, 'NOTICE'), 'utf8');
     const source = archives(join(built, 'source'));
@@ -174,7 +188,7 @@ function readTools() {
     notices.push(notice);
     sources.push(...source);
   }
-  return {programs, notices, sources};
+  return {programs, apps, notices, sources};
 }
 
 function pack() {
@@ -188,7 +202,7 @@ function pack() {
     return bytes;
   });
   const tools = readTools();
-  const packed = addPrograms(initfs, readShell(), tools.programs);
+  const packed = addPrograms(initfs, readShell(), tools.programs, tools.apps);
   const notices = [join(SOURCE, NOTICES)].filter(existsSync).map(path => readFileSync(path, 'utf8')).concat(tools.notices);
 
   const sources = notices.length ? [...archives(SOURCE), ...tools.sources] : [];

@@ -2,7 +2,7 @@
 
 The phone runs programs built for Linux on AArch64. Its kernel is seL4, but the Open Runtime, a process of VioletOS,
 answers Linux's system calls, so no port is needed: a static program either finds the calls it makes or says what is
-missing. `phone/tools` holds the recipes of the programs that go into the image beside the shell.
+missing. `phone/tools` holds the recipes of the programs that go into the image beside the shell, and of Synth, an app on Home.
 
 | Tool | What it is | Size (Brotli) |
 | --- | --- | --- |
@@ -10,6 +10,7 @@ missing. `phone/tools` holds the recipes of the programs that go into the image 
 | `toybox` | [Small commands](https://github.com/landley/toybox) the shell does not have itself: `awk`, `sed`, `bc`, `diff`, `tar` ... | 0.8 MB (0.5 MB) |
 | `bash` | [GNU bash](https://www.gnu.org/software/bash/) 5.3 with its own line editing and job control. `/bin/bash` is another shell, see [below](#gnu-bash-and-htop) | 1.1 MB (0.5 MB) |
 | `htop` | [The processes and what they use](https://github.com/htop-dev/htop) | 0.4 MB (0.2 MB) |
+| `synth` | [An instrument to play](https://github.com/xlab/violetos-synth): an app on Home, not a command | 2.4 MB (0.7 MB) |
 
 ## Add one
 
@@ -22,6 +23,12 @@ Make a folder `phone/tools/NAME` with
 
 then `make tools pack test-shell`. The builder image has Zig 0.17.0 (`zig`) and 0.17.1 (`/opt/zig-0.17.1`), Rust with the
 musl target, clang, CMake and Ninja. `zig cc -target aarch64-linux-musl` is a C compiler for the phone.
+
+An app is a recipe too. With `"app": {"title": "Synth", "caps": "audio-out"}` in its `tool.json`, the program with the recipe's
+name goes to `/apps/NAME/main`. It has the permissions in `caps`, not those of the shell and the tools. `scripts/pack.mjs`
+refuses a name that the image already has. Home shows an app of the image only if it knows the name, so a new one needs its
+place and its picture in VioletOS too (`apps/open/home`, `tools/own_pictures.py` on our branch). An app with the same name
+that a visitor has from the Store makes way for the image's, which finds its files in `/data`.
 
 A library is a recipe too, with an `$OUT` that stays empty: `phone/tools/ncurses` puts its `lib` and `include` beside it. A tool names
 it in `tool.json`, `"needs": ["ncurses"]`, and finds it in `$TOOLS/ncurses`. It is built first, and a change of it builds
@@ -73,6 +80,10 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
 - **Network**: programs in `/apps/vsh` have it, with TLS if they bring their own. Programs elsewhere, Python among
   them, do not: VioletOS gives permissions to an app's folder. Names resolve to stand-ins in 198.18.0.0/15; the real
   address is chosen beyond the phone ([network.md](network.md)).
+- **Web pages**: `xdg-open https://...` opens the address in a new tab of the visitor's browser, and a pane has `BROWSER=xdg-open`. A browser allows
+  that only within a few seconds after a key or a click. Later, or for a second address, a note over the page shows where it leads, with a link to open it. Status 0
+  means that the tab or the note is there, 1 that the page refused: it takes only http and https, and no address with a name or a password in it. In the shell
+  `open` does the same. `open` and `home` in a shell that Python started (`os.system`) say `Permission denied`, as that shell has no network; `xdg-open` works there too.
 - **Files**: `/data/vsh` is home and stays. `/tmp` does not. Programs run from `/apps`, `/bin` and `/tmp`, not from `/data`.
 - **Processes**: twelve for the whole phone, and VioletOS fills eleven with apps it starts in advance. These make room for
   any program that starts, and so do apps that the user has open behind the one in front: **a program may close them**, as if memory were short.
@@ -153,6 +164,7 @@ What it took to run, beyond building it:
 | Draws its own screen and reads single keys, unless it is `fx ask` | Pseudo-terminals: *VioletOS* |
 | Needs up to three processes for a command: the supervisor, the shell, a program that is not its last | Apps started in advance make room for any new process: *VioletOS* |
 | Runs commands with the login shell, which must be bash, zsh or sh, and first asks it for its functions, aliases and options | `/etc/passwd`, `/bin/bash`, and a shell that speaks bash: *this repository* |
+| Opens the page to sign in at with `xdg-open` | `/apps/vsh/xdg-open`, which asks the page around the phone: *this repository* |
 | Refuses pages at addresses that are not public | One line less in its list, 198.18.0.0/15: `phone/tools/fx/stand-in-addresses.patch` |
 
 The changes to VioletOS are on the branch `unix-tools` of [our fork](https://github.com/xlab/VioletOS), offered to

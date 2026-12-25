@@ -30,8 +30,8 @@ connections, forward the phone's network traffic.
 
 [TinyARM](https://trylle.com/xlab/tinyarm), the fastest and most correct AArch64 WebAssembly JIT emulator, runs the phone.
 The machine is QEMU's `virt` board as TinyARM implements it: four Cortex-A53 cores, 1 GiB of RAM, a GICv3, a UART, a
-clock and virtio disks. The operating system is VioletOS's own emulator target, built from its sources with one program
-added. [kernel.md](kernel.md) describes both.
+clock and virtio disks. The operating system is VioletOS's own emulator target, built from its sources. A shell with its
+programs and one app, Synth, are added ([tools.md](tools.md)). [kernel.md](kernel.md) describes both.
 
 ## The host's half
 
@@ -96,8 +96,8 @@ Our branch of VioletOS has two parts:
 
 - `unix-tools`, which runs more ordinary Unix programs ([tools.md](tools.md)). It is offered to VioletOS in
   [pull request 377](https://github.com/Immortal-Protocols/VioletOS/pull/377).
-- What only a phone in a web page needs, on `violetos-dev`. The phone has no Mac beside it, and some apps in the Store are
-  only a screen for an application on a Mac: Synth since its version 2.0.0, for example. The Store passes over such a
-  release, takes the newest one that runs on the phone itself, and says so.
+- What only a phone in a web page needs, on `violetos-dev`. Home has a tile for Synth. The phone has no Mac beside it, and
+  some apps in the Store are only a screen for an application on a Mac: the first Synth since its version 2.0.0, for
+  example. The Store passes over such a release, takes the newest one that runs on the phone itself, and says so.
 
 The page began as Microterm, which boots Linux with the same emulator and terminal.

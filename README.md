@@ -47,9 +47,9 @@ that copy only while there is no `packs/source/built`.
 | `webapp/src/vm`, `webapp/public/vm` | Starting TinyARM: the machine's config, the disk in OPFS, the VM worker |
 | `webapp/public/licenses.txt` | The licences of the other projects in the site. The phone's image brings its own |
 | `phone/vsh` | The shell that runs on the phone, `/apps/vsh/main`, in Rust |
-| `phone/tools` | Recipes for the programs beside it: `fx`, a coding agent, `toybox`, GNU `bash` and `htop` ([docs/tools.md](docs/tools.md)) |
+| `phone/tools` | Recipes for the programs beside it: `fx`, a coding agent, `toybox`, GNU `bash` and `htop`, and for `synth`, an app on Home ([docs/tools.md](docs/tools.md)) |
 | `image` | Building the phone's image: the builder image with the tools, the build in it, the apps it must have |
-| `scripts/pack.mjs` | Puts the shell and the tools into the image and writes `packs/violetos` |
+| `scripts/pack.mjs` | Puts the shell, the tools and Synth into the image and writes `packs/violetos` |
 | `scripts/native.py` | The same phone in the native TinyARM, for work without a browser |
 | `worker`, `tunnel` | The service that opens the phone's TCP connections: a Cloudflare Worker, and the Go program behind it ([docs/network.md](docs/network.md)) |
 | `docs/specs` | What the image needs from its machine and its host, read out of the sources and the binary |
@@ -68,7 +68,7 @@ that copy only while there is no `packs/source/built`.
 ```
 
 The Mac app talks to QEMU through words in guest RAM. The page does the same through the shared memory, so the phone's
-image is unchanged but for the shell and the tools added to it. `/apps/vsh` dials `shell.violet:7681`, a name only the page's own network
+image is unchanged but for the shell, the tools and Synth, which are added to it. `/apps/vsh` dials `shell.violet:7681`, a name only the page's own network
 relay answers, and one connection carries every pane.
 
 The machine itself is TinyARM's `virt` profile: see

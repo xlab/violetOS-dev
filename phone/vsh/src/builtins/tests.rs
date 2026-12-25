@@ -1,3 +1,4 @@
+use crate::frame::{Decoder, Frame, HOSTREQ, MAX_PAYLOAD};
 use crate::testing::{folder, run_in, shell};
 
 fn check(name: &str, lines: &[(&str, i32, &str)]) {
@@ -59,6 +60,22 @@ fn options_given_more_than_once() {
         ("printf 'a:b:c\\n' | cut -d: -f1 -f3 2> /dev/null | grep -cx c; h() { :; }; alias a=b; compgen -A function -A alias", 0, "0\na\nh\n"),
         ("echo -e -E 'a\\tb'; echo -E -e 'a\\tb'; seq 5 | head -n 1 -n 2; seq 5 | head -c 3 -n1", 0, "a\\tb\na\tb\n1\n2\n1\n"),
     ]);
+}
+
+#[test]
+fn addresses_that_the_page_opens() {
+    let mut shell = shell(&folder("addresses"));
+    let longest = format!("https://example.com/{}", "a".repeat(MAX_PAYLOAD - "open https://example.com/".len()));
+    for address in ["https://example.com/?a=1&b=%20#c", "HTTP://example.com", &longest] {
+        assert_eq!(run_in(&mut shell, &format!("open '{address}'")), (0, "".into(), "".into()));
+        let sent = Decoder::default().push(&shell.tty.outbox().take_now()).unwrap();
+        assert_eq!(sent, [Frame { kind: HOSTREQ, pane: 1, payload: format!("open {address}").into_bytes() }]);
+    }
+    let refused = |what: &str| format!("open: no app {what}; ls /apps shows them, and an address begins with https:// or http://\n");
+    for (what, error) in [("ftp://example.com", refused("ftp://example.com")), ("nosuch", refused("nosuch")), (&format!("{longest}a"), "open: the address is too long\n".into())] {
+        assert_eq!(run_in(&mut shell, &format!("open {what}")), (1, "".into(), error));
+        assert_eq!(shell.tty.outbox().queued(), 0);
+    }
 }
 
 /// What one command leaves in a file is there for the next.

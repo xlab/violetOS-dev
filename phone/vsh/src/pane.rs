@@ -59,6 +59,7 @@ fn serve(tty: &Arc<Tty>, command: Option<&str>) -> i32 {
     if phone::is_phone() {
         shell.export("TZ", phone::FIRST_ZONE.into());
         shell.export("PATH", PATH.into());
+        shell.export("BROWSER", "xdg-open".into());
     }
     // /lib/python3.12 has no compiled modules: without a place to keep them
     // every start compiles them again, for several seconds.

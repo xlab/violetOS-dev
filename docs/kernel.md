@@ -9,7 +9,7 @@
 | Supervisor | The first program. Starts every service in its own address space with only the capabilities it needs, and restarts them |
 | Services | Display, touch, storage, radio, audio, power and others: one process per device |
 | Open Runtime | Runs programs in the Linux AArch64 format, by answering Linux's system calls. All apps use it |
-| Apps | `/apps`: Home, Settings, Recorder, games, a browser, Python and the shell added here |
+| Apps | `/apps`: Home, Settings, Recorder, games, a browser, Python, and the shell and Synth added here |
 
 It is seL4's code, not a verified seL4: VioletOS's configuration and patches are outside of what seL4's proofs cover. Its
 kernel README says so in detail.

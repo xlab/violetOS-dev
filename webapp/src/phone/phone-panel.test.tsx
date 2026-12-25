@@ -82,6 +82,7 @@ beforeEach(async () => {
     screenshot: vi.fn(async () => new Blob()),
     openPane: vi.fn(),
     run: vi.fn(),
+    onOpenPage: vi.fn(() => () => {}),
     follow: vi.fn(() => () => {}),
   };
   document.body.innerHTML = '<div></div>';

@@ -374,22 +374,44 @@ describe('the rest of the page', () => {
     expect(machine.getState().shell).toBe('waiting');
   });
 
-  test('does what the shell asks for a pane, and writes down what it could not', async () => {
+  test('does what the shell asks, and says and writes down what it could not', async () => {
     const machine = make();
     let host = '';
     machine.follow('host', text => (host += text));
-    streams.hub!.onHostRequest!('home');
     await machine.start();
     await until(machine, ({phase}) => phase === 'running');
-    streams.hub!.onHostRequest!('open chess');
+    const ask = streams.hub!.onHostRequest;
+    await expect(ask('open chess')).resolves.toBe('ok');
     await until(machine, ({frontApp}) => frontApp === 'chess');
-    streams.hub!.onHostRequest!('home');
+    await expect(ask('home')).resolves.toBe('ok');
     await until(machine, ({frontApp}) => frontApp === 'home');
-    streams.hub!.onHostRequest!('open nothing');
-    streams.hub!.onHostRequest!('reboot');
-    await vi.waitFor(() => expect(host).toContain('shell: open nothing: There is no app named "nothing".'), {timeout: PATIENCE});
-    expect(host).toContain('shell: reboot: this page does not know that request');
+    await expect(ask('open nothing')).resolves.toBe('There is no app named "nothing".');
+    await expect(ask('reboot')).resolves.toBe('this page does not know that request');
+    await vi.waitFor(() => expect(host).toContain('shell: reboot: this page does not know that request'), {timeout: PATIENCE});
+    expect(host).toContain('shell: open nothing: There is no app named "nothing".');
     expect(vm.log).toEqual(['start']);
+    await machine.stop();
+    await expect(ask('home')).resolves.toBe('The phone is off.');
+  });
+
+  test('gives the page the web addresses that a program opens, and refuses those that mislead', async () => {
+    const machine = make();
+    const opened: string[] = [];
+    const stop = machine.onOpenPage(url => opened.push(url));
+    await machine.start();
+    await until(machine, ({phase}) => phase === 'running');
+    const ask = streams.hub!.onHostRequest;
+    for (const address of ['https://example.com/a?b=1&c=%20#d', 'HTTP://Bücher.example'])
+      await expect(ask(`open ${address}`)).resolves.toBe('ok');
+    for (const address of ['https://', 'https://exa mple.com', 'https://bank.example@evil.example/', 'https://:x@evil.example/'])
+      await expect(ask(`open ${address}`)).resolves.not.toBe('ok');
+    await expect(ask('open javascript:alert(1)')).resolves.toBe('There is no app named "javascript:alert(1)".');
+    const pages = ['https://example.com/a?b=1&c=%20#d', 'http://xn--bcher-kva.example/'];
+    await vi.waitFor(() => expect(opened).toEqual(pages), {timeout: PATIENCE});
+    stop();
+    await ask('open https://example.com/');
+    await machine.stop();
+    expect(opened).toEqual(pages);
   });
 
   test('takes the microphone while the phone listens, and never keeps it after a boot', async () => {

@@ -16,6 +16,7 @@ import {AppsPage, GamesPage} from './pages/apps';
 import {MissionsPage} from './pages/missions';
 import {SettingsPage} from './pages/settings';
 import {DockEdge} from './shell/dock-edge';
+import {PageNote} from './shell/page-note';
 import {Sidebar} from './shell/sidebar';
 import {Switcher} from './shell/switcher';
 import {TopBar} from './shell/top-bar';
@@ -100,6 +101,7 @@ export function App() {
           {collapsed && !full && <SourceBlock />}
         </aside>
         {compact && !full && <Switcher place={place} />}
+        <PageNote />
       </div>
     </WindowProvider>
   );

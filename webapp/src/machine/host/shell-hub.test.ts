@@ -82,7 +82,10 @@ beforeEach(() => {
     launch,
     onPhase: phase => phases.push(phase),
     log: line => logs.push(line),
-    onHostRequest: text => requests.push(text),
+    onHostRequest: async text => {
+      requests.push(text);
+      return text === 'home' ? 'ok' : `no ${text}`;
+    },
   });
 });
 
@@ -395,6 +398,33 @@ describe('the connection', () => {
     expect(requests).toEqual(['open notes']);
     phone.send(DATA, 1, new Uint8Array(4097), 1000);
     expect(phone.ended).toBe(true);
+  });
+
+  it('takes one request from a shell that a program started, answers it and leaves the panes alone', async () => {
+    const phone = shell();
+    const before = logs.length;
+    const address = `open https://example.com/${'a'.repeat(4000)}`;
+    for (const [request, answer] of [['home', 'ok'], [address, `no ${address}`]]) {
+      const program = shell({greet: false});
+      program.send(HOSTREQ, 0, utf8(request), 1000);
+      // Nothing more is taken from it.
+      program.send(HOSTREQ, 0, utf8('open notes'));
+      program.send(HELLO, 0, hello());
+      expect(program.ended).toBe(false);
+      await until(() => expect(program.ended).toBe(true));
+      expect(program.frames).toEqual([{type: HOSTREQ, pane: 0, payload: utf8(answer)}]);
+    }
+    const gone = shell({greet: false});
+    gone.send(HOSTREQ, 0, utf8('home'));
+    gone.hangUp();
+    await settle();
+    expect(gone.frames).toEqual([]);
+    expect(requests).toEqual(['home', address, 'home']);
+
+    phone.send(HOSTREQ, 1, utf8('home'));
+    await settle();
+    expect(phone.of(HOSTREQ)).toEqual([]);
+    expect([phone.ended, phases, logs.length]).toEqual([false, ['connected'], before]);
   });
 });
 
