@@ -5,7 +5,9 @@
  * not return while the machine runs, so nothing here can receive messages then:
  * input, and the wish to stop, come through shared memory.
  */
-importScripts('./browser_wasi_shim/index.js', './tinyarm-jit.js', './disk.js');
+// Every file here is of the version in this worker's address.
+const VERSION = self.location.search;
+importScripts(...['./browser_wasi_shim/index.js', './tinyarm-jit.js', './disk.js'].map(name => name + VERSION));
 
 const RAM_MIB = 1024;
 const WASM_PAGE = 65536;
@@ -231,7 +233,7 @@ async function startCores({module, memory, cores, jit, maxTouchPoints}) {
   const mailbox = new Int32Array(new SharedArrayBuffer(cores * 16));
   const starting = [];
   for (let cpuIndex = 1; cpuIndex < cores; cpuIndex++) {
-    const worker = new Worker('./core-worker.js');
+    const worker = new Worker('./core-worker.js' + VERSION);
     const {port1: page, port2: core} = new MessageChannel();
     postMessage({type: 'core', core: cpuIndex, port: page}, [page]);
     starting.push(

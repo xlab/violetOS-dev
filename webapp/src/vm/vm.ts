@@ -33,7 +33,7 @@ function query(name: string): string | null {
 export const startVm: StartVm = async options => {
   if (!crossOriginIsolated) throw new Error('This page needs cross-origin isolation (COOP and COEP headers) to run the phone.');
   const ring = new SharedArrayBuffer(8 + RING_BYTES);
-  const worker = new Worker('/vm/vm-worker.js', {name: 'violetos-core0'});
+  const worker = new Worker(`/vm/vm-worker.js?v=${__VM_VERSION__}`, {name: 'violetos-core0'});
   let end!: (exit: VmExit) => void;
   const exited = new Promise<VmExit>(resolve => (end = resolve));
   let over = false;
@@ -89,7 +89,7 @@ export const startVm: StartVm = async options => {
 
   worker.postMessage({
     manifestUrl: manifestUrl(query('image') ?? undefined),
-    wasmUrl: '/vm/tinyarm.wasm',
+    wasmUrl: `/vm/tinyarm.wasm?v=${__VM_VERSION__}`,
     words: options.words,
     ring,
     jit: query('no-jit') === null,

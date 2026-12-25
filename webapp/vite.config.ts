@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import type {IncomingMessage, ServerResponse} from 'node:http';
 import path from 'node:path';
@@ -16,6 +17,14 @@ const ISOLATION: Record<string, string> = {
   'Cross-Origin-Embedder-Policy': 'require-corp',
   'Cross-Origin-Resource-Policy': 'same-origin',
 };
+
+/** TinyARM and its workers only run together, and the CDN lets browsers keep scripts for hours. */
+function vmVersion(): string {
+  const dir = path.join(rootDir, 'public/vm');
+  const hash = createHash('sha256');
+  if (fs.existsSync(dir)) for (const name of fs.readdirSync(dir).sort()) if (/\.(js|wasm)$/.test(name)) hash.update(fs.readFileSync(path.join(dir, name)));
+  return hash.digest('hex').slice(0, 10);
+}
 
 /** Serves ../packs/<name>/... at /packs/<name>/... (scripts/pack.mjs writes them). */
 function localPacks(): Plugin {
@@ -56,6 +65,7 @@ function localPacks(): Plugin {
 
 export default defineConfig({
   root: rootDir,
+  define: {__VM_VERSION__: JSON.stringify(vmVersion())},
   plugins: [react(), localPacks()],
   // wraithterm finds its Wasm and worker relative to import.meta.url, so it stays unbundled in dev.
   optimizeDeps: {exclude: ['wraithterm']},

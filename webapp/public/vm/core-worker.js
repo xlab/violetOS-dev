@@ -13,4 +13,4 @@ self.postMessage = message => {
 self.addEventListener('message', ({ports}) => (page = ports[0]), {once: true});
 self.addEventListener('error', ({message}) => page?.postMessage({type: 'cpu-error', detail: message}));
 
-importScripts('./tinyarm-cpu-worker.js');
+importScripts('./tinyarm-cpu-worker.js' + self.location.search);
