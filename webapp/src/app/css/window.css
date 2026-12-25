@@ -517,16 +517,27 @@
   white-space: nowrap;
 }
 
-/* the software keyboard needs the room more */
+/* above a software keyboard there is no home bar to keep clear of */
 [data-keyboard] {
-  --switcher: 0px;
+  --switcher: 54px;
 }
 
 [data-keyboard] .app-switcher {
-  display: none;
+  padding-bottom: 0;
 }
 
-/* In the terminal it stays in reach, as a low row above the panes: the keys below them belong right on the keyboard. */
+/* a phone that lies on its side has no room for both */
+@media (orientation: landscape) {
+  [data-keyboard] {
+    --switcher: 0px;
+  }
+
+  [data-keyboard] .app-switcher {
+    display: none;
+  }
+}
+
+/* In the terminal it is a low row above the panes: the keys below them belong right on the keyboard. */
 @media (orientation: portrait) {
   [data-keyboard] [data-mode='compact'][data-terminal='full']:not([data-phone]) {
     --switcher: calc(38px + env(safe-area-inset-top));
@@ -541,7 +552,6 @@
   }
 
   [data-keyboard] [data-mode='compact'][data-terminal='full']:not([data-phone]) > .app-switcher {
-    display: flex;
     inset: 0 0 auto;
     padding: env(safe-area-inset-top) 8px 0;
     border-top: 0;

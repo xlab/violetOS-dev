@@ -1,5 +1,5 @@
 import {useEffect, useSyncExternalStore} from 'react';
-import {keyboardMeter, pageResizesContent} from '../../terminal/keyboard-state';
+import {fieldHasFocus, keyboardMeter, pageResizesContent} from '../../terminal/keyboard-state';
 
 function onResize(listener: () => void) {
   addEventListener('resize', listener);
@@ -34,7 +34,7 @@ export function useKeyboardRoom() {
     const fit = () => {
       const visible = view.height * view.scale;
       // a pinch changes the viewport as well; that is not a keyboard
-      const covered = view.scale >= ZOOMED ? 0 : shrinks ? taken(window, visible) : root.clientHeight - visible;
+      const covered = view.scale >= ZOOMED ? 0 : shrinks ? taken(window, visible, fieldHasFocus()) : root.clientHeight - visible;
       const keyboard = covered > KEYBOARD;
       root.toggleAttribute('data-keyboard', keyboard);
       if (keyboard) root.style.setProperty('--view-height', `${view.height}px`);

@@ -66,7 +66,12 @@ test('the keyboard is noticed where the page shrinks with it (Chrome on Android)
   vi.stubGlobal('innerHeight', 802);
   Object.assign(view, {height: 802});
   await show();
+  expect(after(974)).toBe(false); // full screen
+  expect(after(802)).toBe(false);
+  const field = document.body.appendChild(document.createElement('textarea'));
+  field.focus();
   expect(after(570)).toBe(true);
   expect(after(802)).toBe(false);
+  field.remove();
   document.head.innerHTML = '';
 });

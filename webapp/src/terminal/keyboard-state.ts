@@ -33,11 +33,17 @@ export function pageResizesContent() {
   return /resizes-content/.test(document.querySelector<HTMLMetaElement>('meta[name=viewport]')?.content ?? '');
 }
 
+/** Whether something has the focus that a keyboard writes into. */
+export function fieldHasFocus() {
+  return document.activeElement?.matches('input, textarea, [contenteditable]') ?? false;
+}
+
 /**
- * The height the on-screen keyboard takes from the page.
+ * The height the on-screen keyboard takes from the page. `typing`: whether a field has the focus.
  *
  * With `interactive-widget=resizes-content` the layout viewport shrinks too, so `innerHeight` does not show it. The
  * window keeps its height: what it has beyond the page is the browser's own bars, and more than that is the keyboard.
+ * The bars alone can be higher than a low keyboard, and they go in full screen, so without a field all of it is theirs.
  * Elsewhere `innerHeight` stays, and the visual viewport alone shrinks.
  */
 export function keyboardMeter(resizesContent: boolean) {
@@ -45,13 +51,19 @@ export function keyboardMeter(resizesContent: boolean) {
   const barsOf = new Map<string, number>();
   let last = {bars: 0, keyboard: 0};
   let hiddenPage = 0;
-  return ({outerWidth, outerHeight, innerHeight, devicePixelRatio}: WindowSize, visibleHeight: number) => {
+  return ({outerWidth, outerHeight, innerHeight, devicePixelRatio}: WindowSize, visibleHeight: number, typing: boolean) => {
     if (!resizesContent || outerHeight < innerHeight) {
       // A page loaded in a background tab has no window yet, and may get its first one together with the keyboard.
       if (outerHeight === 0) hiddenPage = innerHeight;
       return innerHeight - visibleHeight;
     }
     const shape = `${outerWidth}x${outerHeight}@${devicePixelRatio}`;
+    if (!typing) {
+      last = {bars: outerHeight - innerHeight, keyboard: 0};
+      hiddenPage = 0;
+      barsOf.set(shape, last.bars);
+      return 0;
+    }
     // Turned over with the keyboard open, the new shape has not been seen without it.
     const known = barsOf.get(shape) ?? (last.keyboard > KEYBOARD_PX ? last.bars : Infinity);
     const page = Math.max(innerHeight, hiddenPage <= outerHeight ? hiddenPage : 0);

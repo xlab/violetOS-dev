@@ -32,49 +32,58 @@ describe('the height of the keyboard', () => {
 
   it('is what the visual viewport lacks where the page keeps its height (Safari, Firefox)', () => {
     const height = keyboardMeter(false);
-    expect(height(win(874, 714), 714)).toBe(0);
-    expect(height(win(874, 714), 384)).toBe(330);
+    expect(height(win(874, 714), 714, true)).toBe(0);
+    expect(height(win(874, 714), 384, true)).toBe(330);
   });
 
   it('is found where the page shrinks too, with the numbers of two phones', () => {
     // Pixel 10 Pro XL, Chrome 159
     const pixel = keyboardMeter(true);
-    expect(pixel(win(987, 864), 864)).toBe(0);
-    expect(pixel(win(987, 537), 537)).toBe(327);
-    expect(pixel(win(987, 864), 864)).toBe(0);
+    expect(pixel(win(987, 864), 864, true)).toBe(0);
+    expect(pixel(win(987, 537), 537, true)).toBe(327);
+    expect(pixel(win(987, 864), 864, true)).toBe(0);
     // REDMAGIC 11 Pro, Chrome 159 with its toolbar at the bottom, which goes away with the keyboard
     const redmagic = keyboardMeter(true);
-    expect(redmagic(win(974, 802), 802)).toBe(0);
-    expect(redmagic(win(974, 570), 570)).toBeGreaterThan(140);
+    expect(redmagic(win(974, 802), 802, true)).toBe(0);
+    expect(redmagic(win(974, 570), 570, true)).toBeGreaterThan(140);
+  });
+
+  it('is nothing without a field in use, however high the bars of the browser are', () => {
+    // REDMAGIC 11 Pro: back from full screen, where there were no bars
+    const height = keyboardMeter(true);
+    expect(height(win(974, 974), 974, false)).toBe(0);
+    expect(height(win(974, 802), 802, false)).toBe(0);
+    expect(height(win(974, 802), 802, true)).toBe(0);
+    expect(height(win(974, 570), 570, true)).toBe(232);
   });
 
   it('survives a rotation with the keyboard open', () => {
     const height = keyboardMeter(true);
-    height(win(987, 864), 864);
-    height(win(987, 537), 537);
-    expect(height(win(443, 537, 987), 537)).toBe(0); // on the way: the window has turned, the page has not
-    expect(height(win(443, 130, 987), 130)).toBeGreaterThan(140);
-    expect(height(win(443, 330, 987), 330)).toBe(0);
-    expect(height(win(987, 864), 864)).toBe(0);
+    height(win(987, 864), 864, true);
+    height(win(987, 537), 537, true);
+    expect(height(win(443, 537, 987), 537, true)).toBe(0); // on the way: the window has turned, the page has not
+    expect(height(win(443, 130, 987), 130, true)).toBeGreaterThan(140);
+    expect(height(win(443, 330, 987), 330, true)).toBe(0);
+    expect(height(win(987, 864), 864, true)).toBe(0);
   });
 
   it('does not take a page loaded in a background tab for one with a keyboard', () => {
     const height = keyboardMeter(true);
-    expect(height(win(0, 802, 0), 802)).toBe(0);
-    expect(height(win(974, 802), 802)).toBe(0);
-    expect(height(win(974, 570), 570)).toBeGreaterThan(140);
+    expect(height(win(0, 802, 0), 802, true)).toBe(0);
+    expect(height(win(974, 802), 802, true)).toBe(0);
+    expect(height(win(974, 570), 570, true)).toBeGreaterThan(140);
     // Its first window comes with the keyboard already open
     const late = keyboardMeter(true);
-    late(win(0, 802, 0), 802);
-    expect(late(win(974, 570), 570)).toBeGreaterThan(140);
-    expect(late(win(974, 802), 802)).toBe(0);
+    late(win(0, 802, 0), 802, true);
+    expect(late(win(974, 570), 570, true)).toBeGreaterThan(140);
+    expect(late(win(974, 802), 802, true)).toBe(0);
   });
 
   it('does not take the zoom of the browser for a keyboard', () => {
     const height = keyboardMeter(true);
-    height(win(987, 864), 864);
-    expect(height(win(987, 691, 448, 3), 691)).toBe(0);
-    expect(height(win(443, 220, 987, 3), 220)).toBe(0);
-    expect(height(win(987, 691, 448, 3), 691)).toBe(0);
+    height(win(987, 864), 864, true);
+    expect(height(win(987, 691, 448, 3), 691, true)).toBe(0);
+    expect(height(win(443, 220, 987, 3), 220, true)).toBe(0);
+    expect(height(win(987, 691, 448, 3), 691, true)).toBe(0);
   });
 });

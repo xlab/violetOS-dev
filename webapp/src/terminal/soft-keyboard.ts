@@ -1,6 +1,6 @@
 import {useEffect, useMemo, useRef, useState, type RefObject} from 'react';
 import {
-  KEYBOARD_CLOSED, keyboardAsked, keyboardCovers, keyboardFocus, keyboardMeter, pageResizesContent, type KeyboardState,
+  fieldHasFocus, KEYBOARD_CLOSED, keyboardAsked, keyboardCovers, keyboardFocus, keyboardMeter, pageResizesContent, type KeyboardState,
 } from './keyboard-state';
 
 const SETTLED_MS = 700;
@@ -16,7 +16,7 @@ export function useSoftKeyboard(enabled: boolean, typing: boolean, root: RefObje
     const view = window.visualViewport;
     const box = root.current?.getBoundingClientRect();
     if (!view || !box) return;
-    const pixels = taken(window, view.height * view.scale);
+    const pixels = taken(window, view.height * view.scale, fieldHasFocus());
     setState(now => keyboardCovers(now, pixels, performance.now()));
     setCovered(Math.max(0, Math.round(box.bottom - view.offsetTop - view.height)));
   }).current;

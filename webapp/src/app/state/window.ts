@@ -28,7 +28,8 @@ export function useShell(place: Place, width: number): WindowParts {
     phoneAsked: false,
     chatHidden: chatHidden.get(),
     dock: innerHeight >= DOCK_FROM,
-    tab: 'chat',
+    // a small screen begins with the phone, unless the address names a page
+    tab: isChat(place) ? 'phone' : 'chat',
     drawer: false,
   }));
   const atChat = isChat(place);
