@@ -14,7 +14,7 @@ function hiddenAt({x, y}: {x: number; y: number}): string {
 describe('links on the screen', () => {
   let surface: HTMLElement;
   let layer: LinkLayer;
-  let renderer: Pick<Renderer, 'grid' | 'geometry' | 'hyperlink' | 'lines'>;
+  let renderer: Pick<Renderer, 'grid' | 'geometry' | 'hyperlink' | 'lines' | 'unwrapped'>;
   let open: ReturnType<typeof vi.spyOn>;
   const otherwise = vi.fn();
   const settled = () => vi.advanceTimersByTimeAsync(0);
@@ -30,6 +30,7 @@ describe('links on the screen', () => {
       geometry: () => ({...grid, left: 0, top: 0, cellWidth: 10, cellHeight: 10}),
       hyperlink: vi.fn(async cell => hiddenAt(cell)),
       lines: async () => LINES,
+      unwrapped: vi.fn(async () => null),
     };
     layer = new LinkLayer(surface, () => renderer as Renderer);
     surface.append(layer.el);
@@ -97,6 +98,35 @@ describe('links on the screen', () => {
     expect(otherwise).toHaveBeenCalledOnce();
   });
 
+  it('forgets a tap that still waits when the next one comes, or the terminal goes', async () => {
+    renderer.hyperlink = cell => new Promise(resolve => setTimeout(resolve, 100, hiddenAt(cell)));
+    for (const over of [() => void document.body.dispatchEvent(new MouseEvent('pointerdown', {bubbles: true})), () => layer.dispose()]) {
+      layer.press(35, 5);
+      layer.tap(otherwise);
+      over();
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(open).not.toHaveBeenCalled();
+    expect(otherwise).not.toHaveBeenCalled();
+  });
+
+  it('asks the terminal where a line ends only when an address may end at its edge', async () => {
+    const tap = async () => {
+      layer.press(35, 5);
+      await settled();
+      layer.tap(otherwise);
+    };
+    const address = 'https://violet.dev/o';
+    renderer.hyperlink = async () => '';
+    renderer.lines = async () => [address, 's?a=1'];
+    await tap();
+    expect(renderer.unwrapped).not.toHaveBeenCalled();
+    renderer.lines = async () => [address, 'next line'];
+    renderer.unwrapped = async () => `${address}\nnext line`;
+    await tap();
+    expect(open.mock.calls.map(([url]: unknown[]) => url)).toEqual(['https://violet.dev/os?a=1', address]);
+  });
+
   it('finds nothing in a terminal that broke', async () => {
     renderer.hyperlink = renderer.lines = async () => {
       throw new Error('Wraith terminal has been disposed or failed');
@@ -126,6 +156,33 @@ describe('links on the screen', () => {
 
     window.dispatchEvent(new KeyboardEvent('keyup', {key: 'Control'}));
     expect(layer.el.childElementCount).toBe(0);
+  });
+
+  it('shows and opens what is under the pointer now, not what was there', async () => {
+    mouse('pointermove', 35, 5, {ctrlKey: true});
+    await settled();
+    renderer.hyperlink = async () => '';
+    renderer.lines = async () => ['https://new.dev/', '', ''];
+    layer.changed();
+    await settled();
+    expect(layer.el.textContent).toContain('https://new.dev/');
+    mouse('click', 35, 5, {ctrlKey: true});
+    expect(open).toHaveBeenCalledExactlyOnceWith('https://new.dev/', '_blank', 'noopener,noreferrer');
+
+    renderer.lines = async () => ['', '', ''];
+    layer.changed();
+    await settled();
+    expect(layer.el.childElementCount).toBe(0);
+  });
+
+  it('asks a busy terminal only about where the pointer stays', async () => {
+    const hyperlink = vi.fn((cell: {x: number; y: number}) => new Promise<string>(resolve => setTimeout(resolve, 100, hiddenAt(cell))));
+    renderer.hyperlink = hyperlink;
+    for (let x = 25; x < 85; x += 10) mouse('pointermove', x, 5, {ctrlKey: true});
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(layer.el.textContent).toContain(HIDDEN);
+    // The first cell and the last, the row of the label, and the one below.
+    expect(hyperlink).toHaveBeenCalledTimes(2 + 2 * renderer.grid.cols);
   });
 
   it('keeps a click that opens a link from the program in the terminal', async () => {

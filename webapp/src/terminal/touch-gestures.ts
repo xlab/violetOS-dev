@@ -7,7 +7,8 @@ export interface GestureHost {
   select(from: Cell, to: Cell): void;
   /** A finger landed; what it does is not known yet. */
   press(x: number, y: number): void;
-  tap(): void;
+  /** `stopped`: it landed on a screen that was still gliding, and may have been meant only to stop that. */
+  tap(stopped: boolean): void;
   menu(x: number, y: number): void;
 }
 
@@ -28,6 +29,7 @@ export function bindGestures(el: HTMLElement, host: GestureHost): () => void {
   let twoSince = 0;
   let press: ReturnType<typeof setTimeout> | undefined;
   let glide = 0;
+  let stopped = false;
 
   const cell = (x: number, y: number): Cell | null => {
     const geometry = host.geometry();
@@ -49,6 +51,7 @@ export function bindGestures(el: HTMLElement, host: GestureHost): () => void {
   const stop = () => {
     clearTimeout(press);
     cancelAnimationFrame(glide);
+    glide = 0;
   };
 
   // The terminal's own pointer handling is for mice: it would select while the finger scrolls.
@@ -58,6 +61,7 @@ export function bindGestures(el: HTMLElement, host: GestureHost): () => void {
     }, {signal, capture: true});
 
   el.addEventListener('touchstart', event => {
+    stopped = glide !== 0;
     stop();
     if (event.touches.length !== 1) {
       start = null;
@@ -109,11 +113,11 @@ export function bindGestures(el: HTMLElement, host: GestureHost): () => void {
     start = null;
     event.preventDefault();
     if (anchor) return;
-    if (!moved) return host.tap();
+    if (!moved) return host.tap(stopped);
     let step = speed * 16;
     const go = () => {
       step *= 0.94;
-      if (Math.abs(step) < 0.6) return;
+      if (Math.abs(step) < 0.6) return void (glide = 0);
       scroll(step);
       glide = requestAnimationFrame(go);
     };

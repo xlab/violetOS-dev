@@ -76,6 +76,8 @@ export interface Renderer {
   geometry(): Geometry | null;
   /** The rows on the screen now. */
   lines(): Promise<string[]>;
+  /** At least their text, and rows that the terminal made of one line are one line again. Null: it cannot say now. */
+  unwrapped(): Promise<string | null>;
   selection(): Promise<string>;
   selectAll(): void;
   /** Whole words from one cell to another. Not on the fallback. */

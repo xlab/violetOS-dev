@@ -101,6 +101,10 @@ export async function mountWraith(
       return {left, top, cols, rows, cellWidth: width / cols, cellHeight: height / rows};
     },
     lines: async () => (await term.readText()).split('\n').map(line => line.replace(/\r$/, '')),
+    async unwrapped() {
+      // Only its text of everything tells, and to read that ends a selection.
+      return (await term.getText(true)) ? null : term.readText({scope: 'all'});
+    },
     selection: () => term.getText(true).catch(() => ''),
     selectAll: () => attempt(() => term.selectAll()),
     selectWords: (from, to) => attempt(() => term.selectWords(from, to)),

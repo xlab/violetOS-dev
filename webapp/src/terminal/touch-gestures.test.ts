@@ -35,7 +35,34 @@ describe('fingers on a terminal', () => {
     expect(host.tap).not.toHaveBeenCalled();
     touch('touchmove', [[58, 54]]);
     touch('touchend', []);
-    expect(host.tap).toHaveBeenCalledOnce();
+    expect(host.tap).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it('tells a finger that stops the scrolling from a tap', () => {
+    const tap = () => {
+      touch('touchstart', [[55, 50]]);
+      touch('touchend', []);
+    };
+    const flick = () => {
+      touch('touchstart', [[55, 150]]);
+      vi.advanceTimersByTime(16);
+      touch('touchmove', [[55, 50]]);
+      touch('touchend', []);
+    };
+    flick();
+    vi.advanceTimersByTime(50);
+    tap();
+    expect(host.tap).toHaveBeenLastCalledWith(true);
+    const scrolled = host.scroll.mock.calls.length;
+    vi.advanceTimersByTime(1000);
+    expect(host.scroll).toHaveBeenCalledTimes(scrolled);
+    tap();
+    expect(host.tap).toHaveBeenLastCalledWith(false);
+
+    flick();
+    vi.advanceTimersByTime(10_000);
+    tap();
+    expect(host.tap).toHaveBeenLastCalledWith(false);
   });
 
   it('takes a scroll, a long press and two fingers for no tap', () => {

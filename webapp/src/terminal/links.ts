@@ -33,11 +33,12 @@ function trimUrl(raw: string): string {
   }
 }
 
-/** The address to open, or null for anything but http, https and mailto. */
+/** The address to open, or null for anything but http, https and mailto. A name before the host would look like the host. */
 export function safeUrl(raw: string): string | null {
   try {
     const url = new URL(/^www\./i.test(raw) ? `https://${raw}` : raw);
     if (url.protocol === 'mailto:') return url.pathname.includes('@') ? url.href : null;
+    if (url.username || url.password) return null;
     const web = url.protocol === 'http:' || url.protocol === 'https:';
     return web && (url.hostname.includes('.') || url.hostname === 'localhost') ? url.href : null;
   } catch {
@@ -91,14 +92,26 @@ function cells(text: string): number {
   return count;
 }
 
-/** The addresses on a screen; `lines` are its rows, `cols` its width. */
-export function findLinks(lines: readonly string[], cols: number): Link[] {
+/** More likely a line of its own than the rest of an address: several words, a prompt or the next address. */
+const OWN_LINE = /\s|[$#%>]$|^(?:https?:\/\/|www\.)/i;
+
+/** Whether a link that findLinks() found without `unwrapped` may be too long. */
+export function mayEndSooner({spans}: Link, lines: readonly string[]): boolean {
+  return spans.slice(1).some(({row}) => OWN_LINE.test(lines[row]));
+}
+
+/**
+ * The addresses on a screen; `lines` are its rows, `cols` its width. A full row may go on in the next one or end there.
+ * `unwrapped` is the terminal's text without the line ends that only its width makes. It decides about the rows that
+ * look like lines of their own. The others go on with the address: some programs break long lines themselves.
+ */
+export function findLinks(lines: readonly string[], cols: number, unwrapped: string | null = null): Link[] {
+  const goesOn = (row: number) => unwrapped === null || !OWN_LINE.test(lines[row]) || unwrapped.includes(lines[row - 1] + lines[row]);
   const links: Link[] = [];
   for (let row = 0; row < lines.length; ) {
-    // A full row may go on in the next one.
     const group = [{row, start: 0, width: cells(lines[row])}];
     let text = lines[row++];
-    while (group.at(-1)!.width >= cols && lines[row] && !/^\s/.test(lines[row])) {
+    while (group.at(-1)!.width >= cols && lines[row] && !/^\s/.test(lines[row]) && goesOn(row)) {
       const {start, width} = group.at(-1)!;
       group.push({row, start: start + width, width: cells(lines[row])});
       text += lines[row++];
@@ -124,15 +137,18 @@ export function findLinks(lines: readonly string[], cols: number): Link[] {
 
 /**
  * All cells of a link whose address a program hides behind a label (OSC 8): in the row of `cell`, and in
- * the rows next to it while they have some. The terminal only knows the address of one cell.
+ * the rows next to it while they have some. The terminal only knows the address of one cell, so this asks it often:
+ * no longer than `wanted`.
  */
 export async function labelSpans(
   addressAt: (cell: Cell) => Promise<string>,
   {cols, rows}: Grid,
   cell: Cell,
   address: string,
+  wanted: () => boolean,
 ): Promise<LinkSpan[]> {
   const inRow = async (row: number): Promise<LinkSpan[]> => {
+    if (!wanted()) return [];
     const addresses = await Promise.all(Array.from({length: cols}, (_, x) => addressAt({x, y: row})));
     const spans: LinkSpan[] = [];
     for (const [col, other] of addresses.entries()) {

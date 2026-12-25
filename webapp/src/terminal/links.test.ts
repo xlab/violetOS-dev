@@ -1,5 +1,5 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {findLinks, labelSpans, linkAt, openLink, safeUrl} from './links';
+import {findLinks, labelSpans, linkAt, mayEndSooner, openLink, safeUrl} from './links';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -28,6 +28,21 @@ describe('links', () => {
     expect(findLinks(['see http://a.dev', 'b'], 20)[0].url).toBe('http://a.dev/');
   });
 
+  it('ends an address at the edge when the terminal says that the next row is a line of its own', () => {
+    const address = 'https://violet.dev/o';
+    const urls = (next: string, unwrapped?: string | null) => findLinks([address, next], 20, unwrapped).map(link => link.url);
+    for (const next of ['next line', 'violet:~$', 'www.example.com']) {
+      expect(urls(next, `${address}\n${next}`)[0]).toBe(address);
+      expect(urls(next, `${address}${next}`)[0]).not.toBe(address);
+      expect(urls(next)).toEqual(urls(next, `${address}${next}`));
+      expect(mayEndSooner(findLinks([address, next], 20)[0], [address, next])).toBe(true);
+    }
+    // A program that breaks its lines itself.
+    expect(urls('s?a=1', `${address}\ns?a=1`)).toEqual(['https://violet.dev/os?a=1']);
+    expect(mayEndSooner(findLinks([address, 's?a=1'], 20)[0], [address, 's?a=1'])).toBe(false);
+    expect(mayEndSooner(findLinks(['see http://a.dev x y', 'next line'], 20)[0], ['', 'next line'])).toBe(false);
+  });
+
   it('counts cells, not characters', () => {
     const [emoji] = findLinks(['📱 é 電話 https://a.dev/x'], 80);
     expect(emoji.spans).toEqual([{row: 0, from: 10, to: 24}]);
@@ -40,6 +55,7 @@ describe('links', () => {
     expect(safeUrl('mailto:a@b.dev?subject=Hi')).toBe('mailto:a@b.dev?subject=Hi');
     for (const bad of ['', 'javascript:alert(1)', 'mailto:nobody', 'file:///etc/passwd', 'data:text/html,x', 'https://word', 'nothing'])
       expect(safeUrl(bad)).toBeNull();
+    for (const elsewhere of ['https://bank.dev@evil.dev/', 'https://:word@evil.dev/']) expect(safeUrl(elsewhere)).toBeNull();
   });
 
   it('takes the address a program gives as it is', () => {
@@ -48,8 +64,8 @@ describe('links', () => {
 
   it('finds all of a label from any of its cells', async () => {
     const screen = ['  aaaa  b ', '      aaaa', 'aa  a  bbb', '          ', 'aaa       '];
-    const spans = (x: number, y: number) =>
-      labelSpans(async cell => screen[cell.y][cell.x].trim(), {cols: 10, rows: screen.length}, {x, y}, screen[y][x]);
+    const spans = (x: number, y: number, wanted = () => true) =>
+      labelSpans(async cell => screen[cell.y][cell.x].trim(), {cols: 10, rows: screen.length}, {x, y}, screen[y][x], wanted);
     const label = [
       {row: 0, from: 2, to: 5},
       {row: 1, from: 6, to: 9},
@@ -59,6 +75,7 @@ describe('links', () => {
     expect(await spans(3, 0)).toEqual(label);
     expect(await spans(0, 2)).toEqual(label);
     expect(await spans(8, 0)).toEqual([{row: 0, from: 8, to: 8}]);
+    expect(await spans(3, 0, () => false)).toEqual([]);
   });
 
   it('closes the tab of a mail program when it stayed empty', () => {

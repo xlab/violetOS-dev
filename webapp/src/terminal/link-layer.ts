@@ -1,4 +1,4 @@
-import {findLinks, labelSpans, linkAt, openLink, safeUrl, type Link} from './links';
+import {findLinks, labelSpans, linkAt, mayEndSooner, openLink, safeUrl, type Link} from './links';
 import type {Cell, Renderer} from './renderer';
 import {IS_MAC, opensLinks} from './shortcuts';
 
@@ -11,12 +11,16 @@ export class LinkLayer {
   private readonly tip = document.createElement('div');
   private readonly off = new AbortController();
   private pointer: {x: number; y: number} | null = null;
-  /** The cell the terminal was last asked about, while the key is held over it. */
-  private asked: Cell | null = null;
+  /** The cell under the pointer while the key is held. */
+  private at: Cell | null = null;
   /** The link shown. */
   private hovered: Link | null = null;
+  /** The terminal is asked what is at `at`, and has to be asked again. */
+  private looking = false;
+  private stale = false;
   /** What the last finger landed on; no `url` until the terminal answers. */
   private pressed: {url?: string | null} = {};
+  private late?: ReturnType<typeof setTimeout>;
 
   constructor(
     private readonly surface: HTMLElement,
@@ -66,6 +70,8 @@ export class LinkLayer {
     window.addEventListener('keydown', onKey, {signal});
     window.addEventListener('keyup', onKey, {signal});
     window.addEventListener('blur', () => this.arm(false), {signal});
+    // A tap that still waits has lost to the next one, wherever that is.
+    window.addEventListener('pointerdown', () => clearTimeout(this.late), {signal, capture: true});
   }
 
   /** A finger landed: asks what is under it now, so that tap() knows. */
@@ -85,22 +91,32 @@ export class LinkLayer {
   tap(otherwise: () => void): void {
     const {pressed} = this;
     const act = () => (pressed.url ? openLink(pressed.url) : otherwise());
-    if (pressed.url === undefined) setTimeout(act, LATE_MS);
+    if (pressed.url === undefined) this.late = setTimeout(act, LATE_MS);
     else act();
+  }
+
+  /** The screen changed: another link may be under the pointer now. */
+  changed(): void {
+    if (this.at) void this.look();
   }
 
   dispose(): void {
     this.off.abort();
+    clearTimeout(this.late);
+    this.at = null;
     this.el.remove();
   }
 
   private arm(on: boolean): void {
-    if (on) void this.hover();
-    else if (this.asked) this.clear();
+    const cell = on && this.pointer ? this.cellAt(this.pointer.x, this.pointer.y) : null;
+    if (cell?.x === this.at?.x && cell?.y === this.at?.y) return;
+    this.at = cell;
+    if (cell && this.hovered && linkAt([this.hovered], cell.x, cell.y)) return;
+    this.hide();
+    void this.look();
   }
 
-  private clear(): void {
-    this.asked = null;
+  private hide(): void {
     this.hovered = null;
     this.surface.classList.remove('is-over-link');
     this.el.replaceChildren();
@@ -114,29 +130,42 @@ export class LinkLayer {
     return cell.x >= 0 && cell.x < cols && cell.y >= 0 && cell.y < rows ? cell : null;
   }
 
-  /** The link at a cell. `spans` asks the terminal for the rest of a label. */
-  private async find(cell: Cell | null): Promise<{url: string; spans: () => Promise<Link['spans']>} | null> {
+  /** The link at a cell. `spans` asks the terminal for the rest of a label, while `wanted` says that somebody waits for it. */
+  private async find(cell: Cell | null): Promise<{url: string; spans: (wanted: () => boolean) => Promise<Link['spans']>} | null> {
     const renderer = this.renderer();
     if (!renderer || !cell) return null;
     // A terminal that breaks or closes meanwhile has no links.
     const addressAt = (at: Cell) => renderer.hyperlink(at).catch(() => '');
     const [hidden, lines] = await Promise.all([addressAt(cell), renderer.lines().catch((): string[] => [])]);
     const url = safeUrl(hidden);
-    if (url) return {url, spans: () => labelSpans(addressAt, renderer.grid, cell, hidden)};
-    const written = linkAt(findLinks(lines, renderer.grid.cols), cell.x, cell.y);
-    return written ? {url: written.url, spans: async () => written.spans} : null;
+    const {grid} = renderer;
+    if (url) return {url, spans: wanted => labelSpans(addressAt, grid, cell, hidden, wanted)};
+    let written = linkAt(findLinks(lines, grid.cols), cell.x, cell.y);
+    if (written && mayEndSooner(written, lines)) {
+      const unwrapped = await renderer.unwrapped().catch(() => null);
+      written = linkAt(findLinks(lines, grid.cols, unwrapped), cell.x, cell.y);
+    }
+    if (!written) return null;
+    const {spans} = written;
+    return {url: written.url, spans: async () => spans};
   }
 
-  private async hover(): Promise<void> {
-    const cell = this.pointer && this.cellAt(this.pointer.x, this.pointer.y);
-    if (cell && cell.x === this.asked?.x && cell.y === this.asked.y) return;
-    if (cell && this.hovered && linkAt([this.hovered], cell.x, cell.y)) return;
-    this.clear();
-    this.asked = cell;
-    const link = await this.find(cell);
-    const spans = await link?.spans();
-    // The pointer went on, or the key was let go, while the terminal was asked.
-    if (link && spans?.length && this.asked === cell) this.show({url: link.url, spans});
+  /** Asks the terminal what is under the pointer, one time after the other, until that does not change meanwhile. */
+  private async look(): Promise<void> {
+    this.stale = true;
+    if (this.looking) return;
+    this.looking = true;
+    while (this.at && this.stale) {
+      this.stale = false;
+      const cell = this.at;
+      const here = () => this.at === cell;
+      const link = await this.find(cell);
+      const spans = await link?.spans(here);
+      if (!here()) this.stale = true;
+      else if (link && spans?.length) this.show({url: link.url, spans});
+      else this.hide();
+    }
+    this.looking = false;
   }
 
   private show(link: Link): void {

@@ -1,7 +1,7 @@
 import {LinkLayer} from './link-layer';
 import type {Grid} from './pane-session';
 import type {BarKey, FindResult, Look, Modifiers, Renderer, RendererEvents} from './renderer';
-import {paneAction, type PaneAction} from './shortcuts';
+import {IS_MAC, paneAction, type PaneAction} from './shortcuts';
 import {unfocused} from './themes';
 import {bindGestures} from './touch-gestures';
 import type {TouchModifiers} from './touch-modifiers';
@@ -56,6 +56,14 @@ export class TerminalView {
       event.preventDefault();
       host.onMenu(event.clientX, event.clientY);
     });
+    // On a Mac a click with Ctrl is a right click. The terminal would take it for the start of a selection.
+    for (const type of ['pointerdown', 'mousedown'] as const)
+      this.el.addEventListener(type, event => {
+        if (!IS_MAC || event.button !== 0 || !event.ctrlKey) return;
+        event.preventDefault();
+        event.stopPropagation();
+        this.focus();
+      }, {capture: true});
     // A browser takes the focus away from the input again when the press lands on a canvas or the rim.
     this.el.addEventListener('mousedown', event => {
       event.preventDefault();
@@ -69,7 +77,7 @@ export class TerminalView {
         this.selected = true;
       },
       press: (x, y) => this.links.press(x, y),
-      tap: () => this.tap(),
+      tap: stopped => this.tap(stopped),
       menu: (x, y) => host.onMenu(x, y),
     });
     this.ready = this.mount(hasWebGpu());
@@ -146,13 +154,14 @@ export class TerminalView {
     return false;
   }
 
-  private tap(): void {
+  private tap(stopped: boolean): void {
     if (this.selected) {
       this.selected = false;
       this.renderer?.clearSelection();
       return;
     }
-    this.links.tap(() => this.focus());
+    if (stopped) this.focus();
+    else this.links.tap(() => this.focus());
   }
 
   /** Settles when the renderer has read the data, drawn or not. */
@@ -178,6 +187,7 @@ export class TerminalView {
           })
           .then(read);
       await Promise.all(this.written.splice(0).map(write));
+      this.links.changed();
     }
     this.writing = false;
   }

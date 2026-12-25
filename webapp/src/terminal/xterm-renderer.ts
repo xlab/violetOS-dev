@@ -84,6 +84,8 @@ export async function mountXterm(host: HTMLElement, look: Look, events: Renderer
     scrollback: SCROLLBACK,
     theme: xtermTheme(look.theme),
     cursorBlink: true,
+    // It does on a Mac, and the word stays selected behind the menu.
+    rightClickSelectsWord: false,
     // LinkLayer opens them, for both renderers.
     linkHandler: {activate() {}},
   });
@@ -131,6 +133,11 @@ export async function mountXterm(host: HTMLElement, look: Look, events: Renderer
     // Opened while hidden: it knows the size of a cell only now.
     if (!fitted) fit();
   });
+  /** On the screen now. */
+  const rows = () => {
+    const {active} = term.buffer;
+    return Array.from({length: term.rows}, (_, row) => active.getLine(active.viewportY + row));
+  };
 
   return {
     input,
@@ -152,10 +159,8 @@ export async function mountXterm(host: HTMLElement, look: Look, events: Renderer
     paste: text => term.paste(text),
     scroll: rows => term.scrollLines(rows),
     scrollToEnd: () => term.scrollToBottom(),
-    async lines() {
-      const {viewportY} = term.buffer.active;
-      return Array.from({length: term.rows}, (_, row) => term.buffer.active.getLine(viewportY + row)?.translateToString(true) ?? '');
-    },
+    lines: async () => rows().map(line => line?.translateToString(true) ?? ''),
+    unwrapped: async () => rows().map(line => (line?.isWrapped ? '' : '\n') + (line?.translateToString(true) ?? '')).join(''),
     selection: async () => term.getSelection(),
     selectAll: () => term.selectAll(),
     clearSelection: () => term.clearSelection(),
