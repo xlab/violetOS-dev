@@ -1,6 +1,6 @@
 //! The connection to the page: one TCP stream to `shell.violet`, which the
-//! phone's network hands to the page by name. It carries every pane. A shell
-//! that a program started has none, and dials for each request.
+//! phone's network hands to the page by name. It carries every pane. What a
+//! shell asks the page for goes over a connection of its own.
 
 use crate::frame::{self, Decoder, Frame};
 use crate::job::Job;
@@ -21,8 +21,8 @@ const PING_EVERY: Duration = Duration::from_secs(2);
 const LOOK_AGAIN: Duration = Duration::from_millis(4);
 const LOOK_AGAIN_IDLE: Duration = Duration::from_millis(30);
 const IDLE_AFTER: Duration = Duration::from_secs(2);
-/// How long the page may take to answer a request.
-const ANSWERING: Duration = Duration::from_secs(5);
+/// How long the page may take to answer a request. Before it says that an app did not open, it waits 15 s for the phone.
+const ANSWERING: Duration = Duration::from_secs(20);
 
 pub fn dial() -> io::Result<TcpStream> {
     let host = if phone::is_phone() { "shell.violet" } else { "127.0.0.1" };
@@ -493,7 +493,7 @@ pub mod tests {
     }
 
     #[test]
-    fn one_request_without_a_shell() {
+    fn one_request() {
         // Longer than one read.
         let request = format!("open https://example.com/{}", "a".repeat(3000));
         for (answer, result) in [(Some("ok"), Ok("ok")), (Some("no"), Ok("no")), (None, Err("the page does not answer"))] {

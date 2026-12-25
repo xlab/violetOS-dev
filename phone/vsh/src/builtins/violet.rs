@@ -1,7 +1,7 @@
 //! Commands about this phone: its runtime answers, or the page around it.
 
 use super::{Builtin, Call, unknown, usage};
-use crate::frame::{HOSTREQ, MAX_PAYLOAD};
+use crate::frame::MAX_PAYLOAD;
 use crate::link;
 use crate::phone;
 use std::io::{self, Write};
@@ -28,15 +28,6 @@ fn ask_phone(call: &mut Call, line: &str) -> io::Result<i32> {
 
 /// The phone lets only the app in front do some things. The page around it can ask for them.
 fn ask_host(call: &mut Call, request: &str) -> io::Result<i32> {
-    if request.len() > MAX_PAYLOAD {
-        return Err(usage("the address is too long"));
-    }
-    let tty = &call.shell.tty;
-    // A shell that a program started is in no pane.
-    if tty.pane() != 0 {
-        tty.outbox().send(HOSTREQ, tty.pane(), request.as_bytes());
-        return Ok(0);
-    }
     match link::ask(link::dial()?, request, &call.io.job)?.as_str() {
         "ok" => Ok(0),
         refusal => Err(io::Error::other(refusal)),
@@ -44,12 +35,19 @@ fn ask_host(call: &mut Call, request: &str) -> io::Result<i32> {
 }
 
 fn open(call: &mut Call) -> io::Result<i32> {
-    let [what] = call.args else { return Err(usage("needs an app's name, or an address; ls /apps shows the apps")) };
+    let request = to_open(call.args)?;
+    ask_host(call, &request)
+}
+
+/// The request for an app or an address.
+pub fn to_open(args: &[String]) -> io::Result<String> {
+    let [what] = args else { return Err(usage("needs an app's name, or an address; ls /apps shows the apps")) };
     let is_address = what.split_once("://").is_some_and(|(scheme, _)| matches!(scheme.to_lowercase().as_str(), "http" | "https"));
     if !is_address && !std::path::Path::new("/apps").join(what).exists() {
         return Err(usage(&format!("no app {what}; ls /apps shows them, and an address begins with https:// or http://")));
     }
-    ask_host(call, &format!("open {what}"))
+    let request = format!("open {what}");
+    if request.len() > MAX_PAYLOAD { Err(usage("the address is too long")) } else { Ok(request) }
 }
 
 fn free(call: &mut Call) -> io::Result<i32> {

@@ -20,8 +20,8 @@ shell are in `host-services.md` and `phone-controller.md`.
 - With an image that has pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`, Linux's ioctls for them), a program that is started in a pane gets a
   real terminal: section 8.4. Without them, as in the image that this text was written for, it gets pipes.
 - `PATH` is `/apps/vsh:/bin`, so `bash` is GNU bash, a program of `phone/tools`. `/bin/bash`, `/bin/sh` and the panes are this shell.
-- `/apps/vsh/xdg-open` is a script of this shell, `open "$@"`, for programs that have a web page to show. Its shell has no pane, so it calls the page
-  with one request of its own (section 8.3).
+- `/apps/vsh/xdg-open` is a script of this shell, `open "$@"`, for programs that have a web page to show. It asks the page as a pane does
+  (section 8.3).
 
 ## 0. The design in one page
 
@@ -447,14 +447,13 @@ A length over 4096 is a protocol error: close the connection. Unknown types are 
 | 0x08 | EXIT | phone | i32 status (0..255, or 128 + signal). The pane id is free after it |
 | 0x09 | PING | phone, every 2 s, pane 0 | u64 counter |
 | 0x0a | CREDIT | host | u32 bytes of DATA of this pane the terminal has drawn |
-| 0x0b | HOSTREQ | phone, pane of the asker | UTF-8 `open NAME`, `home`: what the phone refuses to a background app; the host does it with VSHM. UTF-8 `open ADDRESS`, where the address begins with `http:` or `https:`: the page opens it in a new tab |
-| 0x0b | HOSTREQ | host, pane 0, only as the answer to a request without HELLO | UTF-8 `ok`, or why not |
+| 0x0b | HOSTREQ | phone, pane 0, first frame of a connection of its own | UTF-8 `open NAME`, `home`: what the phone refuses to a background app; the host does it with VSHM. UTF-8 `open ADDRESS`, where the address begins with `http:` or `https:`: the page opens it in a new tab |
+| 0x0b | HOSTREQ | host, pane 0, the answer | UTF-8 `ok`, or why not |
 
-**A request without HELLO.** A shell that a program has started has no pane and no connection. As `/apps/vsh/xdg-open` it may use the network; as `/bin/sh` or
-`/bin/bash` it may not, and `open` and `home` say `Permission denied`. It dials the same name, sends one
-HOSTREQ for pane 0 as its first frame, and waits up to 5 s for the answer. The host answers and ends the connection; all that comes after the request
-is skipped. The connection of the panes stays as it is. The exit status is 0 for `ok`, else 1, with the reason on stderr. A pane gets no answer: its request is on
-the way when the command ends, and a refusal is only in the page's log.
+**Requests.** For each `open` and `home` the shell dials the same name once more, sends one HOSTREQ instead of HELLO, and waits up to 20 s for the
+answer: for an app the host itself waits up to 15 s for the phone. The host answers and ends the connection; all that comes after the request is skipped. The
+connection of the panes stays as it is. The exit status is 0 for `ok`, else 1, with the reason on stderr. A shell that a program has started asks the same way: as
+`/apps/vsh/xdg-open` it may use the network; as `/bin/sh` or `/bin/bash` it may not, and `open` and `home` say `Permission denied`.
 
 **Addresses.** The host takes only http and https, no name or password in front of the host, and what fits into the frame (4091 bytes). `ok` means that the page has
 opened a tab or shows a note with the address and a link: a browser lets a page open a tab only within a few seconds after a click or a key, and one tab for each. The page
@@ -587,9 +586,10 @@ Do this once at boot if panes are open by default, else at the first pane. Never
 
 ```js
 export class ShellEndpoint {                       // one per NET2 connection to shell.violet:7681
-  constructor() { this.inbound = []; this.ended = false; this.panes = new Map(); this.next = 1; this.buf = new Uint8Array(0); this.ready = false; }
+  constructor() { this.inbound = []; this.ended = false; this.panes = new Map(); this.next = 1; this.buf = new Uint8Array(0); this.ready = this.asked = false; }
   // --- relay side: write(u8, off, len) -> bytes taken; inbound = Uint8Array[] waiting for the RX ring; end() on half-close
   write(u8, off, len) {
+    if (this.ended) return len;
     const b = new Uint8Array(this.buf.length + len); b.set(this.buf); b.set(u8.subarray(off, off + len), this.buf.length);
     let at = 0; const v = new DataView(b.buffer);
     while (b.length - at >= 8) {
@@ -606,7 +606,10 @@ export class ShellEndpoint {                       // one per NET2 connection to
     const f = new Uint8Array(8 + payload.length), v = new DataView(f.buffer);
     f[0] = type; v.setUint16(2, pane, true); v.setUint32(4, payload.length, true); f.set(payload, 8); this.inbound.push(f);
   }
+  async answer(request) { this.asked = true; this.send(0x0b, 0, new TextEncoder().encode(await this.onHostRequest(new TextDecoder().decode(request)))); this.close(); }
   frame(type, pane, d) {
+    if (this.asked) return;                        // one request, and nothing after it
+    if (type === 0x0b && !this.ready) return void this.answer(d);
     const v = new DataView(d.buffer), p = this.panes.get(pane);
     if (type === 1) {
       if (d.length < 12 || v.getUint32(0, true) !== 0x31485356 || v.getUint16(4, true) !== 1) return this.close();
@@ -618,7 +621,6 @@ export class ShellEndpoint {                       // one per NET2 connection to
       p.onData(d, () => { p.pending--; p.owed += d.length; if (p.owed >= 16384 || p.pending === 0) this.credit(pane, p); });
     }
     else if (type === 8 && p) { this.panes.delete(pane); p.onExit(v.getInt32(0, true)); }
-    else if (type === 0x0b) this.onHostRequest?.(new TextDecoder().decode(d));
   }
   credit(id, p) { const c = new Uint8Array(4); new DataView(c.buffer).setUint32(0, p.owed, true); p.owed = 0; this.send(0x0a, id, c); }
   // --- terminal side
@@ -636,7 +638,7 @@ export class ShellEndpoint {                       // one per NET2 connection to
   }
 }
 ```
-The class was run in Node against hand-made frames (split header, 24 KiB of DATA fully credited, EXIT, oversize frame refused).
+The class was run in Node against hand-made frames (split header, 24 KiB of DATA fully credited, EXIT, oversize frame refused, a request answered).
 
 Relay glue: in `takeCommand` for CONNECT with name `shell.violet` and port 7681 use `conn[s] = new ShellEndpoint()`; in `pump` move `inbound` into the RX ring
 (keep the rest of a chunk that does not fit), and report PEER_CLOSED when `ended` and `inbound` is empty. Run a relay pass at once after any

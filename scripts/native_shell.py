@@ -1,6 +1,6 @@
 """The host's end of the phone's shell: frames over one TCP connection that
 /apps/vsh opens (docs/specs/shell.md 8.3)."""
-import itertools, queue, socket, struct, threading, time
+import itertools, socket, struct, threading, time
 
 HELLO, OPEN, OPENED, DATA, RESIZE, SIGNAL, CLOSE, EXIT, PING, CREDIT, HOSTREQ = range(1, 12)
 MAGIC = 0x3148_5356
@@ -63,7 +63,7 @@ def frames(connection):
 
 
 class Shell:
-    """Listens on 127.0.0.1:port. One phone at a time: a new connection replaces the old.
+    """Listens on 127.0.0.1:port. One phone at a time: a new connection that says HELLO replaces the old.
     `host_request` is given what a shell asks for, and returns the answer: "ok", or why not."""
 
     def __init__(self, port, note, host_request):
@@ -73,11 +73,9 @@ class Shell:
         self.panes, self.next = {}, 1
         self.connection = None
         self.lock = threading.Lock()
-        self.requests = queue.Queue()
         self.listener = socket.create_server(("127.0.0.1", port))
         self.port = self.listener.getsockname()[1]
         threading.Thread(target=self.accept, daemon=True).start()
-        threading.Thread(target=self.serve_requests, daemon=True).start()
 
     def accept(self):
         while True:
@@ -88,25 +86,23 @@ class Shell:
         try:
             received = frames(connection)
             first = next(received, None)
-            if first and first[0] == HOSTREQ:
-                # A shell that a program started asks once, and has no panes.
-                connection.sendall(pack(HOSTREQ, 0, self.host_request(first[2].decode()).encode()))
+            if not first or first[0] != HELLO:
+                # Each request has a connection of its own, on which the phone waits for the answer.
+                if first and first[0] == HOSTREQ:
+                    connection.sendall(pack(HOSTREQ, 0, self.host_request(first[2].decode()).encode()))
                 return connection.shutdown(socket.SHUT_RDWR)
             if self.connection:
                 self.connection.close()
+                self.finish_all()
             self.connection = connection
-            for frame in filter(None, itertools.chain([first], received)):
+            for frame in itertools.chain([first], received):
                 self.frame(*frame)
         except (OSError, ValueError, struct.error) as error:
             self.note(f"shell: {error}")
-        self.connected.clear()
-        self.note("shell: the phone hung up")
-        for pane in list(self.panes.values()):
-            self.finish(pane, -1)
-
-    def serve_requests(self):
-        while True:
-            self.host_request(self.requests.get())
+        if connection is self.connection:
+            self.connected.clear()
+            self.note("shell: the phone hung up")
+            self.finish_all()
 
     def frame(self, kind, number, payload):
         pane = self.panes.get(number)
@@ -119,8 +115,6 @@ class Shell:
             self.connected.set()
         elif kind == PING:
             self.pings = struct.unpack("<Q", payload)[0]
-        elif kind == HOSTREQ:
-            self.requests.put(payload.decode())
         elif pane and kind == DATA:
             with pane.changed:
                 pane.output += payload
@@ -130,6 +124,10 @@ class Shell:
             self.finish(pane, -struct.unpack("<I", payload)[0])
         elif pane and kind == EXIT:
             self.finish(pane, struct.unpack("<i", payload)[0])
+
+    def finish_all(self):
+        for pane in list(self.panes.values()):
+            self.finish(pane, -1)
 
     def finish(self, pane, status):
         del self.panes[pane.number]

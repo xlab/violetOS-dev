@@ -214,6 +214,7 @@ class Link {
   }
 
   receive(bytes: Uint8Array): void {
+    if (this.#over) return;
     this.#heard = true;
     const all = new Uint8Array(this.#held.length + bytes.length);
     all.set(this.#held);
@@ -290,14 +291,11 @@ class Link {
         this.#panes.delete(id);
         const status = number(payload) | 0;
         pane?.end(status, status > 128 ? `Ended by signal ${status - 128}.` : `Ended with status ${status}.`);
-        break;
       }
-      case HOSTREQ:
-        void this.#events.hostRequest(new TextDecoder().decode(payload));
     }
   }
 
-  /** A shell that a program started has no panes: it calls with one request, and waits for the answer. */
+  /** Each request has a connection of its own, on which the phone waits for the answer. */
   async #answer(request: Uint8Array): Promise<void> {
     this.#asked = true;
     const answer = await this.#events.hostRequest(new TextDecoder().decode(request));

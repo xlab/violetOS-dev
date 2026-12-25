@@ -139,14 +139,6 @@ impl Tty {
         (state.cols, state.rows)
     }
 
-    pub fn pane(&self) -> u16 {
-        self.pane
-    }
-
-    pub fn outbox(&self) -> &Outbox {
-        &self.outbox
-    }
-
     /// Whoever waits here looks again at what it waits for.
     pub fn wake(&self) {
         let _state = self.lock();
