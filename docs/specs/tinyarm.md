@@ -357,7 +357,7 @@ wasm32-wasi with threads. Memory is imported and shared: initial 512 pages (32 M
   on Chrome, where regions with equal code count once: V8 shares their machine code. Regions on Chrome are smaller and optimized
   before their first use. Every region costs the browser's process a few memory mappings, also after it was replaced, until V8
   collects garbage. Android allows 65,530 of them and ends a page that needs more. v1.7.10 reached that after minutes of heavy work
-  on eight cores; since v1.7.11 the emulator has V8 collect in time, and stays near 30,000.
+  on eight cores; since v1.7.11 the emulator has V8 collect in time, and stays below 40,000.
 - N comes from `parseSmpCount(args)` only (tinyarm-worker.js:116-127, 223, 267). With `cpus: 4` in the config but no `-smp 4` in args, spawn returns -1.
   TODO: pass `-smp 4`, or have the worker read `cpus`.
 - `args` for the config: `["-smp", "4", "--config", "/pack/config"]` (the default config path is /pack/config, main.zig).
