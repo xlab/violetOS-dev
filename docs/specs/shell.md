@@ -450,7 +450,8 @@ A length over 4096 is a protocol error: close the connection. Unknown types are 
 | 0x0b | HOSTREQ | phone, pane of the asker | UTF-8 `open NAME`, `home`: what the phone refuses to a background app; the host does it with VSHM. UTF-8 `open ADDRESS`, where the address begins with `http:` or `https:`: the page opens it in a new tab |
 | 0x0b | HOSTREQ | host, pane 0, only as the answer to a request without HELLO | UTF-8 `ok`, or why not |
 
-**A request without HELLO.** A shell that a program has started (`xdg-open`, `/bin/sh -c home`) has no pane and no connection. It dials the same name, sends one
+**A request without HELLO.** A shell that a program has started has no pane and no connection. As `/apps/vsh/xdg-open` it may use the network; as `/bin/sh` or
+`/bin/bash` it may not, and `open` and `home` say `Permission denied`. It dials the same name, sends one
 HOSTREQ for pane 0 as its first frame, and waits up to 5 s for the answer. The host answers and ends the connection; all that comes after the request
 is skipped. The connection of the panes stays as it is. The exit status is 0 for `ok`, else 1, with the reason on stderr. A pane gets no answer: its request is on
 the way when the command ends, and a refusal is only in the page's log.

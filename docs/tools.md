@@ -83,7 +83,7 @@ The archive may grow to 96 MB. Every visitor downloads all of it, so the size wi
 - **Web pages**: `xdg-open https://...` opens the address in a new tab of the visitor's browser, and a pane has `BROWSER=xdg-open`. A browser allows
   that only within a few seconds after a key or a click. Later, or for a second address, a note over the page shows where it leads, with a link to open it. Status 0
   means that the tab or the note is there, 1 that the page refused: it takes only http and https, and no address with a name or a password in it. In the shell
-  `open` does the same. `open` and `home` in a shell that Python started (`os.system`) say `Permission denied`, as that shell has no network; `xdg-open` works there too.
+  `open` does the same. A shell that another program starts as `/bin/sh` or `/bin/bash` has no network: there `open` and `home` say `Permission denied`, and `xdg-open` works.
 - **Files**: `/data/vsh` is home and stays. `/tmp` does not. Programs run from `/apps`, `/bin` and `/tmp`, not from `/data`.
 - **Processes**: twelve for the whole phone, and VioletOS fills eleven with apps it starts in advance. These make room for
   any program that starts, and so do apps that the user has open behind the one in front: **a program may close them**, as if memory were short.
