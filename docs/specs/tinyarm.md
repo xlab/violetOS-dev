@@ -358,6 +358,10 @@ wasm32-wasi with threads. Memory is imported and shared: initial 512 pages (32 M
   before their first use. Every region costs the browser's process a few memory mappings, also after it was replaced, until V8
   collects garbage. Android allows 65,530 of them and ends a page that needs more. v1.7.10 reached that after minutes of heavy work
   on eight cores; since v1.7.11 the emulator has V8 collect in time, and stays below 40,000.
+- The apps have no GPU: games draw every pixel on the emulated CPU, and copying a finished picture to the page takes about 1 ms.
+  So a 3D game is as fast as the JIT's floats and V registers. Since v1.7.13 a picture of Arrakis takes a
+  fifth to a third less time, and fused multiply-add is compiled for Safari before 27.3 too, which has no relaxed SIMD: before,
+  the interpreter ran every FMADD and FMLA there.
 - N comes from `parseSmpCount(args)` only (tinyarm-worker.js:116-127, 223, 267). With `cpus: 4` in the config but no `-smp 4` in args, spawn returns -1.
   TODO: pass `-smp 4`, or have the worker read `cpus`.
 - `args` for the config: `["-smp", "4", "--config", "/pack/config"]` (the default config path is /pack/config, main.zig).
