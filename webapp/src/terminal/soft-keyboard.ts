@@ -27,12 +27,17 @@ export function useSoftKeyboard(enabled: boolean, typing: boolean, root: RefObje
     measure(); // the bars, while no keyboard is up
     view.addEventListener('resize', measure);
     view.addEventListener('scroll', measure);
+    // The window gets shorter for the keyboard after these events (src/app/state/viewport.ts): then less is covered. A
+    // terminal below others only moves up then, so watch what it is in as well.
+    const observer = new ResizeObserver(measure);
+    for (let part: Element | null = root.current; part; part = part.parentElement) observer.observe(part, {box: 'border-box'});
     return () => {
+      observer.disconnect();
       view.removeEventListener('resize', measure);
       view.removeEventListener('scroll', measure);
       clearTimeout(settle.current);
     };
-  }, [enabled, measure]);
+  }, [enabled, measure, root]);
 
   /** A browser that refuses the keyboard sends no event, so look once more. */
   const lookAgain = () => {
