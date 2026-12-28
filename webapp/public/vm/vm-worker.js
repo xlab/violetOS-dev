@@ -16,6 +16,9 @@ const MIN_PAGES = ((RAM_MIB + 512) * 2 ** 20) / WASM_PAGE;
 const ROOT_KEY = 0x49003000;
 const SCREEN = {addr: 0x79450000, width: 720, height: 1600, format: 'XR24', frame_addr: 0x798b500c};
 
+/** An image that can use a graphics chip has the random generator elsewhere: the driver of the chip owns that slot's page. */
+const RNG_SLOT = {before: 16, besideGpu: 9};
+
 const say = (type, fields) => postMessage({type, ...fields});
 
 self.onmessage = event => {
@@ -145,16 +148,39 @@ function sharedMemory() {
   throw new Error(`This browser cannot give the phone its ${RAM_MIB / 1024} GB of memory.`);
 }
 
-async function boot({manifestUrl, wasmUrl, words, ring, jit, maxTouchPoints, env}) {
+/** What of the machine depends on whether the image has a driver for a graphics chip, and the page a chip for it. */
+function chipDevices({gpu_slot: slot}, gpu) {
+  if (!Number.isInteger(slot)) return {rng: {slot: RNG_SLOT.before}};
+  const rng = {slot: RNG_SLOT.besideGpu};
+  if (!gpu) return {rng};
+  // events_read, events_clear, no screens, one capset; then the page's own: the picture's size and rate, which its worker keeps right.
+  const config = [...new Uint8Array(new Uint32Array([0, 0, 0, 1, SCREEN.width, SCREEN.height, 60]).buffer)];
+  // VIRGL, CONTEXT_INIT, INDIRECT_DESC. The page's worker serves its queues (docs/specs/gpu.md).
+  return {rng, host0: {device_id: 16, features: '0x10000011', queues: 2, config, slot}};
+}
+
+/** The page opens it while the image loads. Only a page that said so answers. */
+function askForGpu() {
+  return new Promise(resolve => {
+    self.onmessage = ({data}) => {
+      self.onmessage = null;
+      resolve(data.gpu === true);
+    };
+    say('gpu');
+  });
+}
+
+async function boot({manifestUrl, wasmUrl, words, ring, jit, maxTouchPoints, env, gpu: pageHasGpu}) {
   const manifest = await fetch(manifestUrl, {cache: 'no-cache'}).then(response => {
     if (!response.ok) throw new Error(`No VioletOS image at ${manifestUrl} (HTTP ${response.status}).`);
     return response.json();
   });
   const files = manifest.images.map(image => ({url: new URL(image.file, manifestUrl).href, size: image.size}));
-  const [images, module, disk] = await Promise.all([
+  const [images, module, disk, gpu] = await Promise.all([
     download(files, fraction => say('progress', {text: 'Downloading VioletOS', fraction})),
     WebAssembly.compileStreaming(fetch(wasmUrl, {cache: 'no-cache'})),
     SparseDisk.open(message => say('unkept', {message})),
+    pageHasGpu && Number.isInteger(manifest.gpu_slot) && askForGpu(),
   ]);
   say('progress', {text: 'Starting VioletOS', fraction: null});
 
@@ -170,7 +196,7 @@ async function boot({manifestUrl, wasmUrl, words, ring, jit, maxTouchPoints, env
     ],
     words: words.map(([addr, value]) => ({addr, value})),
     uarts: 1,
-    rng: {slot: 16},
+    ...chipDevices(manifest, gpu),
     drive0: {file: '/phone/disk', readonly: false, slot: 0},
     eth0: {driver: 'none', mac: '52:54:00:56:00:01', slot: 8},
     displays: [SCREEN],

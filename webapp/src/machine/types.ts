@@ -63,9 +63,35 @@ export interface UartPort {
   wake: {buffer: SharedArrayBuffer; offset: number};
 }
 
+/** What an app draws with the browser's graphics chip (docs/specs/gpu.md 6). It lies behind the phone's screen and shows
+ *  where the app leaves its own pixels transparent. */
+export interface GpuLayer {
+  /** A worker draws on it. The page only gives it its place. */
+  canvas: HTMLCanvasElement;
+  /** 8 Int32 that the worker writes: 0 rises at every change, 1 whether it shows, 2 to 5 its x, y, width and height in the
+   *  phone's pixels, 6 pictures shown. */
+  scene: SharedArrayBuffer;
+  /** The size of the canvas, in the display's pixels. */
+  fit(width: number, height: number): void;
+  /** The picture that shows now, or null when none does. */
+  read(): Promise<LayerPicture | null>;
+}
+
+/** A part of the phone's screen, and what is there. */
+export interface LayerPicture {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** R, G, B, A of `width` times `height` pixels, the top row first. */
+  data: Uint8ClampedArray;
+}
+
 export interface VmHandle {
   ram: GuestMemory;
   uart0: UartPort;
+  /** Null: this phone has no graphics chip. */
+  layer?: GpuLayer | null;
   exited: Promise<VmExit>;
   /** Stops every core and flushes the disk. Resolves once the disk is released. */
   stop(): Promise<void>;
@@ -131,7 +157,7 @@ export interface MachineState {
 /** Where to read the screen. The guest writes, the reader copies (docs/specs/phone-controller.md 2). */
 export interface FrameSource {
   buffer: SharedArrayBuffer;
-  /** Byte offset of the first pixel: B, G, R, X. */
+  /** Byte offset of the first pixel: B, G, R, A. The alpha counts only where the layer shows. */
   pixels: number;
   /** Byte offset of the dirty record. */
   record: number;
@@ -139,6 +165,7 @@ export interface FrameSource {
   height: number;
   /** Bytes per row. */
   stride: number;
+  layer?: GpuLayer | null;
 }
 
 /** 1 down, 2 move, 3 up. */

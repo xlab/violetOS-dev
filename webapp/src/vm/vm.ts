@@ -1,5 +1,6 @@
 import type {StartVm, VmExit, VmHandle} from '../machine/types';
 import {collectWithCores} from './collect';
+import {openGpu, type Gpu} from './gpu';
 import {manifestUrl} from './packs';
 
 const RING_BYTES = 64 * 1024;
@@ -10,10 +11,13 @@ const RUNNING = 1;
 /** The status TinyARM ends with when it was asked to stop. */
 const STOPPED = 78;
 const STOP_WITHIN_MS = 3000;
+/** virtio's number for a graphics chip. */
+const GPU = 16;
 
 type FromWorker =
   | {type: 'progress'; text: string; fraction: number | null}
   | {type: 'unkept'; message: string}
+  | {type: 'gpu'}
   | {type: 'core'; core: number; port: MessagePort}
   | {type: 'machine'; memory: WebAssembly.Memory; info: number}
   | {type: 'serial'; bytes: Uint8Array}
@@ -26,7 +30,8 @@ type FromCore = {type: 'cpu-error'; detail: string} | {type: 'stderr'; buffer: A
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 /** For development: `?image=NAME` boots packs/NAME, `?no-jit` interprets (slow, but
- *  tells a translator bug from any other), `?vm-env=A=1,B=2` sets TinyARM's variables. */
+ *  tells a translator bug from any other), `?vm-env=A=1,B=2` sets TinyARM's variables,
+ *  `?gpu=0` leaves the graphics chip out, `?gpu=stats` writes what it does to the console. */
 function query(name: string): string | null {
   return new URLSearchParams(location.search).get(name);
 }
@@ -39,10 +44,12 @@ export const startVm: StartVm = async options => {
   let end!: (exit: VmExit) => void;
   const exited = new Promise<VmExit>(resolve => (end = resolve));
   let over = false;
+  let opening: Promise<Gpu | null> = Promise.resolve(null);
   const finish = (exit: VmExit) => {
     over = true;
     collectWithCores();
     worker.terminate();
+    void opening.then(gpu => gpu?.close());
     end(exit);
   };
   const giveUp = () => finish({reason: 'stopped', message: ''});
@@ -59,6 +66,10 @@ export const startVm: StartVm = async options => {
             if (said.type === 'cpu-error') finish({reason: 'failed', message: `Core ${data.core} of the emulator failed: ${said.detail}`});
             else if (said.type === 'stderr') console.warn('tinyarm:', new TextDecoder().decode(said.buffer).trimEnd());
           };
+          break;
+        case 'gpu': // the image can use a graphics chip, and its download has begun
+          opening = openGpu(query('gpu') === 'stats').catch(() => null);
+          void opening.then(gpu => worker.postMessage({gpu: gpu !== null}));
           break;
         case 'machine':
           resolve(data);
@@ -99,6 +110,8 @@ export const startVm: StartVm = async options => {
     // Safari on an iPad says it is a Mac, and hides this from workers. The JIT compiles less for it.
     maxTouchPoints: navigator.maxTouchPoints,
     env: (query('vm-env') ?? '').split(',').filter(Boolean),
+    // That the page answers when it is asked for one. This worker may be newer than the page.
+    gpu: query('gpu') !== '0',
   });
 
   const ended = exited.then(({message}) => {
@@ -108,11 +121,14 @@ export const startVm: StartVm = async options => {
   const {memory, info} = await Promise.race([machine, ended]);
   const place = await Promise.race([whenRunning(memory, info, () => over), ended]);
   collectWithCores(place.buffer.byteLength);
+  const gpu = await opening;
+  if (gpu && place.gpu) gpu.start({memory, record: place.gpu, ram: {address: place.ramOffset, guest: place.ramBase, size: place.ramSize}});
   options.signal.removeEventListener('abort', giveUp);
 
   const handle: VmHandle = {
     ram: {buffer: place.buffer, offset: place.ramOffset, base: place.ramBase, size: place.ramSize},
     uart0: {ring, wake: {buffer: place.buffer, offset: place.wake}},
+    layer: place.gpu ? (gpu?.layer ?? null) : null,
     exited,
     async stop() {
       const wake = new Int32Array(place.buffer, place.wake, 1);
@@ -137,11 +153,18 @@ async function whenRunning(memory: WebAssembly.Memory, info: number, over: () =>
       const wide = new BigUint64Array(buffer, info + 16, 5);
       const [ramBase, ramSize, ramOffset, wake, stop] = [...wide].map(Number);
       if (words[0] !== INFO_MAGIC || words[1] !== 1) throw new Error('The page and its emulator do not match. Run `make tinyarm`.');
-      if (ramOffset + ramSize <= buffer.byteLength) return {buffer, ramBase, ramSize, ramOffset, wake, stop};
+      if (ramOffset + ramSize <= buffer.byteLength) return {buffer, ramBase, ramSize, ramOffset, wake, stop, gpu: gpuRecord(buffer, info)};
     }
     await sleep(10);
   }
   throw new Error('The phone stopped while it was starting.');
+}
+
+/** Where the record of the graphics chip is, if the machine has one: the only device that is left to the page. */
+function gpuRecord(buffer: SharedArrayBuffer, info: number): number | null {
+  const [count] = new Uint32Array(buffer, info + 136, 1);
+  const [record] = new BigUint64Array(buffer, info + 128, 1);
+  return count === 1 && new Uint32Array(buffer, Number(record), 1)[0] === GPU ? Number(record) : null;
 }
 
 /** Only while no VM runs: the disk is locked until its worker is gone. */

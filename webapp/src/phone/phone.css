@@ -309,9 +309,15 @@
 }
 
 .phone-picture canvas {
-  display: block;
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
+}
+
+/* What an app draws with the graphics chip: under the phone's screen, which has holes for it. */
+.phone-picture .phone-layer {
+  pointer-events: none;
 }
 
 /* Only text that an input method still works on is shown here. */

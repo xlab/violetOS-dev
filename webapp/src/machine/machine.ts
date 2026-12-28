@@ -11,6 +11,7 @@ import {
   SCREEN_HEIGHT,
   SCREEN_WIDTH,
   type FrameSource,
+  type GpuLayer,
   type GuestMemory,
   type LogStream,
   type Machine,
@@ -162,7 +163,7 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
       });
       const vm = await current.vm;
       if (current.ending) return;
-      current.frames = frameSource(vm.ram);
+      current.frames = frameSource(vm.ram, vm.layer ?? null);
       set({detail: 'Waiting for the first picture', progress: null});
       host.send({type: 'attach', session: current.session, ram: vm.ram, uart0: vm.uart0});
       host.send({type: 'battery', percent: battery});
@@ -266,7 +267,7 @@ export function createMachine(startVm: StartVm, {eraseDisk, tunnelUrl}: MachineO
   };
 }
 
-function frameSource({buffer, offset, base}: GuestMemory): FrameSource {
+function frameSource({buffer, offset, base}: GuestMemory, layer: GpuLayer | null): FrameSource {
   return {
     buffer,
     pixels: offset + FRAME - base,
@@ -274,6 +275,7 @@ function frameSource({buffer, offset, base}: GuestMemory): FrameSource {
     width: SCREEN_WIDTH,
     height: SCREEN_HEIGHT,
     stride: SCREEN_WIDTH * 4,
+    layer,
   };
 }
 
