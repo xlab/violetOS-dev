@@ -1,3 +1,4 @@
+import {collect} from '../vm/collect';
 import {openSoundRing, SOUND_FRAMES, SOUND_MUTED, SOUND_RATE, SOUND_WRITTEN} from './host/audio-feed';
 
 /** Frames of the ring kept ahead of the speaker. More after each gap in a sound (the
@@ -95,7 +96,9 @@ export class SoundPlayer {
 
 /** The worklet's own globals, which TypeScript's DOM library leaves out. */
 declare const sampleRate: number;
-declare class AudioWorkletProcessor {}
+declare class AudioWorkletProcessor {
+  readonly port: MessagePort;
+}
 declare function registerProcessor(name: string, processor: new (options: AudioWorkletNodeOptions) => AudioWorkletProcessor): void;
 
 registerProcessor(
@@ -105,6 +108,7 @@ registerProcessor(
 
     constructor({processorOptions}: AudioWorkletNodeOptions) {
       super();
+      this.port.onmessage = collect;
       this.#player = new SoundPlayer(processorOptions.ring, sampleRate);
     }
 

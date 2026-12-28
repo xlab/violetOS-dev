@@ -42,12 +42,13 @@ beforeEach(() => {
   vi.stubGlobal('navigator', {mediaDevices: {getUserMedia}});
   vi.stubGlobal(
     'AudioContext',
-    class {
+    class extends EventTarget {
       state = 'running';
       connected: string[] = [];
       destination = 'speaker';
       audioWorklet = {addModule: async () => moduleError && Promise.reject(moduleError)};
       constructor() {
+        super();
         contexts.push(this);
       }
       createMediaStreamSource() {
@@ -63,12 +64,12 @@ beforeEach(() => {
     'AudioWorkletNode',
     class {
       readonly name: string;
-      readonly #context: {connected: string[]};
-      constructor(context: {connected: string[]}, name: string) {
-        [this.#context, this.name] = [context, name];
+      readonly port = {postMessage() {}};
+      constructor(readonly context: {connected: string[]}, name: string) {
+        this.name = name;
       }
       connect(to: string) {
-        this.#context.connected.push(to);
+        this.context.connected.push(to);
       }
     },
   );

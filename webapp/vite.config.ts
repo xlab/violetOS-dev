@@ -63,15 +63,31 @@ function localPacks(): Plugin {
   };
 }
 
+/** WraithTerm's workers are threads of this page too: src/vm/collect.ts. */
+function collectInTerminal(): Plugin {
+  const helper = path.join(rootDir, 'src/vm/collect.ts');
+  return {
+    name: 'collect-in-terminal',
+    buildStart() {
+      const worker = path.join(rootDir, 'node_modules/wraithterm/dist/worker.js');
+      if (!fs.existsSync(worker)) this.error(`${worker} is not there: which file is the terminal's worker now?`);
+    },
+    transform(code, id) {
+      if (!/\/wraithterm\/dist\/worker\.js(\?|$)/.test(id)) return;
+      return {code: `import {collectWithCores} from ${JSON.stringify(helper)};\n${code}\ncollectWithCores();\n`, map: null};
+    },
+  };
+}
+
 export default defineConfig({
   root: rootDir,
   define: {__VM_VERSION__: JSON.stringify(vmVersion())},
-  plugins: [react(), localPacks()],
+  plugins: [react(), localPacks(), collectInTerminal()],
   // wraithterm finds its Wasm and worker relative to import.meta.url, so it stays unbundled in dev.
   optimizeDeps: {exclude: ['wraithterm']},
   server: {host: '127.0.0.1', port, strictPort: true, headers: ISOLATION},
   preview: {host: '127.0.0.1', port, strictPort: true, headers: ISOLATION},
-  worker: {format: 'es'},
+  worker: {format: 'es', plugins: () => [collectInTerminal()]},
   build: {target: 'es2022', outDir: 'dist', emptyOutDir: true},
   test: {environment: 'jsdom', include: ['src/**/*.test.ts', 'src/**/*.test.tsx']},
 });

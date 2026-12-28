@@ -1,3 +1,5 @@
+import {collectWithCores} from '../vm/collect';
+import type {ToHost} from './host/messages';
 import {serveHost, type PagePort} from './host/serve';
 
 const page = self as unknown as PagePort;
@@ -11,6 +13,12 @@ addEventListener('error', event => {
 addEventListener('unhandledrejection', event => {
   event.preventDefault();
   report(String(event.reason?.stack ?? event.reason));
+});
+
+collectWithCores();
+addEventListener('message', ({data}: MessageEvent<ToHost>) => {
+  if (data.type === 'attach') collectWithCores(data.ram.buffer.byteLength);
+  else if (data.type === 'detach') collectWithCores();
 });
 
 serveHost(page);

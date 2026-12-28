@@ -44,6 +44,8 @@ wall clock and all network sockets are rings and words at fixed physical address
   changed rows to a texture (WebGPU, else WebGL, else a 2D canvas).
 - **Sound.** Playback and the microphone are sample rings between the phone and audio worklets.
 - **Host worker.** Everything that must go on while the page is busy: `webapp/src/machine/host`.
+- **Safari.** It frees code that TinyARM has replaced only when every thread of the page has collected its garbage since.
+  So each thread that runs no core calls `collectWithCores` (`webapp/src/vm/collect.ts`). A new worker needs that too.
 - **Network.** VioletOS's apps have no virtio network card. They hand sockets, not packets, to the host. The relay
   answers names under `.violet` itself and sends the rest through a WebSocket tunnel, one per connection.
 

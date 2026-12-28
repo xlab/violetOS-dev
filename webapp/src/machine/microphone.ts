@@ -1,4 +1,5 @@
 import {createVoiceRing} from './host/mic-feed';
+import {passOn} from '../vm/collect';
 import workletUrl from './mic-worklet?worker&url';
 
 export interface Microphone {
@@ -90,6 +91,7 @@ function record(stream: MediaStream, ring: SharedArrayBuffer, onError: (error: u
       const node = new AudioWorkletNode(context, 'violetos-microphone', options);
       // Its output is silence. Nodes that lead nowhere may not run.
       context.createMediaStreamSource(stream).connect(node).connect(context.destination);
+      passOn(node);
       return context.resume();
     })
     .catch(error => {

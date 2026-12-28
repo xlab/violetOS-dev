@@ -1,3 +1,4 @@
+import {collect} from '../vm/collect';
 import {openVoiceRing, VOICE_RATE, VOICE_SAMPLES, VOICE_WRITTEN} from './host/mic-feed';
 
 /** How far the low-pass reaches to each side, in samples of the lower rate: 1 ms. */
@@ -75,7 +76,9 @@ function divisor(a: number, b: number): number {
 
 /** The worklet's own globals, which TypeScript's DOM library leaves out. */
 declare const sampleRate: number;
-declare class AudioWorkletProcessor {}
+declare class AudioWorkletProcessor {
+  readonly port: MessagePort;
+}
 declare function registerProcessor(name: string, processor: new (options: AudioWorkletNodeOptions) => AudioWorkletProcessor): void;
 
 registerProcessor(
@@ -85,6 +88,7 @@ registerProcessor(
 
     constructor({processorOptions}: AudioWorkletNodeOptions) {
       super();
+      this.port.onmessage = collect;
       this.#writer = new VoiceWriter(processorOptions.ring, sampleRate);
     }
 

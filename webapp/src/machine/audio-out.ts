@@ -1,3 +1,4 @@
+import {passOn} from '../vm/collect';
 import workletUrl from './audio-worklet?worker&url';
 import {createSoundRing, openSoundRing, SOUND_MUTED, SOUND_RATE} from './host/audio-feed';
 
@@ -42,7 +43,9 @@ function play(ring: SharedArrayBuffer): AudioContext {
     .addModule(workletUrl)
     .then(() => {
       const options = {numberOfInputs: 0, outputChannelCount: [2], processorOptions: {ring}};
-      new AudioWorkletNode(context, 'violetos-sound', options).connect(context.destination);
+      const node = new AudioWorkletNode(context, 'violetos-sound', options);
+      node.connect(context.destination);
+      passOn(node);
     })
     .catch((error: unknown) => {
       if (context.state !== 'closed') console.error('The phone has no sound:', error);

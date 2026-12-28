@@ -1,4 +1,5 @@
 import type {StartVm, VmExit, VmHandle} from '../machine/types';
+import {collectWithCores} from './collect';
 import {manifestUrl} from './packs';
 
 const RING_BYTES = 64 * 1024;
@@ -32,6 +33,7 @@ function query(name: string): string | null {
 
 export const startVm: StartVm = async options => {
   if (!crossOriginIsolated) throw new Error('This page needs cross-origin isolation (COOP and COEP headers) to run the phone.');
+  collectWithCores();
   const ring = new SharedArrayBuffer(8 + RING_BYTES);
   const worker = new Worker(`/vm/vm-worker.js?v=${__VM_VERSION__}`, {name: 'violetos-core0'});
   let end!: (exit: VmExit) => void;
@@ -39,6 +41,7 @@ export const startVm: StartVm = async options => {
   let over = false;
   const finish = (exit: VmExit) => {
     over = true;
+    collectWithCores();
     worker.terminate();
     end(exit);
   };
@@ -104,6 +107,7 @@ export const startVm: StartVm = async options => {
   ended.catch(() => {});
   const {memory, info} = await Promise.race([machine, ended]);
   const place = await Promise.race([whenRunning(memory, info, () => over), ended]);
+  collectWithCores(place.buffer.byteLength);
   options.signal.removeEventListener('abort', giveUp);
 
   const handle: VmHandle = {
