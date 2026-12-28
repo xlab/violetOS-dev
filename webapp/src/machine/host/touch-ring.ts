@@ -39,11 +39,12 @@ export class TouchRing {
     } else if (!held) {
       return;
     }
-    // Every frame lists all the fingers: the guest may drop frames it is too late for.
-    const others = [...this.#down].filter(([other]) => other !== slot);
+    this.#down.set(slot, at);
+    // Every frame lists all the fingers: the guest may drop frames it is too late for. They are in the
+    // order in which they came down, which is all that says it when several are new to the guest.
+    const contacts = [...this.#down].map(([other, where]) => [other, where, other === slot ? state : 2] as const);
     if (state === 3) this.#down.delete(slot);
-    else this.#down.set(slot, at);
-    this.#send([[slot, at, state], ...others.map(([other, where]) => [other, where, 2] as const)]);
+    this.#send(contacts);
   }
 
   liftAll(): void {

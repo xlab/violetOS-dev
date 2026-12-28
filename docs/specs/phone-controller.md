@@ -229,7 +229,7 @@ real 16-byte FIFO; one suffices in a model that raises RX for any byte, but send
 commands (`fixture.c:190-195`, `events.c:158-164`). Any other byte is ignored in this mode.
 - Wait for **displayReady** (acknowledge magic is VSHM and its session is yours) before the first touch: when Display first sees a session it jumps
   to the current head, so earlier frames are dropped (`shm_touch.rs:132-142`).
-- List **every** finger that is down in every frame, plus those lifting now with state 3 (this is what the Mac sends; INFERRED as a requirement for
+- List **every** finger that is down in every frame, in the order in which they came down, plus those lifting now with state 3 (this is what the Mac sends; INFERRED as a requirement for
   multi-touch). The primary finger is the tracked slot while it stays down, else the first with state != 3; a frame with no down finger lifts it.
 - More than 64 unread frames: the oldest are dropped, which is safe since frames carry full state.
 - One finger: slot 0, states 1, 2, 2, ..., 3, the last with the last x, y.

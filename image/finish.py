@@ -164,6 +164,7 @@ def notices(tree, commit):
         add(f"{file.name.removesuffix('-OFL.txt')} font, OFL-1.1", "", file)
     add("Maps, ODbL-1.0", "", apps / "lib/atlas/maps/NOTICE")
     add("Drawings in Music, CC0-1.0", "The marks of the genres follow wonderdawg's station drawings for Locomo Music.")
+    add("The keyboard Synth", "A port of Keyboard, synth, designed by Aditya Raotole: https://adityaraotole.com/play/keyboard-synth")
     add("Mozilla's root certificates, MPL-2.0", "https://packages.ubuntu.com/ca-certificates",
         pathlib.Path("/usr/share/doc/ca-certificates/copyright"))
     add("Rust's standard library, MIT OR Apache-2.0", "https://github.com/rust-lang/rust", *rust_library())

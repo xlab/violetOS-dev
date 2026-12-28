@@ -207,21 +207,26 @@ describe('touch', () => {
     expect(guest.touches).toEqual([]);
   });
 
-  test('sends each finger with all the others, clamped to the screen', async () => {
+  test('sends each finger with all the others in the order they came, clamped to the screen', async () => {
     await boot();
     phone.contact(0, 100.9, 200, 1);
     phone.contact(1, -5, 5000, 1);
     phone.contact(0, 110, 210, 2);
     phone.contact(3, 1, 1, 2); // was never down
+    phone.contact(1, 0, 1599, 2);
     phone.contact(0, 110, 210, 3);
+    phone.contact(0, 7, 7, 1); // comes again, after the other one
     phone.liftAll();
     await run(10);
     expect(guest.touches.map(frame => frame.map(({slot, x, y, state}) => [slot, x, y, state]))).toEqual([
       [[0, 100, 200, 1]],
-      [[1, 0, 1599, 1], [0, 100, 200, 2]],
+      [[0, 100, 200, 2], [1, 0, 1599, 1]],
+      [[0, 110, 210, 2], [1, 0, 1599, 2]],
       [[0, 110, 210, 2], [1, 0, 1599, 2]],
       [[0, 110, 210, 3], [1, 0, 1599, 2]],
-      [[1, 0, 1599, 3]],
+      [[1, 0, 1599, 2], [0, 7, 7, 1]],
+      [[1, 0, 1599, 3], [0, 7, 7, 2]],
+      [[0, 7, 7, 3]],
     ]);
     expect(guest.serialIn.every(byte => byte === 0x5a || byte === 0xa5)).toBe(true);
     expect(phone.waiting).toBe(false);

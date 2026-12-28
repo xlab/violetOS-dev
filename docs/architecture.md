@@ -98,8 +98,14 @@ Our branch of VioletOS has two parts:
 
 - `unix-tools`, which runs more ordinary Unix programs ([tools.md](tools.md)). It is offered to VioletOS in
   [pull request 377](https://github.com/Immortal-Protocols/VioletOS/pull/377).
-- What only a phone in a web page needs, on `violetos-dev`. Home has a tile for Synth. The phone has no Mac beside it, and
-  some apps in the Store are only a screen for an application on a Mac: the first Synth since its version 2.0.0, for
-  example. The Store passes over such a release, takes the newest one that runs on the phone itself, and says so.
+- What is not offered there, on `violetos-dev`:
+  - Home has a tile for Synth.
+  - The phone has no Mac beside it, and some apps in the Store are only a screen for an application on a Mac: the first Synth
+    since its version 2.0.0, for example. The Store passes over such a release, takes the newest one that runs on the phone
+    itself, and says so.
+  - Settings has a page Keyboard with a second keyboard, Synth, which plays what is typed. VioletOS's keyboard is a part of
+    each app, not a service, so an app has Synth only when it draws it: Notes does. Its crate, `apps/lib/synth-keyboard`, is a
+    copy from [xlab/keyboard-synth](https://trylle.com/xlab/keyboard-synth), branch `native`. The standard keyboard is dark
+    where the phone is.
 
 The page began as Microterm, which boots Linux with the same emulator and terminal.
