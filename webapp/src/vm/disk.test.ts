@@ -13,6 +13,14 @@ interface OpenDisk {
   fd_sync(): number;
 }
 const errors = {ERRNO_SUCCESS: 0, ERRNO_NOSPC: 51, ERRNO_IO: 29};
+/** The site's own folder in the browser: `openFile` says what a file answers. */
+let openFile: (name: string) => Promise<Handle> = async () => {
+  throw new Error('unexpected file');
+};
+const folder = {
+  getDirectoryHandle: async () => folder,
+  getFileHandle: async (name: string) => ({createSyncAccessHandle: () => openFile(name)}),
+};
 const {SparseDisk, DiskInode} = runInNewContext(`${readFileSync('public/vm/disk.js', 'utf8')}; ({SparseDisk, DiskInode})`, {
   Fd: class {},
   wasi: {...errors, Filestat: class {}},
@@ -21,8 +29,13 @@ const {SparseDisk, DiskInode} = runInNewContext(`${readFileSync('public/vm/disk.
   DOMException,
   Uint8Array,
   Uint32Array,
+  setTimeout: (then: () => void) => setTimeout(then, 0),
+  navigator: {storage: {getDirectory: async () => folder}},
 }) as {
-  SparseDisk: new (files: {data: Handle; map: Handle}, onUnkept: (why: string) => void) => Disk;
+  SparseDisk: {
+    open(onUnkept: (why: string) => void): Promise<Disk>;
+    new (files: {data: Handle; map: Handle}, onUnkept: (why: string) => void): Disk;
+  };
   DiskInode: new (disk: Disk) => {path_open(): {fd_obj: OpenDisk}};
 };
 
@@ -76,4 +89,20 @@ test.each(['data', 'map'] as const)('says once that disk.%s is full, and never t
   files[name].room = Infinity;
   expect(file.fd_pwrite(block, 0n).ret).toBe(0);
   expect((await open(files)).disk.read(0, 1)).toEqual(Uint8Array.of(9));
+});
+
+// Chrome's name for a file that another page holds, and Safari's
+test.each(['NoModificationAllowedError', 'InvalidStateError'])('a second page waits for the first to let go, and says so when it does not (%s)', async name => {
+  const held = () => {
+    throw new DOMException('held', name);
+  };
+  const unkept = vi.fn();
+  let tries = 0;
+  openFile = async () => (++tries < 20 ? held() : new Handle());
+  await SparseDisk.open(unkept);
+  expect(tries).toBeGreaterThanOrEqual(20);
+
+  openFile = async () => held();
+  await expect(SparseDisk.open(unkept)).rejects.toThrow('already runs in another tab');
+  expect(unkept).not.toHaveBeenCalled();
 });

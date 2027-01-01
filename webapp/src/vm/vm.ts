@@ -39,8 +39,17 @@ export const startVm: StartVm = async options => {
   let end!: (exit: VmExit) => void;
   const exited = new Promise<VmExit>(resolve => (end = resolve));
   let over = false;
+  // Safari keeps a page that is left, for its Back button, and with it the worker that holds the disk: the next page would
+  // find the phone's files taken. So the phone ends here as it does with a reload, and a page that comes back starts anew.
+  const leave = ({persisted}: PageTransitionEvent) => {
+    if (!persisted) return;
+    worker.terminate();
+    addEventListener('pageshow', () => location.reload(), {once: true});
+  };
+  addEventListener('pagehide', leave);
   const finish = (exit: VmExit) => {
     over = true;
+    removeEventListener('pagehide', leave);
     collectWithCores();
     worker.terminate();
     end(exit);

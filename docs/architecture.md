@@ -82,9 +82,10 @@ name that only the page's relay answers. That one connection carries every pane.
 
 ## Storage
 
-The phone sees a 1 GiB disk. The page stores only the 64 KiB blocks the phone wrote, in OPFS, with a random root key made
-on the first start; VioletOS encrypts its files with keys that need it. One tab at a time holds the disk. Clearing the
-site's data erases the phone. A phone that cannot open its disk never starts, so the page then offers to erase it.
+The phone sees a 1 GiB disk. The page stores only the 64 KiB blocks the phone wrote, in OPFS, with a random root key
+made on the first start; VioletOS encrypts its files with keys that need it. One tab at a time holds the disk; a page
+that Safari keeps for its Back button lets go of it, and starts the phone anew when it comes back. Clearing the site's
+data erases the phone. A phone that cannot open its disk never starts, so the page then offers to erase it.
 
 ## Other projects
 

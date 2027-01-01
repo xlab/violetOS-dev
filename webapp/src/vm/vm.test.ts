@@ -72,6 +72,33 @@ test('ends with the reason when a core after the first fails', async () => {
   port2.close();
 });
 
+/** What a browser says when the visitor leaves, and comes back: `persisted` when it keeps the page for its Back button. */
+const transition = (type: 'pagehide' | 'pageshow', persisted: boolean) => dispatchEvent(Object.assign(new Event(type), {persisted}));
+
+test('lets go of the disk when the browser keeps the page that is left, and begins anew when it comes back', async () => {
+  const reload = vi.fn();
+  vi.stubGlobal('location', {href: location.href, search: '', reload});
+  const start = startVm(options(new AbortController().signal));
+  worker.says(machine(true));
+  const vm = await start;
+  transition('pagehide', false);
+  transition('pageshow', true);
+  expect(worker.terminate).not.toHaveBeenCalled();
+  expect(reload).not.toHaveBeenCalled();
+  transition('pagehide', true);
+  expect(worker.terminate).toHaveBeenCalledTimes(1);
+  expect(reload).not.toHaveBeenCalled();
+  transition('pageshow', true);
+  expect(reload).toHaveBeenCalledTimes(1);
+
+  // a phone that is off holds nothing
+  worker.says({type: 'exit', code: 0});
+  await vm.exited;
+  transition('pagehide', true);
+  transition('pageshow', true);
+  expect(reload).toHaveBeenCalledTimes(1);
+});
+
 test('tells the emulator the touch points, which only the page of an iPad knows', () => {
   vi.stubGlobal('navigator', {maxTouchPoints: 5});
   startVm(options(new AbortController().signal)).catch(() => {});

@@ -62,6 +62,11 @@ class MemoryFile {
   close() {}
 }
 
+/** Another page holds the file. Safari has its own name for that. */
+function isHeldElsewhere(error) {
+  return error?.name === 'NoModificationAllowedError' || error?.name === 'InvalidStateError';
+}
+
 class SparseDisk {
   /** Opens the kept disk, or one in memory when the browser has no place for it. */
   static async open(onUnkept) {
@@ -69,7 +74,7 @@ class SparseDisk {
     try {
       files = await SparseDisk.openFiles();
     } catch (error) {
-      if (error.name === 'NoModificationAllowedError') throw new Error('VioletOS already runs in another tab.');
+      if (isHeldElsewhere(error)) throw new Error('VioletOS already runs in another tab.');
       onUnkept(`The phone's data is not kept: ${error.message}`);
       files = {data: new MemoryFile(), map: new MemoryFile()};
     }
@@ -88,7 +93,7 @@ class SparseDisk {
         try {
           return await handle.createSyncAccessHandle();
         } catch (error) {
-          if (error.name !== 'NoModificationAllowedError' || attempt === 100) throw error;
+          if (!isHeldElsewhere(error) || attempt === 100) throw error;
           await new Promise(resolve => setTimeout(resolve, 50));
         }
       }
